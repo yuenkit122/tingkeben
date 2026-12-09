@@ -1,0 +1,75 @@
+# 听课本 · 给接手的 AI 看的交接说明
+
+> 你（AI）正在接手「听课本」这个项目继续开发。动手前请把这份文件读完，最后一节「交回改动的规矩」必须照做，否则主人很难把你的改动合并回去。
+
+## 1. 这是什么
+
+听课本是一个**纯前端 PWA**（没有构建步骤、没有 npm、没有框架），给留学生上课用：
+
+- 导入 Moodle 课件（PDF / PPTX / DOCX），用 DeepSeek 生成中英对照笔记
+- 上课实时转写 + 中文翻译（Gemini Live）
+- iPad 手写画板、重点 / 记忆卡 / 测验 / 思维导图、问 AI
+- Cloudflare R2 云同步（Mac ⇄ iPad）
+- 部署方式：GitHub Pages，直接把根目录的文件放上去就能跑
+
+用户界面和代码注释都是**简体中文**，请保持。面向的用户不是程序员，提示文字要说人话。
+
+当前版本：**2.3.6（构建号 11161200）**，见 `index.html` 里的 `<meta name="tkb-build">`。
+
+## 2. 文件地图
+
+| 文件 | 作用 |
+|---|---|
+| `index.html` | 入口；开屏动画；按顺序加载下面所有脚本（带 `?v=构建号`） |
+| `app.js` | 界面与流程主体（最大的文件，约 300KB）。定义 `$ $$ esc md toast modal State Settings` 等全局工具 |
+| `study.js` | 学习工具：课件顺序笔记 + 手写画板、重点/测验、词汇表、思维导图、问 AI、录音总结、课件翻译 |
+| `ai.js` | AI 调用：DeepSeek（笔记）、Gemini（翻译、扫描件识别） |
+| `live.js` | 课堂实时转写 + 翻译（麦克风 → 16kHz PCM → Gemini Live，9 分钟自动换连接） |
+| `db.js` | IndexedDB 本地数据库（v2：课件原文件放在单独的 blobs 表） |
+| `sync.js` | Cloudflare R2 云同步（浏览器直连，最后修改为准） |
+| `extract.js` | 课件文字提取：PDF / PPTX / DOCX / TXT / MD / ZIP |
+| `export.js` | 导出 Word / 学习讲义 / AI 资料包 |
+| `transcript-import.js` | 导入听悟等软件的转写文稿（docx / txt / srt / vtt） |
+| `schedule.js` | 课表与上课提醒 |
+| `device.js` | 识别 iPad / Mac / 手机，给 `<html>` 加 class |
+| `styles.css` | 全部样式（含深色模式） |
+| `sw.js` | Service Worker 离线缓存 |
+| `manifest.webmanifest`、`icon-*.png` | PWA 配置和图标 |
+| `download/` | 下载页 + 自建云服务（`worker.js` 是 Cloudflare Worker） |
+| `使用说明.md` | 给用户看的使用说明，功能变了要同步更新 |
+| `tingkeben-update 3/` | **旧版本存档，不要改、不要引用** |
+| `tools/` | 打包 / 同步回来的脚本（给主人用的） |
+
+脚本加载顺序（有依赖关系）：`device → db → sync → extract → ai → live → study → schedule → export → transcript-import → app`。
+
+## 3. 必须遵守的约定
+
+1. **不引入构建工具 / npm 依赖**。外部库只走 CDN（pdf.js、jszip、marked、dompurify），新增的话要同时加到 `sw.js` 的 `CDN` 列表里。
+2. **代码里绝不能出现任何 API key**。key 只存在用户浏览器的 localStorage 里。
+3. **发新版本要改三处构建号，保持一致**（格式 `MMDDHHmm`，例如 `12091530`）：
+   - `index.html` 里所有 `?v=xxxxxxxx`
+   - `index.html` 里 `<meta name="tkb-build" content="..." data-version="2.3.x">`
+   - `sw.js` 里的 `const V = 'xxxxxxxx'`
+   新加 JS 文件的话，`index.html` 和 `sw.js` 的 `SHELL` 列表都要加。
+4. 用户数据结构（IndexedDB、R2 上的 JSON）**要向后兼容**：旧数据必须还能读。改结构就写迁移。
+5. iPad Safari 是一等公民：触控、Apple Pencil、防误触逻辑改动要特别小心。
+6. 用户可见的改动，同步更新 `使用说明.md`。
+
+## 4. 本地怎么跑
+
+```bash
+python3 -m http.server 8000
+```
+
+然后浏览器打开 http://localhost:8000 。录音需要 https 或 localhost。
+
+## 5. 交回改动的规矩（重要）
+
+主人会把你的改动同步回自己的机器，所以：
+
+- **如果你能用 git / GitHub**：从 `main` 开一个新分支，分支名用 `ai/<你的名字>-<主题>`，例如 `ai/gpt-quiz-fix`。小步提交，每个提交信息写清楚做了什么。**不要直接推 `main`，不要 force push。** 做完把分支推上去即可（能开 PR 就开 PR）。
+- **如果你只能收发文件（网页聊天里上传 zip）**：
+  1. 保持原来的目录结构，**只改需要改的文件**，不要重命名或格式化整个文件（会让对比变成全文变化）。
+  2. 把**整个项目**重新打成 zip 交回，不要只给片段。
+  3. 在根目录新建或更新 `CHANGES_FROM_AI.md`，写：你是谁、基于哪个版本（看 `BASE_COMMIT.txt`）、改了哪些文件、每处改了什么、有什么没做完 / 需要主人测试的。
+- 不管哪种方式，都不要删除 `BASE_COMMIT.txt`。
