@@ -18,7 +18,7 @@ cat > "$tmp/BASE_COMMIT.txt" <<TXT
 $(git rev-parse HEAD)
 构建号 $build
 打包时间 $(date '+%Y-%m-%d %H:%M')
-请先读 AI_HANDOFF.md。交回时保留这个文件。
+请先读 CLAUDE.md。交回时保留这个文件。
 TXT
 rm -f "$out"
 (cd "$tmp" && zip -qr -X - .) > "$out"
