@@ -3,7 +3,25 @@
 
 /* ---------- PDF 渲染（左栏课件、画板背景共用） ---------- */
 const Pdf = (() => {
+  // 每打开一份 PDF，pdf.js 都会在后台多占一份内存（整份文件 + 解析结果）。
+  // iPad 上开过几份长课件就会被系统直接重载页面，所以最多留 2 份，最久没用的那份关掉。
+  const MAX_DOCS = 2;
   const docs = new Map();
+  // 正在用（取页、画页、读文字层）的课件不能关，不然那一页会画到一半失败
+  const busy = new Map();
+  function hold(fileId) {
+    busy.set(fileId, (busy.get(fileId) || 0) + 1);
+    let done = false;
+    return () => { if (done) return; done = true; const n = (busy.get(fileId) || 1) - 1; if (n > 0) busy.set(fileId, n); else busy.delete(fileId); trimDocs(); };
+  }
+  function trimDocs() {
+    for (const id of [...docs.keys()]) {   // Map 按放进去的先后排：前面的是最久没用的
+      if (docs.size <= MAX_DOCS) break;
+      if (busy.get(id)) continue;
+      const p = docs.get(id); docs.delete(id);
+      p.then(d => { try { d.destroy(); } catch (e) {} }, () => {});
+    }
+  }
   async function doc(fileId) {
     if (!docs.has(fileId)) {
       docs.set(fileId, (async () => {
@@ -13,13 +31,21 @@ const Pdf = (() => {
         if (!blob) throw new Error(f && f.hasBlob ? '课件还在云端，连上网再打开' : '找不到这个课件的原文件');
         return pdfjsLib.getDocument({ data: await blob.arrayBuffer() }).promise;
       })());
-    }
-    try { return await docs.get(fileId); } catch (e) { docs.delete(fileId); throw e; }
+    } else { const p = docs.get(fileId); docs.delete(fileId); docs.set(fileId, p); }   // 挪到最后 = 刚用过
+    const p = docs.get(fileId);
+    const release = hold(fileId);   // 自己这份先占着，免得刚打开就被下面的整理关掉
+    try { trimDocs(); return await p; } catch (e) { if (docs.get(fileId) === p) docs.delete(fileId); throw e; } finally { release(); }
   }
+  // 渲染好的整页图缓存：一张 2000 多像素宽的页就要十几 MB，原来留 60 张，iPad 撑不住，降到 8 张
+  const MAX_CACHE = 8;
   const cache = new Map(); // `${fileId}:${page}:${w}` -> canvas
+  // 挤出去的图把宽高设成 0：iOS Safari 不这样做，canvas 的内存要很久才还回去。
+  // 等一个 setTimeout 再清：刚拿到这张图的人会在这之前（同一轮微任务里）把它复制走
+  const drop = p => p.then(c => setTimeout(() => { c.width = 0; c.height = 0; }, 0), () => {});
   async function render(fileId, pageNum, widthPx) {
     const key = `${fileId}:${pageNum}:${widthPx}`;
-    if (cache.has(key)) return cache.get(key);
+    if (cache.has(key)) { const hit = cache.get(key); cache.delete(key); cache.set(key, hit); return hit; }
+    const release = hold(fileId);
     const p = (async () => {
       const d = await doc(fileId);
       const page = await d.getPage(pageNum);
@@ -31,15 +57,15 @@ const Pdf = (() => {
       return c;
     })();
     cache.set(key, p);
-    if (cache.size > 60) cache.delete(cache.keys().next().value);
-    try { return await p; } catch (e) { cache.delete(key); throw e; }
+    while (cache.size > MAX_CACHE) { const k = cache.keys().next().value; const old = cache.get(k); cache.delete(k); drop(old); }
+    try { return await p; } catch (e) { if (cache.get(key) === p) cache.delete(key); throw e; } finally { release(); }
   }
   async function aspect(fileId, pageNum) {
-    const d = await doc(fileId); const page = await d.getPage(pageNum);
-    const vp = page.getViewport({ scale: 1 }); return vp.height / vp.width;
+    const release = hold(fileId);
+    try { const d = await doc(fileId); const page = await d.getPage(pageNum); const vp = page.getViewport({ scale: 1 }); return vp.height / vp.width; } finally { release(); }
   }
-  async function count(fileId) { return (await doc(fileId)).numPages; }
-  return { doc, render, aspect, count };
+  async function count(fileId) { const release = hold(fileId); try { return (await doc(fileId)).numPages; } finally { release(); } }
+  return { doc, render, aspect, count, hold };
 })();
 const isPdf = f => f && /\.pdf$/i.test(f.name);
 
@@ -655,8 +681,37 @@ const Board = (() => {
     };
     let viewT = null;
     const persistView = () => { clearTimeout(viewT); viewT = setTimeout(saveView, 400); };
-    let pending = false, cleaned = false;
-    const persist = () => { commit(); pending = true; clearTimeout(save); save = setTimeout(async () => { pending = false; saveView(); await DB.put('notes', note); }, 500); };
+    let pending = false, cleaned = false, gone = false, mdDirty = false, saving = Promise.resolve();
+    /* 存盘只写画板自己负责的字段：board（板块、手写、文本框都在 note.board.world 里），
+       在板块上改过字时再加上 markdown（startEdit 改字会同步改正文）。
+       以前是把打开画板时拿到的整条 note 写回去，会盖掉后台刚写进库的重点/测验（note.study）、别的设备同步来的改动。
+       一次只存一份（排队），不然两次存盘交错时，后一次会拿库里的旧正文盖掉前一次刚写的正文。 */
+    // 每个字段（board 除外）上次和库里对上时的样子，存盘后拷回时用来分辨「内存里有没有被别的模块改过」。
+    // 转不成 JSON 的值给一个永远不相等的标记，当成「改过」，宁可不拷也不冲掉
+    const snap = v => { try { return JSON.stringify(v); } catch (e) { return {}; } };
+    const seen = {}; for (const k of Object.keys(note)) if (k !== 'board') seen[k] = snap(note[k]);
+    const saveNow = () => (saving = saving.catch(() => {}).then(async () => {
+      if (gone) return null;
+      const withMd = mdDirty; mdDirty = false;
+      let cur;
+      try { cur = await DB.patch('notes', note.id, n => { n.board = note.board; if (withMd) n.markdown = note.markdown; }); }
+      catch (e) { if (withMd) mdDirty = true; throw e; }
+      // 笔记已经被删了：之后都不再存，免得把删掉的笔记又写回来
+      if (!cur) { gone = true; pending = false; clearTimeout(save); return null; }
+      // 库里最新的其他字段（重点/测验、标题、同步来的改动…）拷回内存，别处之后拿这个 note 整条写回时就不会用旧的盖掉。
+      // board 不换：画布和撤销栈都抓着现在这个对象；正文刚又在画板上改过、还没存的话，也不拿库里的旧正文覆盖。
+      // 只拷「内存里没人动过」的字段：这个 note 对象别的模块也拿着（问 AI 先把问题 push 进 note.chat、等回答完才存；
+      // 测验先改 note.quizRun 再排队存），它们手上还没存的改动要是被库里的旧值冲掉，问题 / 进度就丢了
+      for (const k of Object.keys(cur)) {
+        if (k === 'board' || (k === 'markdown' && mdDirty)) continue;
+        const mine = snap(note[k]), theirs = snap(cur[k]);
+        if (mine === theirs) { seen[k] = theirs; continue; }   // 已经一样：只记下来，不换引用（别的模块可能正抓着这个子对象）
+        if (mine !== seen[k]) continue;   // 打开画板之后内存里改过、库里还不是这个值：是别人还没存的改动，留着
+        note[k] = cur[k]; seen[k] = theirs;
+      }
+      return cur;
+    }));
+    const persist = () => { commit(); if (gone) return; pending = true; clearTimeout(save); save = setTimeout(async () => { pending = false; saveView(); await saveNow(); }, 500); };
 
     /* ---- 视图 ---- */
     let raf = 0;
@@ -849,6 +904,7 @@ const Board = (() => {
           doc = full.blocks.map(b => String(b.text || '').trim()).filter(Boolean).join('\n\n');
         }
         note.markdown = doc;
+        mdDirty = true;   // 正文改了，下次存盘要把 markdown 一起写
         wd.blocks[i].text = newMd;
         wd.mdSig = mdSig(doc);
         renderBlocks(); relayout(); persist();
@@ -1289,7 +1345,7 @@ const Board = (() => {
     $('[data-act=export]', host).onclick = () => exportImages(note, wd);
     $('[data-act=hw]', host).onclick = async () => {
       const b = $('[data-act=hw]', host); b.disabled = true; const old = b.textContent;
-      try { clearTimeout(save); commit(); await DB.put('notes', note); await Recap.handwritingMerge(note, course, t => { b.textContent = t; }); toast('手写已经整理进笔记'); }
+      try { clearTimeout(save); pending = false; commit(); if (!await saveNow()) throw new Error('这份笔记已经被删掉了'); await Recap.handwritingMerge(note, course, t => { b.textContent = t; }); toast('手写已经整理进笔记'); }
       catch (e) { toast(e.message, 6000); }
       b.disabled = false; b.textContent = old;
     };
@@ -1366,7 +1422,7 @@ const Board = (() => {
       const w = stage.clientWidth / view.z;
       return w >= COL + 24 ? -(w - COL) / 2 : -12 / view.z;
     }
-    current = {
+    const me = current = {
       gotoPage(p, quiet) {
         const i = pageBlock(p); if (i < 0) return;
         curBlock = i; updateNav();
@@ -1374,7 +1430,7 @@ const Board = (() => {
         applyView(); persistView();
       },
       pageAtCenter() { const bl = blockOf(wd, view.y + stage.clientHeight / view.z / 2); return bl ? pgOf(bl) : null; },
-      flush() { clearTimeout(save); pending = false; commit(); return DB.put('notes', note); },
+      flush() { clearTimeout(save); pending = false; commit(); return saveNow(); },
       destroy() { current = null; },
       note, world: wd,
     };
@@ -1426,7 +1482,9 @@ const Board = (() => {
       if (cleaned) return; cleaned = true;
       ro.disconnect(); bodyRo.disconnect(); window.removeEventListener('resize', refit);
       document.removeEventListener('keydown', onKey); document.removeEventListener('keyup', onUp);
-      if (pending) { clearTimeout(save); pending = false; commit(); DB.put('notes', note).catch(() => {}); }
+      // 画板已经卸掉了：Board.current 还指着自己的话清掉，别处就不会去 flush / gotoPage 一块已经不在页面上的画板
+      if (current === me) current = null;
+      if (pending) { clearTimeout(save); pending = false; commit(); saveNow().catch(() => {}); }
     }
     // 磁盘里的手写有变化（别的设备同步过来）
     return { gotoPage: p => current && current.gotoPage(p) };
@@ -1666,13 +1724,20 @@ async function docTab(note, course, el) {
   async function writePage(p) {
     const k = kp.get(p); if (!k) return;
     const block = `### 第 ${p} 页要点\n${k.points.map(x => `- ${x.t} [p.${p}]`).join('\n')}\n`;
-    let md = String(note.markdown || '');
     const re = new RegExp(`###\\s*第\\s*${p}\\s*页要点\\n(?:[-*].*\\n)*`, 'g');
-    md = md.replace(re, '').replace(/\n{3,}/g, '\n\n').trimEnd();
-    note.markdown = md ? md + '\n\n' + block : block;
-    note.board = note.board || { pages: [{ bg: null, h: 1414, strokes: [] }] };
-    if (note.board.layout === 'doc') note.board.dirty = 1;
-    await DB.put('notes', note);
+    // 拿库里最新那条，只改正文（和 board 的两个标记）；不用这个标签页打开时拿到的旧 note 整条写回
+    // （会盖掉后台写的重点/测验、画板刚存的手写）
+    const cur = await DB.patch('notes', note.id, n => {
+      let md = String(n.markdown || '');
+      md = md.replace(re, '').replace(/\n{3,}/g, '\n\n').trimEnd();
+      n.markdown = md ? md + '\n\n' + block : block;
+      n.board = n.board || { pages: [{ bg: null, h: 1414, strokes: [] }] };
+      if (n.board.layout === 'doc') n.board.dirty = 1;
+    });
+    if (!cur) { toast('这份笔记已经被删掉了'); return; }
+    // 内存里的 note 也跟上（下面「已写进笔记」靠它判断）；board 对象不替换，只在原来没有时补上
+    note.markdown = cur.markdown; note.updatedAt = cur.updatedAt;
+    if (!note.board) note.board = cur.board; else if (cur.board.dirty) note.board.dirty = cur.board.dirty;
     toast(`第 ${p} 页的要点写进笔记了`);
     $('#kp-list', el).innerHTML = rowsHTML(); bind();
   }
@@ -2241,9 +2306,13 @@ const Recap = (() => {
       job.phase('正在整理手写笔记', .55, .97, { expectLen: 1500 });
       out = await AI.deepseekStream({ onText: t => job.len(t.length), system: '你在帮英语不好的中国留学生整理他自己上课时的手写笔记。保留他写的内容和意思，只把顺序理清、错字改正、补上缺的英文术语。中文解释，术语写成 中文（English）。不要编他没写的东西。输出 Markdown 要点，不要标题。', user: `课程：${course ? course.name : ''}\n笔记：${note.title}\n\n<课件笔记（参考，用来对上术语）>\n${(note.markdown || '').split(HS)[0].slice(0, 20000)}\n</课件笔记>\n\n<手写识别结果>\n${hw}\n</手写识别结果>`, thinking: false, maxTokens: 4000, purpose: 'recap' });
     }
-    const base = (note.markdown || '').replace(new RegExp(HS + '[\\s\\S]*?' + HE + '\\n?'), '').trimEnd();
-    note.markdown = `${base}\n\n${HS}\n## 我的手写笔记\n${out.trim()}\n${HE}\n`;
-    await DB.put('notes', note);
+    // 识别 + 整理要好几分钟，这期间画板可能又存过、后台可能写了重点/测验、别的设备可能同步来了改动：
+    // 先把画板上没存的改动存掉，再拿库里最新的那条，只换掉正文里「手写整理」那一段，别的字段不碰
+    if (Board.current && Board.current.note && Board.current.note.id === note.id) await Board.current.flush();
+    const merge = md => `${String(md || '').replace(new RegExp(HS + '[\\s\\S]*?' + HE + '\\n?'), '').trimEnd()}\n\n${HS}\n## 我的手写笔记\n${out.trim()}\n${HE}\n`;
+    const cur = await DB.patch('notes', note.id, n => { n.markdown = merge(n.markdown); });
+    if (!cur) throw new Error('这份笔记已经被删掉了，整理好的手写没有保存');
+    note.markdown = cur.markdown; note.updatedAt = cur.updatedAt;
     } finally { job.done(); }
   }
   return { run, START, END, handwritingMerge, handwriting };
@@ -2313,12 +2382,16 @@ const DocEx = (() => {
 
 /* PDF 一页：画布 + 透明文字层（可以选中文字复制 / 翻译） */
 async function renderPdfPageInto(el, fileId, pageNum) {
+  const release = Pdf.hold(fileId);   // 画这一页（含文字层）期间，这份课件不能被关掉
+  try {
   const d = await Pdf.doc(fileId); const page = await d.getPage(pageNum);
   const cssW = el.clientWidth || 600, dpr = Math.min(2, devicePixelRatio || 1);
   const vp0 = page.getViewport({ scale: 1 });
   const vp = page.getViewport({ scale: cssW / vp0.width });
   const c = await Pdf.render(fileId, pageNum, Math.min(2400, Math.round(cssW * dpr)));
   const canvas = document.createElement('canvas'); canvas.width = c.width; canvas.height = c.height; canvas.getContext('2d').drawImage(c, 0, 0);
+  // 同一页重画时，旧的底图先把内存还掉（iOS Safari 不清宽高，删掉的 canvas 内存很久才回收）；标注层不动，下面会被放回去
+  el.querySelectorAll('canvas:not(.docink)').forEach(x => { x.width = 0; x.height = 0; });
   el.innerHTML = ''; el.style.aspectRatio = 'auto'; el.appendChild(canvas);
   // 画上去之后把页码徽标补回来（清空 innerHTML 会把它一起删掉）
   const badge = document.createElement('span');
@@ -2332,6 +2405,7 @@ async function renderPdfPageInto(el, fileId, pageNum) {
     const task = pdfjsLib.renderTextLayer({ textContentSource: tc, container: tl, viewport: vp, textDivs: [] });
     await (task.promise || task);
   } catch (e) { /* 没有文字层也能看 */ }
+  } finally { release(); }
 }
 
 /* 把中文翻译按「## 第N页」拆开 */
@@ -2392,12 +2466,14 @@ const DocInk = (() => {
     };
     function attach(pageEl, p) {
       // 同一页重新渲染时（换栏宽、重新打开）只把原来的手写层放回去，不重复绑定事件
-      if (pageEl._ink) { const L0 = pageEl._ink; if (!L0.c.isConnected) pageEl.appendChild(L0.c); layers.set(p, L0); size(L0); L0.c.style.pointerEvents = on ? 'auto' : ''; return; }
+      // 滚远时被 release 释放过的层也走这里：size() 会把宽高设回来、从 f.ink 重画
+      if (pageEl._ink) { const L0 = pageEl._ink; if (!L0.c.isConnected) pageEl.appendChild(L0.c); layers.set(p, L0); size(L0); L0.c.style.pointerEvents = on ? 'auto' : ''; L0.el.classList.toggle('inking', on); return; }
       const c = document.createElement('canvas'); c.className = 'docink';
       pageEl.appendChild(c);
       const L = { el: pageEl, c, p }; layers.set(p, L); pageEl._ink = L;
       size(L);
       let cur = null;
+      L.busy = () => !!cur;   // 笔 / 鼠标正按在这一页上（写到一半），这时不能释放这一页
       const pos = e => { const r = c.getBoundingClientRect(); const k = W / r.width; return [Math.round((e.clientX - r.left) * k * 10) / 10, Math.round((e.clientY - r.top) * k * 10) / 10, e.pointerType === 'pen' ? (e.pressure || .5) : .5]; };
       // Apple Pencil 不管开没开标注都能写（像在纸上一样）；鼠标要先打开「标注」；手指永远是滚动
       const allowed = e => e.pointerType === 'pen' ? true : e.pointerType === 'touch' ? false : on && e.button === 0;
@@ -2453,6 +2529,8 @@ const DocInk = (() => {
       attach, resize: () => layers.forEach(size),
       get on() { return on; },
       setOn(v) { on = v; if (v && passing()) liveBoard().set({ tool: 'pen' }); layers.forEach(L => { L.c.style.pointerEvents = v ? 'auto' : ''; L.el.classList.toggle('inking', v); }); },
+      // 这一页滚得很远：把标注层的位图清掉还内存（笔迹数据还在 f.ink 里，回来时 attach 会重画）。正在写的那一页不放，返回 false
+      release(pageEl) { const L = pageEl && pageEl._ink; if (!L) return true; if (L.busy && L.busy()) return false; if (layers.get(L.p) === L) layers.delete(L.p); L.c.width = 0; L.c.height = 0; return true; },
       tool,
       setTool(patch) { const b = liveBoard(); if (b) b.set(patch); else { Object.assign(P, patch); savePref(patch); } },
       undo() { const a = undo.pop(); if (!a) { toast('没有可以撤销的'); return; } if (a.add) f.ink[a.p] = (f.ink[a.p] || []).filter(x => x !== a.add); else (f.ink[a.p] = f.ink[a.p] || []).push(...a.er); const L = layers.get(a.p); if (L) paint(L); persist(); },
@@ -2519,11 +2597,32 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
       if (busy) DocEx.running.get(f.id).then(() => { if (host.isConnected && mode === 'pair') paint(); }, () => { if (host.isConnected && mode === 'pair') paint(); });
     } else body.innerHTML = Array.from({ length: n }, (_, i) => i + 1).map(pageBox).join('') || '<div class="empty">没有文字</div>';
     if (pdf) {
+      // 长课件一路滚下去，原来每页画好的画布都一直留着，iPad 上几十页后内存不够，就白页 / 整页重载。
+      // 现在：离视口 800px 内才画；滚出上下 3 屏（至少 2400px）以外，就把这一页的画布内存还掉，回来时再画。
+      // 释放的范围必须比开始画的范围大（下限 2400px > 800px），不然会「刚画完就释放、释放完又画」来回转。
+      const far = new Set();   // 现在在「很远」那一圈外面的页
+      const freePage = el => {
+        if (el.dataset.st !== 'done' || !far.has(el)) return;
+        const c = el.querySelector('canvas:not(.docink)');
+        if (!c || !c.width || !c.height) return;
+        if (ink && !ink.release(el)) return;   // 笔正按在这一页上（写到一半）：这次先不放
+        // 先按原来的长宽比把页高锁住，清掉画布后这一页不会变矮，上面的页不跳、滚动位置不乱（重画时 renderPdfPageInto 会解开）
+        el.style.aspectRatio = c.width + ' / ' + c.height;
+        c.width = 0; c.height = 0;
+        const tl = el.querySelector('.textLayer'); if (tl) tl.remove();
+        delete el.dataset.st; io.observe(el);   // 标回「没画」，滚回来时重新画
+      };
       const io = new IntersectionObserver(ents => ents.forEach(async en => {
         if (!en.isIntersecting) return; const el = en.target; io.unobserve(el);
-        try { await renderPdfPageInto(el, f.id, Number(el.dataset.p)); if (ink && el.isConnected) ink.attach(el, Number(el.dataset.p)); } catch (e) { el.innerHTML = `<div class="ph">第 ${el.dataset.p} 页加载失败</div>`; }
+        if (el.dataset.st) return;
+        el.dataset.st = 'loading';
+        try { await renderPdfPageInto(el, f.id, Number(el.dataset.p)); if (ink && el.isConnected) ink.attach(el, Number(el.dataset.p)); el.dataset.st = 'done'; freePage(el); } catch (e) { el.dataset.st = 'fail'; el.innerHTML = `<div class="ph">第 ${el.dataset.p} 页加载失败</div>`; }
       }), { root: body, rootMargin: '800px' });
-      $$('.pdfpage', body).forEach(el => io.observe(el));
+      const farIo = new IntersectionObserver(ents => {
+        if (!body.isConnected) { farIo.disconnect(); io.disconnect(); return; }   // 换了模式 / 关掉了：不再管这批页
+        ents.forEach(en => { if (en.isIntersecting) far.delete(en.target); else { far.add(en.target); freePage(en.target); } });
+      }, { root: body, rootMargin: Math.max(2400, body.clientHeight * 3) + 'px 0px' });
+      $$('.pdfpage', body).forEach(el => { io.observe(el); farIo.observe(el); });
     } else $$('.docpage', body).forEach(el => ink.attach(el, Number(el.dataset.p)));
     const sel = mode === 'pair' ? '.pair' : pdf ? '.pdfpage' : '.docpage';
     const cur = new IntersectionObserver(ents => ents.forEach(en => { if (en.isIntersecting && en.intersectionRatio > .3) { const p = Number(en.target.dataset.p); host.dataset.page = p; const pg = $('#dv-page', host); if (pg) pg.textContent = `${p}/${n}`; onPage && onPage(p); } }), { root: body, threshold: [.3] });
@@ -3004,7 +3103,8 @@ async function renderDesk(noteId) {
     // 「＋到画板」：在笔记画布里给这一页开一块（已经有就直接跳过去），去中间写
     // （以前写进了旧的 board.pages，换成无限画布后那里已经不显示了，点了没反应）
     left._onAddPage = async (fid, page) => {
-      if (Board.current) await Board.current.flush();
+      // 只在画板开着的正是这份笔记时先存一下（画板卸掉后 Board.current 会是 null）；flush 也会把库里最新的其他字段拷回 note，下面整条写回时不会盖掉
+      if (Board.current && Board.current.note && Board.current.note.id === note.id) await Board.current.flush();
       const wd = Board.world(note);
       if (multi()) {
         // 多份课件：只在这份课件自己的块里找 / 开块；编号整份笔记不撞号，页码另记
@@ -3039,7 +3139,7 @@ async function renderDesk(noteId) {
     viewer = mountDocViewer(left, full, { note, course });   // 不自动联动，页码自己看
     deskLock = ms => { lockBoard = Date.now() + ms; };
   };
-  $('#dk-file').onchange = async e => { if (e.target.value === '__add') { e.target.value = fileId || ''; noteFilesModal(note, course, () => renderDesk(note.id)); return; } if (!e.target.value) { e.target.value = fileId || ''; return; } if (Board.current) await Board.current.flush(); fileId = e.target.value; note.deskFile = fileId; pinAiFiles(note); if (!(note.sourceFileIds || []).includes(fileId)) note.sourceFileIds = [...(note.sourceFileIds || []), fileId]; await DB.put('notes', note); showDoc(); if (midTab === 'note' && multi()) showMid('note'); };
+  $('#dk-file').onchange = async e => { if (e.target.value === '__add') { e.target.value = fileId || ''; noteFilesModal(note, course, () => renderDesk(note.id)); return; } if (!e.target.value) { e.target.value = fileId || ''; return; } if (Board.current && Board.current.note && Board.current.note.id === note.id) await Board.current.flush(); fileId = e.target.value; note.deskFile = fileId; pinAiFiles(note); if (!(note.sourceFileIds || []).includes(fileId)) note.sourceFileIds = [...(note.sourceFileIds || []), fileId]; await DB.put('notes', note); showDoc(); if (midTab === 'note' && multi()) showMid('note'); };
   // 这份笔记有好几份课件：中间的笔记只显示左边选中那份课件的部分
   const multi = () => (note.sourceFileIds || []).filter(id => files.some(f => f.id === id)).length > 1;
   showDoc();
@@ -3659,15 +3759,20 @@ const Learn = (() => {
       }));
       if (!items.length) throw new Error('没整理出内容，再点一次');
       // 同一节课重复整理时替换旧的，别堆成几十条
-      note.todo = TODO(note).filter(x => x.sessionId !== session.id).concat(items);
-      await DB.put('notes', note);
+      // AI 要跑十几秒：拿库里最新那条，只改 todo，不用开始时拿到的旧 note 整条写回（会盖掉这期间存的手写、重点等）
+      const cur = await DB.patch('notes', note.id, n => { n.todo = TODO(n).filter(x => x.sessionId !== session.id).concat(items); });
+      if (!cur) throw new Error('这份笔记已经被删掉了，整理结果没有保存');
+      note.todo = cur.todo; note.updatedAt = cur.updatedAt;
       return items;
     } finally { job.done(); }
   }
   async function todoToggle(note, id) {
     const it = TODO(note).find(x => x.id === id); if (!it) return;
-    it.done = !it.done; it.doneAt = it.done ? Date.now() : 0;
-    await DB.put('notes', note);
+    // 按你眼前看到的状态翻过来；写的时候拿库里最新那条，只改这一条待办（这里的 note 常常就是画板正抓着的那个对象，整条写回会盖掉别的字段）
+    const done = !it.done, doneAt = done ? Date.now() : 0;
+    const cur = await DB.patch('notes', note.id, n => { const x = TODO(n).find(y => y.id === id); if (!x) return false; x.done = done; x.doneAt = doneAt; });
+    if (!cur) return;
+    note.todo = cur.todo; note.updatedAt = cur.updatedAt;
   }
 
   /* ==================== 4. 老师亲口划的重点 ==================== */
