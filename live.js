@@ -841,6 +841,7 @@ class LiveSession {
     await this.flushAudio();
     // 最后这次存盘失败（多半是存储满了）也要把录音正常收掉，不然按钮一直卡在「正在收尾…」、侧栏一直显示在录。
     // 前面每隔一两秒都存过，丢的最多是最后几句；失败原因记在 saveError 里，界面上会提示。
+    clearTimeout(this.saveTimer); this.saveTimer = null;
     try { await this.save(); } catch (e) { this.saveError = e; }
     this.closed = true;   // 之后这个对象不再整条写库
     try { AI.Costs.add('live', { sec: this.elapsed(), sessions: 1 }); } catch (e) {}
