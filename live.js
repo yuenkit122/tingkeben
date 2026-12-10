@@ -473,12 +473,20 @@ class LiveSession {
     this.transcriber.start();
     try { this.wake = await navigator.wakeLock?.request('screen'); } catch (e) { /* 不支持就算了 */ }
     // 切走再回来：屏幕常亮会被系统收回，音频也可能被暂停，回来时都补上（iPad 上最常见）
+    // 切到后台 / 页面要关掉时：还有没存的转写（等着 1.5 秒后存的那次）就马上存，免得被系统挂起或关窗时丢掉最后几句
+    this._flush = () => {
+      if (this.stopped || this.closed || !this.saveTimer) return;
+      clearTimeout(this.saveTimer); this.saveTimer = null;
+      this.save().catch(() => {});   // 尽力而为；真存不进去，下一次定时存盘会照常提示
+    };
     this._vis = async () => {
+      if (document.visibilityState === 'hidden') { this._flush(); return; }
       if (this.stopped || document.visibilityState !== 'visible') return;
       this.capture && this.capture.wake();
       try { this.wake = await navigator.wakeLock?.request('screen'); } catch (e) {}
     };
     document.addEventListener('visibilitychange', this._vis);
+    window.addEventListener('pagehide', this._flush);
     this.lastTextAt = Date.now(); this.loudNoText = 0; this.lastKickAt = 0;
     this.watchQuiet();
     this.watchSegments();
@@ -836,6 +844,7 @@ class LiveSession {
     this.stopped = true; clearTimeout(this.draftTimer); clearInterval(this.quietTimer); clearInterval(this.segTimer);
     clearTimeout(this.saveTimer); this.saveTimer = null;
     if (this._vis) document.removeEventListener('visibilitychange', this._vis);
+    if (this._flush) window.removeEventListener('pagehide', this._flush);
     this.capture && this.capture.stop();
     this.endSec = this.elapsed();   // 时长在停止采集这一刻定下来。以前等转写、等翻译收尾的那二十几秒也算进时长，接着录时时间轴就往后错
     await (this.transcriber && this.transcriber.stop());

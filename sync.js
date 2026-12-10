@@ -160,6 +160,9 @@ const Sync = (() => {
 
   let running = null, timer = null, lastErr = '', nextAt = 0, retryN = 0, pending = 0, lastResult = null, counts = null, remoteItems = null;
   let prog = null; // 正在同步时：{ done, total, label, bytesDone, bytesTotal }
+  // 本机数据最后一次改动的时间（DB.put / 删除 / 导入备份时 schedule() 不带参数调用，就记一下）。
+  // 同步结束时拿它和本轮开始时间比，就知道同步期间有没有新改动，不用再把四张表全读一遍
+  let dirtyAt = 0;
   const listeners = new Set();
   const AUTO = 'tingkeben.autoSync';
   const auto = () => localStorage.getItem(AUTO) !== '0';
@@ -179,8 +182,13 @@ const Sync = (() => {
     sizes.set(k, { u, n }); return n;
   };
   function recount() {
+    if (!ready()) return;   // 没登录云服务时这些数字没人看，不用把四张表读一遍
+    const live = typeof State !== 'undefined' && State.live;
+    // 录音时每一两秒就存一句：已经排上的那次数数不往后推，不然一直讲就一直数不成，侧栏一直说「都同步了」
+    if (live && countTimer) return;
     clearTimeout(countTimer);
     countTimer = setTimeout(async () => {
+      countTimer = null;
       const last = Number(localStorage.getItem(LAST) || 0), tb = tombs(), items = remoteItems;
       const by = {}, sum = { total: 0, synced: 0, up: 0, down: 0, del: 0, blobs: 0, blobsLocal: 0, blobsCloud: 0, bytes: 0, blobBytes: 0, upBytes: 0, downBytes: 0 };
       const haveBlobs = await DB.blobIds();
@@ -211,7 +219,7 @@ const Sync = (() => {
       counts = { by, ...sum, exact: !!items };
       pending = sum.up + sum.del;
       emit();
-    }, (typeof State !== 'undefined' && State.live) ? 8000 : 250);   // 录音时每一两秒就存一次转写，别每次都把四张表全扫一遍（iPad 上费电、会卡）
+    }, live ? 8000 : 250);   // 录音时每一两秒就存一次转写，别每次都把四张表全扫一遍（iPad 上费电、会卡）
   }
   // 打开同步面板时看一眼云端索引（只读一个小文件），「要下载几条」才准
   async function peek() {
@@ -219,9 +227,17 @@ const Sync = (() => {
     try { const r = await getJSON('tingkeben/index.json'); remoteItems = (r && r.items) || {}; recount(); } catch (e) {}
   }
 
-  function schedule(ms = 2000) {
-    recount();
+  // 不带参数 = 本机数据真的改了（db.js 的 DB.put、tomb()、导入备份）；带毫秒数的是「过一会儿同步一下」，不算改动
+  function schedule(ms) {
+    if (ms === undefined) dirtyAt = Date.now();
+    ms = ms || 2000;
+    // 马上就要同步的，「还有几条没同步」交给同步结束时去数；不会马上同步（没开自动 / 断网）才现在数。
+    // 但眼下数出来是「全部已同步」时要马上数一次，不然侧栏在这一轮同步前（录音时最长一分钟）一直说都同步了
+    if (!(ready() && auto() && navigator.onLine !== false) || !pending) recount();
     if (!ready() || !auto()) return;
+    // 录音时每句都会存一次转写：最多一分钟同步一次。已经排上、一分钟内就到的那一轮不往后推（不然一直讲就一直同步不了）；
+    // 排得更晚的（比如断网后出错重试退避到 5、10 分钟）拉回到一分钟后
+    if (typeof State !== 'undefined' && State.live) { ms = Math.max(ms, 60000); if (timer && nextAt && nextAt <= Date.now() + ms) return; }
     clearTimeout(timer); nextAt = Date.now() + ms; emit();
     timer = setTimeout(() => { nextAt = 0; syncNow({ silent: true, auto: true }); }, ms);
   }
@@ -235,6 +251,8 @@ const Sync = (() => {
     clearTimeout(timer); nextAt = 0;
     running = (async () => {
       const t0 = Date.now();
+      const hadItems = !!remoteItems;   // 这次打开后还没拿到过云端索引 = 首次，结束时要数一遍
+      let nOps = 0;                      // 本轮真要做的事（上传 / 下载 / 删除）有几件
       const lastSync = Number(localStorage.getItem(LAST) || 0);
       prog = { done: 0, total: 0, label: '检查云端…', bytesDone: 0, bytesTotal: 0 }; emit();
       const tick = (label, bytes = 0) => { prog.done++; prog.label = label; prog.bytesDone += bytes; onProgress && onProgress(`${prog.done} / ${prog.total} · ${label}`); emit(); };
@@ -282,6 +300,7 @@ const Sync = (() => {
           }
         }
         for (const [key, t] of Object.entries(tb)) { const rm = items[key]; if (!rm || (!rm.d && t >= rm.u)) ops.push({ kind: 'delRemote', key, t, rm }); }
+        nOps = ops.length;
         prog.total = ops.length; prog.bytesTotal = ops.reduce((a, o) => a + (o.bytes || 0), 0);
         prog.label = ops.length ? '开始同步' : '已经是最新'; emit();
 
@@ -433,8 +452,13 @@ const Sync = (() => {
         if (auto() && !/登录过期/.test(e.message)) { const wait = [30, 60, 120, 300, 600][Math.min(retryN++, 4)] * 1000; clearTimeout(timer); nextAt = Date.now() + wait; timer = setTimeout(() => { nextAt = 0; syncNow({ silent: true, auto: true }); }, wait); }
         throw e;
       } finally {
-        running = null; prog = null; recount(); emit();
-        if (!lastErr) for (const st of STORES) { if ((await DB.all(st)).some(r => stamp(r) > t0)) { schedule(3000); break; } }
+        running = null; prog = null;
+        // 只在真有上传下载、首次、或出错时重数「还有几条没同步」：两边都没变的空轮不用再把四张表读一遍。
+        // 出错也要数：schedule() 指望同步结束时来数，同步失败了不数，侧栏会一直显示「都同步了」
+        if (nOps || !hadItems || lastErr) recount();
+        emit();
+        // 同步这几秒里本机又改了东西（db.js 每次存盘都会调 schedule() 记下 dirtyAt）：再排一轮把它传上去
+        if (!lastErr && dirtyAt > t0) schedule(3000);
       }
     })();
     return running.catch(() => null);
@@ -492,7 +516,7 @@ const Sync = (() => {
     if (!r.ok) throw new Error(path === '/register' && r.status === 404 ? '这个云服务还是旧版，不支持邀请码注册（要先升级 Worker）' : j.error || ('登录失败 ' + r.status));
     // 换了账号：把上一个账号的同步进度清掉，不然会以为「云端都有了」而漏传
     const old = Settings.load();
-    if (old.cloudUrl && (old.cloudUrl !== url || (old.cloudUser || '') !== (j.name || ''))) { localStorage.removeItem(LAST); }
+    if (old.cloudUrl && (old.cloudUrl !== url || (old.cloudUser || '') !== (j.name || ''))) { localStorage.removeItem(LAST); remoteItems = null; }   // 上一个账号的云端索引也不能拿来数
     Settings.save({ cloudUrl: url, cloudToken: j.token, cloudUser: j.name || '', cloudRole: j.role || '' });
     // 云端有保管的 key 就拿下来；没有就把本机的存上去
     const v = await getJSON('tingkeben/vault.json');
@@ -518,7 +542,7 @@ const Sync = (() => {
   function logout(clearKeys) {
     const patch = { cloudToken: '', cloudRole: '' };
     if (clearKeys) VAULT_KEYS.forEach(k => { if (/Key$/.test(k)) patch[k] = ''; });
-    Settings.save(patch); started = false; emit();
+    Settings.save(patch); started = false; remoteItems = null; emit();   // 退出后云端索引作废，下次登录（可能换了账号）重新拿
   }
   let vaultMute = false, vaultTimer = null;
   async function pushVault() {
@@ -548,7 +572,8 @@ const Sync = (() => {
     started = true;
     const go = () => auto() && syncNow({ silent: true, auto: true });
     setTimeout(go, 1500);
-    setInterval(() => { if (document.visibilityState === 'visible' && !running) go(); }, 30000);
+    // 录音时不跑这个 30 秒的轮询：录音期间靠存盘触发的 schedule()（最多一分钟一次），停止录音后会补一次
+    setInterval(() => { if (document.visibilityState === 'visible' && !running && !(typeof State !== 'undefined' && State.live)) go(); }, 30000);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') go(); else schedule(2000); });
     window.addEventListener('online', () => { lastErr = ''; schedule(1000); });
     window.addEventListener('offline', () => { lastErr = '没有网络，联网后会自动同步'; emit(); });

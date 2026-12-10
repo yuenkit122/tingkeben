@@ -3383,7 +3383,10 @@ function deskLive(note, course, el) {
     const b = $('#dk-stop', el); b.disabled = true; $('#l-status', el).textContent = '正在收尾…';
     let rec = sess.record;
     try { rec = await sess.stop(); } catch (e) { sess.saveError = sess.saveError || e; }
-    State.live = null; clearInterval(tick); renderSide();
+    State.live = null; clearInterval(tick);
+    // 录音期间同步被放慢了：停了就 2 秒后补一次，转写尽快上云
+    if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住录音挂到笔记上
+    renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
     // 挂到开录时那份笔记上（开始时已经挂过，这里兜底）；中途切到别的笔记再点停止，不会挂错地方
     const owner = sess.noteId && sess.noteId !== note.id ? await DB.get('notes', sess.noteId) : null;

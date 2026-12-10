@@ -2195,12 +2195,33 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
     const pages = $('.nb-pages', host);
     const ink = DocInk.controller(full);   // 这里的课件也能直接用笔写，和文档查看器存在同一份 f.ink
     if (pdf) {
+      // 和课件查看器（study.js mountDocViewer）一样：离视口 600px 内才画；滚出上下 3 屏（至少 2400px）以外，
+      // 就把这一页的底图内存还掉，回来时再画。释放范围必须比开始画的范围大，不然会来回画。
+      // 标注笔迹存在 f.ink 里，不会丢；正写到一半的那一页 ink.release 会拒绝，这次先不放
+      const far = new Set();   // 现在在「很远」那一圈外面的页
+      const freePage = node => {
+        if (node.dataset.st !== 'done' || !far.has(node)) return;
+        const c = node.querySelector('canvas:not(.docink)');
+        if (!c || !c.width || !c.height) return;
+        if (!ink.release(node)) return;
+        // 先按原来的长宽比把页高锁住，清掉画布后这一页不会变矮，滚动位置不乱（重画时 renderPdfPageInto 会解开）
+        node.style.aspectRatio = c.width + ' / ' + c.height;
+        c.width = 0; c.height = 0;
+        const tl = node.querySelector('.textLayer'); if (tl) tl.remove();
+        delete node.dataset.st; io.observe(node);   // 标回「没画」，滚回来时重新画
+      };
       const io = new IntersectionObserver(ents => ents.forEach(async en => {
         if (!en.isIntersecting) return;
-        const node = en.target; if (node.dataset.done) return; node.dataset.done = '1';
-        try { await renderPdfPageInto(node, f.id, Number(node.dataset.p)); if (node.isConnected) ink.attach(node, Number(node.dataset.p)); } catch (e) { node.innerHTML = `<div class="ph">第 ${node.dataset.p} 页加载失败</div>`; }
+        const node = en.target; io.unobserve(node);
+        if (node.dataset.st) return;
+        node.dataset.st = 'loading';
+        try { await renderPdfPageInto(node, f.id, Number(node.dataset.p)); if (node.isConnected) ink.attach(node, Number(node.dataset.p)); node.dataset.st = 'done'; freePage(node); } catch (e) { node.dataset.st = 'fail'; node.innerHTML = `<div class="ph">第 ${node.dataset.p} 页加载失败</div>`; }
       }), { root: pages, rootMargin: '600px' });
-      $$('.nb-page', host).forEach(x => io.observe(x));
+      const farIo = new IntersectionObserver(ents => {
+        if (!pages.isConnected) { farIo.disconnect(); io.disconnect(); return; }   // 换了课件 / 离开了这页：不再管这批页
+        ents.forEach(en => { if (en.isIntersecting) far.delete(en.target); else { far.add(en.target); freePage(en.target); } });
+      }, { root: pages, rootMargin: Math.max(2400, pages.clientHeight * 3) + 'px 0px' });
+      $$('.nb-page', host).forEach(x => { io.observe(x); farIo.observe(x); });
     } else $$('.nb-page', host).forEach(x => ink.attach(x, Number(x.dataset.p)));
     let rz; const ro = new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(() => { if (!pages.isConnected) { ro.disconnect(); return; } ink.resize(); }, 150); }); ro.observe(pages);
     let ticking = false;
@@ -2339,8 +2360,15 @@ const liveUI = {
         el = document.createElement('div'); el.className = 'cap'; el.dataset.id = g.id;
         box.appendChild(el); this.els.set(g.id, el);
       }
+      // 省电：这一句和上次画的时候完全一样（capHTML 用到的字段 + 各种标记都没变），就不再拼一遍 HTML。
+      // 一节课几百句，以前每来一句都把全部句子重新拼、重新转义一遍
+      const fl = (g.important ? 1 : 0) | (g.starred ? 2 : 0) | (g.confused ? 4 : 0), k = el._k;
+      if (k && k.status === g.status && k.t === g.t && k.en === g.en && k.zh === g.zh && k.zhDraft === g.zhDraft && k.by === g.by && k.fl === fl) continue;
+      el._k = { status: g.status, t: g.t, en: g.en, zh: g.zh, zhDraft: g.zhDraft, by: g.by, fl };
       const html = capHTML(g);
-      if (el._html !== html || el._cf !== !!g.confused) { el.innerHTML = html; el._html = html; el._cf = !!g.confused; el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : ''); const r = $('[data-retry]', el); if (r) r.onclick = () => State.live && State.live.retry(g.id); }
+      // 标记（重点 / 星标 / 没听懂）只改外框样式、不改内容，所以每次都要设；以前放在下面的 if 里，录音中点「标记重点」不会高亮
+      el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : '');
+      if (el._html !== html) { el.innerHTML = html; el._html = html; const r = $('[data-retry]', el); if (r) r.onclick = () => State.live && State.live.retry(g.id); }
     }
     if (this.follow) box.scrollTop = box.scrollHeight;
   },
@@ -2357,7 +2385,15 @@ const liveUI = {
     el.className = 'pill ' + cls; el.textContent = txt;
   },
   error(m) { toast(m, 7000); const el = $('#l-err'); if (el) { el.hidden = false; el.textContent = m; } },
-  level(r) { const el = $('#l-level'); if (el) el.style.width = Math.min(100, r * 400) + '%'; },
+  // 音量条：以前每 0.1 秒改一次 width（还带过渡），整节课页面都在重新排版。
+  // 现在条本身铺满，用 scaleX 伸缩（只走合成，不排版）；变化不到 3% 就不写；窗口看不见时也不写
+  level(r) {
+    const el = $('#l-level'); if (!el || document.hidden) return;
+    const v = Math.max(0, Math.min(1, (Number(r) || 0) * 4));
+    if (el._lv === undefined) { el.style.width = '100%'; el.style.transformOrigin = 'left center'; el.style.transition = 'none'; el._lv = -1; }
+    if (Math.abs(v - el._lv) < 0.03) return;
+    el._lv = v; el.style.transform = 'scaleX(' + v.toFixed(3) + ')';
+  },
   /* 10 分钟没听到声音：不自动停，问一句（学 Otter 的 NO_SPEECH，但决定权留给人） */
   quiet(mins) {
     const el = $('#l-quiet'); if (!el) return;
@@ -2421,6 +2457,8 @@ function renderLiveRunning() {
     let rec = sess.record;
     try { rec = await sess.stop(); } catch (e) { sess.saveError = sess.saveError || e; }
     State.live = null; clearInterval(tick);
+    // 录音期间同步被放慢了（最后那次存盘时还在录音，只排到很久以后）：停了就 2 秒后补一次，转写尽快上云
+    if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住后面跳回放页
     renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
     // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
@@ -3461,20 +3499,28 @@ const SyncUI = (() => {
     const last = '最近同步 ' + when(st.at);
     if (!st.online) return { k: 'bad', title: n ? `${n} 个没同步 · 没网络` : '没有网络', sub: '联网后自动同步 · ' + last, p: ratio, green: true };
     if (st.err) return { k: 'bad', title: '同步出错' + (n ? ` · ${n} 个没同步` : ''), sub: st.err + (st.nextAt ? ` · ${secs(st.nextAt)} 秒后重试` : ''), p: ratio, green: true };
-    if (n) return { k: 'wait', title: `还有 ${n} 个没同步`, sub: (st.auto ? (st.nextAt ? `${secs(st.nextAt)} 秒后自动同步` : '马上自动同步') : '自动同步已关') + ' · ' + last, p: ratio, green: true };
+    if (n) return { k: 'wait', title: `还有 ${n} 个没同步`, sub: (st.auto ? (st.nextAt ? (State.live ? '录音中，稍后自动同步' : `${secs(st.nextAt)} 秒后自动同步`) : '马上自动同步') : '自动同步已关') + ' · ' + last, p: ratio, green: true };
     return { k: 'ok', title: c ? `全部已同步 ${c.synced} / ${c.total}` : '已同步', sub: last, p: c ? 100 : null, green: true };
   }
 
   function render() {
     const st = Sync.status(), x = state(st);
     const box = $('#syncbox');
-    if (box) box.innerHTML = `<button class="syncbox-btn s-${x.k}" id="sb-open" title="同步详情">
+    // 省电：这个函数每秒都可能跑一次。先把整段拼好，和上次写进去的比一比，一样就不动 DOM
+    const h = `<button class="syncbox-btn s-${x.k}" id="sb-open" title="同步详情">
         <span class="sb-row"><span class="sb-dot"></span><b>${esc(x.title)}</b></span>
         ${x.p != null ? `<span class="sb-bar ${x.green ? 'green' : ''}"><i style="width:${x.p}%"></i></span>` : ''}
         <span class="sb-sub">${esc(x.sub)}</span></button>`;
+    if (box && box._h !== h) { box._h = h; box.innerHTML = h; }
     const dot = $('#syncdot'), n = unsynced(st.counts);
     // 没登录云服务时不挂这个浮标：首页已经有提示，手机上也别挡着标题
-    if (dot) { dot.hidden = x.k === 'off'; dot.className = 'syncdot s-' + x.k; dot.innerHTML = `<span class="sb-dot"></span>${x.k === 'run' ? (x.p || 0) + '%' : x.k === 'ok' ? '✓ 已同步' : n ? n + ' 个没同步' : '!'}`; }
+    if (dot) {
+      const off = x.k === 'off', cls = 'syncdot s-' + x.k, dh = `<span class="sb-dot"></span>${x.k === 'run' ? (x.p || 0) + '%' : x.k === 'ok' ? '✓ 已同步' : n ? n + ' 个没同步' : '!'}`;
+      if (dot.hidden !== off) dot.hidden = off;
+      if (dot.className !== cls) dot.className = cls;
+      if (dot._h !== dh) { dot._h = dh; dot.innerHTML = dh; }
+    }
+    // 按钮被换掉（或侧栏重画过）后要重新绑；没换时再绑一次也没坏处
     const ob = $('#sb-open'); if (ob) ob.onclick = open;
     const mbox = $('#modal-box'); if (mbox && mbox.dataset.syncui && !$('#modal').hidden) paintDetail(mbox);
   }
@@ -3536,7 +3582,8 @@ const SyncUI = (() => {
 
   Sync.listeners.add(render);
   setInterval(render, 1000 * 30);
-  setInterval(() => { const st = Sync.status(); const mb2 = $('#modal-box'); if (st.nextAt || (mb2 && mb2.dataset.syncui)) render(); }, 1000);
+  // 倒计时每秒刷一下；录音时侧栏不跟着每秒刷（录音时同步本来就一分钟最多一次，省电），同步详情窗口开着时照刷
+  setInterval(() => { const st = Sync.status(); const mb2 = $('#modal-box'); const ui = mb2 && mb2.dataset.syncui; if ((st.nextAt && !State.live) || ui) render(); }, 1000);
   return { render, open };
 })();
 
