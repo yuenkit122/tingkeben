@@ -349,6 +349,8 @@ const ExportPack = (() => {
     const run = running = { title: opts.title, text: '', think: '', ctl, repaint: null };
     const job = Jobs.start('export', '学习讲义：' + opts.title);
     const src = m.files.reduce((n, f) => n + (f.text || '').length, 0) + m.notes.reduce((n, x) => n + (x.markdown || '').length, 0);
+    // 材料特别多时先提醒一句：可能超过 AI 一次能读的量（真超了会报错），也更贵、更慢
+    try { const all = handoutPrompt(m, opts).length; if (all > 400000) toast(`这次选的材料很多（约 ${Math.round(all / 10000)} 万字），会比较慢、比较贵；如果失败，少选几份分开做。`, 8000); } catch (e) {}
     job.phase('正在连接 DeepSeek', 0, .04, { expectSec: 3 });
     let phase = 0;
     (async () => {
