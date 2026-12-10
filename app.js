@@ -2180,14 +2180,15 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
     const pdf = isPdf(f);
     if (!pdf) autoPdf(f);
     const textPages = pdf ? [] : splitPages(full.text); // 只切一次（以前每画一页都把全文重新切一遍）
-    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (textPages.length || 1);
+    const maxN = textPages.reduce((a, x) => Math.max(a, x.n), 0); // 页码可能有跳号（比如空白页没有标记），按最大页码排
+    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (Math.max(textPages.length, maxN) || 1);
     if (!n) { host.innerHTML = '<div class="empty">这份课件读不出页数</div>'; return; }
     host.innerHTML = `<div class="nb-head">${pdfs.length > 1
       ? `<select id="nb-file" class="dk-sel">${pdfs.map(x => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
       : `<b class="grow">${esc(f.name)}</b>`}<span class="hint">${n} 页</span></div>
       <div class="nb-pages" id="nb-pages">${Array.from({ length: n }, (_, i) => i + 1).map(p => {
         if (pdf) return `<div class="pdfpage nb-page" data-p="${p}"><div class="ph">第 ${p} 页</div><span class="pnum">P${p}</span></div>`;
-        const txt = (textPages.find(x => x.n === p) || textPages[p - 1] || {}).text || '';
+        const txt = (textPages.find(x => x.n === p) || {}).text || '';
         return `<div class="docpage nb-page" data-p="${p}"><div class="doc-text">${esc(txt)}</div><span class="pnum">P${p}</span></div>`;
       }).join('')}</div>`;
     const sel = $('#nb-file', host); if (sel) sel.onchange = async () => { cur = sel.value; if (onFile) await onFile(cur); const x = await draw(); if (onReady) onReady(x); };
