@@ -22,6 +22,8 @@ const SHELL = [
 // 外部库也缓存一份，否则断网时 pdf.js / marked 拿不到，页面直接白屏。
 const CDN = [
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+  // pdf.js 真正干活的 worker：漏了它，断网时 PDF 课件打不开、也读不出文字
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js',
