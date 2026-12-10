@@ -120,6 +120,14 @@ const DB = (() => {
       return tx(store, 'readwrite', s => req2p(s.put(obj)));
     },
     get: (store, id) => tx(store, 'readonly', s => req2p(s.get(id))),
+    // 只改自己负责的字段：先读库里最新那条交给 fn 改，再写回；记录已被删就不写，返回 null。fn 返回 false 表示不用写
+    async patch(store, id, fn, opts) {
+      const cur = await this.get(store, id);
+      if (!cur) return null;
+      if (fn(cur) === false) return cur;
+      await this.put(store, cur, opts);
+      return cur;
+    },
     del(store, id, opts) {
       if (SYNCED.includes(store) && !(opts && opts.fromSync) && typeof Sync !== 'undefined') Sync.tomb(store, id);
       const p = tx(store, 'readwrite', s => req2p(s.delete(id)));
