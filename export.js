@@ -224,7 +224,7 @@ const ExportPack = (() => {
   const cleanMd = s => String(s || '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n{3,}/g, '\n\n').trim();
   const attr = s => String(s ?? '').replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
   const today = () => new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' });
-  const noteSessIds = n => [...new Set([].concat(n.sessionIds || [], n.sessionId || []).filter(Boolean))];
+  const noteSessIds = noteSessionIds;   // study.js 里那一个，全项目只留一份
   const noteHasText = n => !!(String(n.markdown || '').trim() || String(n.extraNotes || '').trim());
 
   /* 录音转写：一句一行。只开了英文转写时没有中文那一行 */

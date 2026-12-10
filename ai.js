@@ -79,7 +79,15 @@ const AI = (() => {
       if (e.name === 'AbortError') throw e;
       throw new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0);
     }
-    if (!res.ok) throw new AIError(friendly(p.label, res.status, await res.text()), res.status);
+    if (!res.ok) {
+      const raw = await res.text();
+      // 材料超过模型一次能读的长度：单独标出来（tooLong），问 AI 那边会自动少带一些再试
+      if ((res.status === 400 || res.status === 413) && /context|too long|too large|maximum|max.{0,12}(length|tokens)|token limit|exceed/i.test(raw)) {
+        const err = new AIError(`${p.label} 说这次给的材料太长，一次读不下。少选几份课件 / 录音再试。`, res.status);
+        err.tooLong = true; throw err;
+      }
+      throw new AIError(friendly(p.label, res.status, raw), res.status);
+    }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '', text = '', think = '';
