@@ -260,7 +260,7 @@ class LiveTranscriber {
       let msg; try { msg = JSON.parse(raw); } catch (e) { return; }
       if (msg.setupComplete) {
         if (ws._retired) return;   // 已经被换下去的连接晚到的握手：不能再把它当成正在用的那条
-        ws._ready = true; this.retries = 0;
+        ws._ready = true; this.retries = 0; this.quotaTold = false;
         if (isRotation && this.ws && this.ws !== ws) {
           const old = this.ws;
           this.ws = ws;
@@ -310,10 +310,16 @@ class LiveTranscriber {
       this.retries++;
       // 以前连续断 6 次（大约半分钟）就永久放弃，教室 Wi-Fi 掉一下，后面整节课都没有转写。
       // 现在一直重连：前几次很快，之后每 10 秒一次；只在第 7 次时提醒一句。
-      if (this.retries === 7) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
+      // 额度用完 / 请求太频繁被断开：不是网络问题，别说「网络恢复后会自动接上」
+      const quota = /quota|RESOURCE_EXHAUSTED|exceed|billing|rate limit/i.test(ev.reason || '');
+      if (quota && !this.quotaTold) {
+        this.quotaTold = true;
+        this.onError && this.onError('Gemini 的额度用完了（或者请求太频繁），实时转写暂时停了，会每分钟再试一次。录音还在继续保存，课后可以听录音。可以到「设置」换一个 Gemini key。');
+      }
+      if (this.retries === 7 && !quota) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
       this.onStatus && this.onStatus('reconnecting');
       clearTimeout(this.retryTimer);
-      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws) this.open(false); }, this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
+      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws) this.open(false); }, quota ? 60000 : this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
     };
     if (isRotation) this.pending = ws; else this.ws = ws;
   }

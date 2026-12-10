@@ -40,6 +40,7 @@ const Extract = (() => {
   async function pdfText(buf, onProgress) {
     const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
     const out = [];
+    try {
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const tc = await page.getTextContent();
@@ -54,9 +55,14 @@ const Extract = (() => {
       if (line.trim()) lines.push(line.trim());
       const pageText = lines.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
       out.push(`[第${i}页]\n${pageText}`);
+      try { page.cleanup(); } catch (e) {}
       onProgress && onProgress(i / pdf.numPages);
     }
     return { text: out.join('\n\n'), pages: pdf.numPages };
+    } finally {
+      // 读完就放掉：从 Moodle 一次导几十个 PDF 时，不放的话 iPad 内存一直涨
+      try { pdf.destroy(); } catch (e) {}
+    }
   }
 
   function xmlTexts(xml, paraTag, textTag) {
@@ -74,16 +80,46 @@ const Extract = (() => {
 
   async function pptxText(buf) {
     const zip = await JSZip.loadAsync(buf);
-    const slideNames = Object.keys(zip.files)
+    const byNum = Object.keys(zip.files)
       .filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n))
-      .sort((a, b) => parseInt(a.match(/\d+/)[0]) - parseInt(b.match(/\d+/)[0]));
+      .sort((a, b) => parseInt(a.match(/slide(\d+)/)[1]) - parseInt(b.match(/slide(\d+)/)[1]));
+    // 读一个 .rels 文件：{ rId: { type, target（已换成 zip 里的完整路径） } }
+    const rels = async (path, baseDir) => {
+      const f = zip.file(path); if (!f) return {};
+      const doc = new DOMParser().parseFromString(await f.async('string'), 'application/xml');
+      const out = {};
+      for (const r of doc.getElementsByTagName('Relationship')) {
+        let t = r.getAttribute('Target') || '';
+        if (t.startsWith('/')) t = t.slice(1);
+        else { const parts = (baseDir + '/' + t).split('/'), st = []; for (const x of parts) { if (x === '..') st.pop(); else if (x && x !== '.') st.push(x); } t = st.join('/'); }
+        out[r.getAttribute('Id')] = { type: r.getAttribute('Type') || '', target: t };
+      }
+      return out;
+    };
+    // 页序按 presentation.xml 里放映的顺序来（文件编号是创建顺序：老师挪过页、删过页就和放映顺序对不上）
+    let slideNames = byNum;
+    try {
+      const pres = zip.file('ppt/presentation.xml');
+      if (pres) {
+        const pr = await rels('ppt/_rels/presentation.xml.rels', 'ppt');
+        const doc = new DOMParser().parseFromString(await pres.async('string'), 'application/xml');
+        const ordered = [...doc.getElementsByTagName('p:sldId')].map(x => (pr[x.getAttribute('r:id')] || {}).target).filter(t => t && zip.file(t));
+        if (ordered.length) slideNames = ordered;
+      }
+    } catch (e) { slideNames = byNum; }
     const out = [];
-    for (const n of slideNames) {
-      const num = parseInt(n.match(/slide(\d+)/)[1]);
+    for (let i = 0; i < slideNames.length; i++) {
+      const n = slideNames[i], num = i + 1;
       const xml = await zip.file(n).async('string');
       const lines = xmlTexts(xml, 'a:p', 'a:t');
       let block = `[第${num}页]\n${lines.join('\n')}`;
-      const notesFile = zip.file(`ppt/notesSlides/notesSlide${num}.xml`);
+      // 讲者备注按这一页自己的关联文件找（以前按文件编号配对：老师只给部分页写备注时，备注会挂到别的页上）
+      let notesFile = null;
+      try {
+        const sr = await rels(n.replace(/([^/]+)$/, '_rels/$1.rels'), 'ppt/slides');
+        const nr = Object.values(sr).find(r => /\/notesSlide$/.test(r.type));
+        if (nr) notesFile = zip.file(nr.target);
+      } catch (e) {}
       if (notesFile) {
         const notes = xmlTexts(await notesFile.async('string'), 'a:p', 'a:t').filter(l => !/^\d+$/.test(l));
         if (notes.length) block += `\n（讲者备注）${notes.join(' ')}`;

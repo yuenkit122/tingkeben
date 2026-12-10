@@ -27,6 +27,9 @@ fi
 back=$(git rev-parse --abbrev-ref HEAD)
 branch="ai/$name"
 git switch -c "$branch" "$base"
+# 下面要先删光再拷贝：中途出错的话退回原来的分支，别停在一个文件全被删掉的分支上
+# （开头已经确认过没有未提交的改动，所以这里 reset 不会丢东西）
+trap 'echo "❌ 中途出错了，已退回 $back，分支 $branch 已删掉。"; git reset -q --hard HEAD; git switch -q "$back"; git branch -D "$branch" >/dev/null 2>&1 || true' ERR
 # 用 AI 的版本整体替换（删掉的文件也会体现出来），但保留 .git
 git ls-files -z | xargs -0 rm -f
 rm -f "$work/BASE_COMMIT.txt"
@@ -34,6 +37,7 @@ find "$work" -name '.DS_Store' -delete; rm -rf "$work/__MACOSX"
 cp -a "$work"/. "$root"/
 git add -A
 git commit -q -m "AI 改动：$name（基于 ${base:0:7}）" || { echo "没有任何变化"; git switch -q "$back"; git branch -D "$branch"; exit 0; }
+trap - ERR
 echo; echo "===== 改动的文件 ====="; git diff --stat "$base" HEAD
 git switch -q "$back"
 cat <<TXT

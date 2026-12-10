@@ -152,6 +152,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
       <ol>
         <li>用 <b>Safari</b> 打开网页版。</li>
         <li>点分享按钮 →「添加到主屏幕」。之后从主屏幕图标打开，是全屏的独立应用。</li>
+        <li><b>注意：</b>Safari 里的网页版和主屏幕图标是<b>两份各自独立的数据</b>，认准一个用（建议只用主屏幕图标）。删掉主屏幕图标，里面的本地数据也会一起删掉；重要的东西先登录云同步，或者在「设置」里导出备份。</li>
         <li>电脑上用网页版：请用 <b>Chrome</b>（插件只支持 Chrome），不要在 Safari 和 Chrome 之间换着用，两边的数据是分开存的。</li>
       </ol>
     </div>
@@ -260,6 +261,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
   <details><summary>我的数据存在哪？</summary><div class="body"><p>在你自己的设备上。Mac 在 <code>~/Library/Application Support/听课本</code>，Windows 在 <code>%APPDATA%\听课本</code>。只有登录了云同步，数据才会传到云端。卸载应用不会删数据，要删请手动删这个文件夹。</p></div></details>
   <details><summary>不是 Monash 的学生能用吗？</summary><div class="body"><p>能。只有「从 Moodle 同步」是为 Monash 的 Moodle 写的，别的学校用不了。其余功能都一样：新建课程，把课件拖进去就行。</p></div></details>
   <details><summary>登录云同步时提示「连不上」</summary><div class="body"><p>先检查网址有没有抄错。<code>workers.dev</code> 在中国大陆的网络通常直接打不开，需要能访问外网的网络环境。校园网偶尔也会拦，换手机热点试一次。</p></div></details>
+  <details><summary>iPad 上数据不见了 / 和 Safari 里的不一样？</summary><div class="body"><p>iPad 上，Safari 标签页里的听课本和「添加到主屏幕」的图标是两份各自独立的数据，互相看不到。认准一个用。另外，删掉主屏幕图标会把它里面的本地数据一起删掉，系统不会提醒。登录云同步后数据会存一份在云端，换设备或重装后登录就能拿回来。</p></div></details>
   <details><summary>怎么更新？</summary><div class="body"><p>回到这个页面下载新版，直接覆盖安装。数据不受影响。</p></div></details>
   <details><summary>怎么卸载？</summary><div class="body"><p>Mac：把「听课本」从「应用程序」拖到废纸篓。Windows：设置 → 应用 → 找到听课本 → 卸载。数据文件夹见上面「我的数据存在哪」。</p></div></details>
 </section>
@@ -274,7 +276,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
    现在用 GitHub Releases 的「latest」地址：以后每次发新版，只要上传的文件名不变，这个页面不用改。
    mirror 填了网盘分享链接后，页面上会自动出现「用网盘下载」。 */
 const SITE = {
-  version: { app: '2.3.1', ext: '1.6.0' },
+  version: { app: '2.3.10', ext: '1.6.0' },
   mac: 'https://github.com/yuenkit122/tingkeben/releases/latest/download/Tingkeben-Mac-AppleSilicon.dmg',
   win: 'https://github.com/yuenkit122/tingkeben/releases/latest/download/Tingkeben-Windows-x64-Setup.exe',
   ext: 'https://github.com/yuenkit122/tingkeben/releases/latest/download/tingkeben-helper.zip',

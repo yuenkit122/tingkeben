@@ -14,7 +14,7 @@
 
 用户界面和代码注释都是**简体中文**，请保持。面向的用户不是程序员，提示文字要说人话。
 
-当前版本：**2.3.9（构建号 12101600）**，见 `index.html` 里的 `<meta name="tkb-build">`。
+当前版本：**2.3.10（构建号 12102010）**，见 `index.html` 里的 `<meta name="tkb-build">`。
 
 ## 2. 文件地图
 
@@ -48,7 +48,7 @@
 2. **代码里绝不能出现任何 API key**。key 只存在用户浏览器的 localStorage 里。
 3. **发新版本要改三处构建号，保持一致**（格式 `MMDDHHmm`，例如 `12091530`）：
    - `index.html` 里所有 `?v=xxxxxxxx`
-   - `index.html` 里 `<meta name="tkb-build" content="..." data-version="2.3.x">`
+   - `index.html` 里 `<meta name="tkb-build" content="..." data-version="2.3.x">`（`content` 写这次更新的时间，ISO 格式，如 `2026-12-10T12:10:00.000Z`；`data-version` 写版本号。构建号本身只出现在 `?v=` 和 `sw.js` 里）
    - `sw.js` 里的 `const V = 'xxxxxxxx'`
    新加 JS 文件的话，`index.html` 和 `sw.js` 的 `SHELL` 列表都要加。
 4. 用户数据结构（IndexedDB、R2 上的 JSON）**要向后兼容**：旧数据必须还能读。改结构就写迁移。

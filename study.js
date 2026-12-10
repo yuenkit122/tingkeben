@@ -2371,29 +2371,57 @@ const Recap = (() => {
    ====================================================================== */
 const DocTr = (() => {
   const running = new Map();
+  // 按页切成每段约 6000 字；last = 这一段最后一页的页码（用来判断翻到哪了）
+  function chunksOf(f) {
+    const chunks = []; let cur = '', last = 0;
+    for (const pg of splitPages(f.text || '')) {
+      const block = `[第${pg.n}页]\n${pg.text}\n\n`;
+      if (cur && cur.length + block.length > 6000) { chunks.push({ text: cur, last }); cur = ''; }
+      cur += block; last = pg.n;
+    }
+    if (cur) chunks.push({ text: cur, last });
+    return chunks;
+  }
+  /* 翻到第几段了：{ done, total }。译文是翻完一整段才存一次的，所以看译文里出现过的最大页码就知道。
+     老数据没有 translationDone 标记也能判断；译文里完全没有页码标记的（很老的翻译）当成翻完了，不去动它。 */
+  function progress(f) {
+    const chunks = chunksOf(f), total = chunks.length;
+    if (!f.translation) return { done: 0, total };
+    if (f.translationDone) return { done: total, total };
+    const ns = [...String(f.translation).matchAll(/\[第\s*(\d+)\s*页\]/g)].map(m => Number(m[1]));
+    if (!ns.length) return { done: total, total };
+    const max = Math.max(...ns);
+    let k = 0; while (k < total && chunks[k].last <= max) k++;
+    return { done: k, total };
+  }
   async function translate(f, onProgress) {
     if (running.has(f.id)) return running.get(f.id);
     const job = Jobs.start('tr:' + f.id, '翻译课件：' + f.name);
     const p = (async () => {
-      const pages = splitPages(f.text);
-      const chunks = []; let cur = '';
-      for (const pg of pages) { const block = `[第${pg.n}页]\n${pg.text}\n\n`; if (cur && cur.length + block.length > 6000) { chunks.push(cur); cur = ''; } cur += block; }
-      if (cur) chunks.push(cur);
-      let done = '';
-      for (let i = 0; i < chunks.length; i++) {
+      const chunks = chunksOf(f).map(c => c.text);
+      // 上次翻到一半（关了页面、断网）：从没翻的那一段接着来，已经翻好的不重翻、不重复花钱
+      const start = progress(f).done;
+      let done = start ? String(f.translation || '').trimEnd() + '\n\n' : '';
+      // 只写翻译这一个字段：翻译要跑几分钟，这期间课件上可能写了手写、别的设备同步来了改动，不能整条盖回去
+      const save = async fin => {
+        const cur = await DB.patch('files', f.id, x => { x.translation = done; if (fin) x.translationDone = true; });
+        if (!cur) throw new Error('这份课件已经被删掉了，翻译停了');
+        f.translation = done; if (fin) f.translationDone = true; f.updatedAt = cur.updatedAt;
+      };
+      for (let i = start; i < chunks.length; i++) {
         job.phase(`正在翻译 第 ${i + 1} / ${chunks.length} 段`, i / chunks.length, (i + 1) / chunks.length, { expectLen: chunks[i].length * .8 });
         const piece = await AI.deepseekStream({ system: AI.DOC_TR_SYSTEM, user: AI.docTranslatePrompt(chunks[i]), thinking: false, maxTokens: 8000, purpose: 'doctr', onText: t => { job.len(t.length); onProgress && onProgress(done + t, i + 1, chunks.length); } });
         done += piece.trim() + '\n\n';
-        f.translation = done; await DB.put('files', f);
+        await save(false);
       }
-      f.translation = done; f.translationDone = true; await DB.put('files', f);
+      await save(true);
       return done;
     })().finally(() => job.done());
     running.set(f.id, p);
     try { return await p; } finally { running.delete(f.id); }
   }
   const estimate = f => { const chars = (f.text || '').length; return Math.max(0.01, (chars / 3.5 * 2 + chars * 0.9 * 8) / 1e6); };
-  return { translate, estimate, running };
+  return { translate, estimate, running, progress };
 })();
 
 /* 课件逐页解析（上课工作台「对照」）：一段段生成，生成一段就存一段，中途关掉下次接着来 */
@@ -2618,7 +2646,11 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
     if (mode === 'prep') return Prep.mount(body, f, course);
     if (mode === 'zh') {
       if (!f.translation && !DocTr.running.has(f.id)) return trNeeded();
-      body.innerHTML = (DocTr.running.has(f.id) ? Jobs.slot('tr:' + f.id) : '') + `<div class="md tr-text">${md(f.translation || '')}</div>`;
+      // 翻到一半停下的：说清楚还没翻完，给一个接着翻的入口（以前看起来像翻完了）
+      const pg = DocTr.running.has(f.id) ? null : DocTr.progress(f);
+      const partial = pg && pg.done < pg.total ? `<div class="card pad" style="margin-bottom:10px"><b>还没翻完</b> <span class="hint">翻了 ${pg.done} / ${pg.total} 段，下面只是前面一部分</span> <button class="btn small primary" id="dv-tr-more" style="margin-left:8px">接着翻译</button></div>` : '';
+      body.innerHTML = (DocTr.running.has(f.id) ? Jobs.slot('tr:' + f.id) : '') + partial + `<div class="md tr-text">${md(f.translation || '')}</div>`;
+      const more = $('#dv-tr-more', body); if (more) more.onclick = () => run();
       if (DocTr.running.has(f.id)) DocTr.running.get(f.id).then(() => { if (host.isConnected && mode === 'zh') paint(); });
       return;
     }
@@ -2710,7 +2742,9 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
   const run = async () => {
     if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
     if (await blockIfUnread([f.id])) return;
-    const pr = DocTr.translate(f, (t) => { const el = $('.tr-text', host); if (el && mode === 'zh') el.innerHTML = md(t); });
+    // 每来一个字就把全文重新渲染一遍的话，课件越长越卡：最多每 0.3 秒画一次，翻完后 paint() 会画最终版
+    let lastPaint = 0;
+    const pr = DocTr.translate(f, (t) => { const now = Date.now(); if (now - lastPaint < 300) return; lastPaint = now; const el = $('.tr-text', host); if (el && mode === 'zh') el.innerHTML = md(t); });
     paint();
     try { await pr; toast('翻译完成：' + f.name); } catch (e) { toast(e.message, 6000); }
     if (host.isConnected) paint();

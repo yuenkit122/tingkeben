@@ -10,6 +10,8 @@ const AI = (() => {
   function friendly(provider, status, body) {
     let detail = '';
     try { const j = JSON.parse(body); detail = j.error?.message || j.message || ''; } catch (e) { detail = (body || '').slice(0, 200); }
+    // Gemini 的 key 填错时回的是 400 + 一段英文，不是 401
+    if (status === 400 && /api[ _]key/i.test(detail)) return `${provider} 不认这个 API key。去「设置」检查 key 有没有填错、有没有多复制空格。`;
     if (status === 401 || status === 403) return `${provider} 拒绝了这个 API key（${status}）。去「设置」检查 key 是否正确、是否已开通。${detail ? '\n' + detail : ''}`;
     if (status === 402) return `${provider} 账户余额不足（402），充值后再试。`;
     if (status === 429) return `${provider} 请求太频繁或额度用完（429），等一会儿再试。${detail ? '\n' + detail : ''}`;
@@ -134,6 +136,10 @@ const AI = (() => {
       method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+    }).catch(e => {
+      if (e && e.name === 'AbortError') throw e;
+      // 浏览器这里只会给一句英文 Load failed / Failed to fetch
+      throw new AIError('连不上 Gemini：网络断了，或者现在这个网络访问不了 Google。检查网络后再试。', 0);
     });
     const raw = await res.text();
     if (!res.ok) throw new AIError(friendly('Gemini', res.status, raw), res.status);

@@ -412,7 +412,7 @@ const ExportPack = (() => {
       box.classList.add('xp-box');
       $('#xp-docx', box).onclick = async e => {
         const b = e.currentTarget; b.disabled = true;
-        try { await Docx.save(r.markdown, { title: r.title, meta: r.meta, footer: r.title }); toast('Word 文件已下载，可以直接发给别人'); }
+        try { await Docx.save(r.markdown, { title: r.title, meta: r.meta, footer: r.title }); toast('Word 文件已生成，按浏览器的提示保存，可以直接发给别人'); }
         catch (err) { toast('导出 Word 失败：' + err.message, 6000); }
         b.disabled = false;
       };
@@ -430,7 +430,16 @@ const ExportPack = (() => {
 
   /* PDF：开一个只有讲义的打印页，选「存储为 PDF」 */
   function printMd(r) {
-    const w = window.open('', '_blank');
+    // iPad 从主屏图标打开时没有「新窗口」，window.open 出来的是白页：改在一个看不见的框里排好再打印
+    const standalone = navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+    let w, frame = null;
+    if (standalone) {
+      frame = document.createElement('iframe');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+      document.body.appendChild(frame);
+      w = frame.contentWindow;
+      setTimeout(() => { try { frame.remove(); } catch (e) {} }, 120000);
+    } else w = window.open('', '_blank');
     if (!w) { toast('浏览器拦住了新窗口。先下载 Word，再用 Word 另存为 PDF'); return; }
     w.document.write(`<!doctype html><meta charset="utf-8"><title>${esc(r.title)}</title><style>
       body{font:15px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2430;max-width:760px;margin:32px auto;padding:0 24px}

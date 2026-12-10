@@ -60,6 +60,9 @@ function confirmClick(btn, label, fn) {
   };
 }
 
+// 请浏览器别在空间紧张时自动清掉听课本的数据（以前只在导入课件时申请，只录音、记笔记的人从没申请过）
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
+
 function download(blob, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = filename;
@@ -2562,6 +2565,10 @@ async function renderSession(id) {
       if (audio) return audio;
       const w = await sessionWav(s.id); if (!w) { toast('这段没有保存录音'); return null; }
       url = URL.createObjectURL(w); audio = new Audio(url); audio.preload = 'auto';
+      // 离开这一页就停掉并释放（以前暂停着离开的话，整段录音一直占着内存）
+      const at = location.hash, a0 = audio, u0 = url;
+      const bye = () => { if (location.hash === at) return; removeEventListener('hashchange', bye); try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
+      addEventListener('hashchange', bye);
       // 断点续听：上次听到哪，下次从哪接着听（借鉴 Otter；只存本机，不参与同步）
       const resumeAt = Number(localStorage.getItem(POS_KEY) || 0);
       if (resumeAt > 5 && (!s.duration || resumeAt < s.duration - 10)) {
