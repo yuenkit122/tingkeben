@@ -1400,15 +1400,34 @@ async function appendFromFiles(note, course, fileIds, after) {
   } catch (e) { job.done(); toast('补进笔记失败：' + e.message, 6000); }
 }
 
+/* 本机发起、还没结束的生成（笔记 id 列表，存 localStorage）。
+   开机扫尾只修这里面的：status 是 generating 的笔记也可能是另一台设备正在生成、或者早生成好了只是还没同步过来，不能碰 */
+const LOCAL_GENS = 'tingkeben.localGens';
+function localGens() { try { const a = JSON.parse(localStorage.getItem(LOCAL_GENS) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+function markLocalGen(id, on) {
+  try { const s = new Set(localGens()); if (on) s.add(id); else s.delete(id); if (s.size) localStorage.setItem(LOCAL_GENS, JSON.stringify([...s])); else localStorage.removeItem(LOCAL_GENS); } catch (e) { /* 存不了就算了，最多开机时不帮它改状态 */ }
+}
+
 /* sessionIds：用这几段录音（不传就只用 sessionId 那一段）；addendum：这次额外交给 AI 的材料（手写、补充笔记），不存进 note.extra */
 async function startGeneration({ course, fileIds, sessionId, sessionIds, title, style, extra, addendum = '', noteId, thenParts = [], keepSources = false }) {
+  // 同一份笔记同时跑两次生成会互相覆盖，本机记录也会乱（工作台的「重新生成」按钮没挡这个）
+  if (noteId && State.gens.has(noteId)) { toast('这份笔记正在生成，等它写完'); return null; }
   if (await blockIfUnread(fileIds)) return null;
   const files = await Promise.all(fileIds.map(id => DB.get('files', id)));
   const sessions = (await Promise.all((sessionIds || (sessionId ? [sessionId] : [])).map(id => DB.get('sessions', id)))).filter(x => x && (x.segments || []).length);
   const p = AI.notesProvider();
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
+  if (!note) { toast('这份笔记已经被删掉了'); return null; }
+  // 原来的笔记文字：生成过程中一直留在库里，失败 / 中途停止时还能保住（以前一开始就清空，断网、余额不足就整份没了，还会同步到别的设备）
+  const prevMd = String(note.markdown || '');
+  const had = !!prevMd.trim();
+  // 老笔记没记过 aiFiles 时是按 sourceFileIds 推算的；下面要改 sourceFileIds，先按原样记死，失败保留原文时它才对得上原文
+  if (had) pinAiFiles(note);
+  // model、aiFiles 描述的是「正文是谁、用哪些课件写的」，等新正文真的写进去时再一起改（见下面收尾）
+  const mine = { model: p.label + ' ' + p.model, aiFiles: fileIds.slice() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
-  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, aiFiles: fileIds.slice(), sessionId, style, extra, markdown: '', status: 'generating', model: p.label + ' ' + p.model, error: '' });
+  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
+  markLocalGen(note.id, true);   // 先记下来再写库：万一写完就崩，开机也知道这条是本机发起的
   await DB.put('notes', note);
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
@@ -1434,29 +1453,46 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   });
   let autoStudy = false;
   (async () => {
+    let res, msg = '', ms = 0;   // res：收尾时要写回的字段（只写这次生成负责的）；msg：写完后提示的话
     try {
       const text = await AI.deepseekStream({
         system: AI.NOTES_SYSTEM, user, signal: gen.ctl.signal, purpose: 'notes',
         onThinking: t => { gen.think = t; ping(); },
         onText: t => { gen.text = t; ping(); },
       });
-      note.markdown = text; note.status = 'done';
+      res = Object.assign({ markdown: text, status: 'done', error: '' }, mine);
       autoStudy = thenParts.length > 0 || Settings.load().autoStudy === true;
-      toast('笔记生成好了：' + title + (autoStudy ? '，接着出你勾选的复习材料…' : ''));
+      msg = '笔记生成好了：' + title + (autoStudy ? '，接着出你勾选的复习材料…' : '');
     } catch (e) {
-      note.markdown = gen.text; note.status = gen.text ? 'done' : 'error';
-      note.error = e.name === 'AbortError' ? '已停止' : e.message;
-      if (e.name !== 'AbortError') toast(e.message, 6000);
-      // 笔记断了不等于勾选的那几样不用出了：照样从写好的部分和课件出（自己点的停止除外）
-      autoStudy = e.name !== 'AbortError' && thenParts.length > 0;
+      const stop = e.name === 'AbortError', part = gen.text || '';
+      // 原来有内容时，什么情况下保留原文：
+      // · 出错（断网、余额不足、超时）：一律保留原文，新写的半截不要 —— 半截笔记顶掉一整份完整笔记，等于丢数据
+      // · 自己点的停止：新写的不比原来短才换成新的（用户多半是觉得够了才停）；比原来短就保留原文，
+      //   因为停下来的那份必然缺后半截，而原文是完整的。宁可让用户再点一次重新生成，也不悄悄丢内容
+      if (had && (!stop || part.trim().length < prevMd.trim().length)) {
+        // error 留空、只用 toast 说：笔记页对「有正文又有 error」的统一加「内容可能不完整」，会让人以为原文也被截断了
+        res = { status: 'done', error: '' };
+        msg = stop ? '已停止：新写的还没原来的多，原来的笔记保留着' : '重新生成没成功（' + e.message + '），原来的笔记保留着'; ms = 6000;
+      } else {
+        res = Object.assign({ markdown: part, status: part ? 'done' : 'error', error: stop ? '已停止' : e.message }, part ? mine : {});
+        if (!stop) { msg = e.message; ms = 6000; }
+      }
+      // 笔记断了不等于勾选的那几样不用出了：照样从写好的部分（或保留的原文）和课件出（自己点的停止除外）
+      autoStudy = !stop && thenParts.length > 0;
     }
-    // 生成期间用户可能在写手写：只写这几样，别用开始时的旧对象盖掉
-    const latest = await DB.get('notes', note.id) || note;
-    Object.assign(latest, { markdown: note.markdown, status: note.status, error: note.error });
-    await DB.put('notes', latest);
-    State.gens.delete(note.id);
-    job.done();
-    ping();
+    // 生成期间用户可能在写手写、别的设备也可能同步过来改动：读库里最新那条，只改上面这几样
+    let saved = null, bad = '';
+    try { saved = await DB.patch('notes', note.id, cur => { Object.assign(cur, res); }); markLocalGen(note.id, false); }
+    catch (e) { bad = e.message; }   // 没存上：本机记录留着，下次打开时开机扫尾会把它从「生成中」改回来
+    finally {
+      State.gens.delete(note.id);   // 不管存没存上都要清，不然界面一直卡在「生成中」
+      job.done();
+      ping();
+    }
+    if (bad) { toast('笔记没存上：' + bad, 6000); return; }
+    // 生成期间笔记被删了（patch 返回 null，没写回）：不提示、也不接着出复习材料
+    if (!saved) return;
+    if (msg) toast(msg, ms || undefined);
     if (autoStudy) Study.background(note.id, thenParts.length ? thenParts : ['points', 'quiz']);
   })();
   return note.id;
@@ -3000,13 +3036,80 @@ async function exportBackup() {
   download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `听课本备份-${new Date().toISOString().slice(0, 10)}.json`);
   toast('备份已导出（不含原始课件文件和录音音频）', 4000);
 }
+/* 导入备份：不再整份覆盖。逐条比修改时间，本机没有、或者本机那条比备份旧，才导入；本机更新的跳过。
+   以前逐条 DB.put，旧备份会盖掉新改的笔记，还被记成「现在改的」同步到所有设备。
+   现在写入时保留备份里原来的修改时间（fromSync），之后的云同步照常按时间比较，旧数据不会顶掉别的设备上更新的版本。
+   例外是本机没有的（多半是删掉了、想从备份找回来）：删除在同步里是一条带删除时间的记录，
+   旧的修改时间比它早，同步时会被当成「已删」再删一遍，所以这种要把修改时间挪到删除之后（见 ibStamp）。 */
+// 本机删过、还没同步出去的删除记录：取出删除时间，并把这条删除记录去掉（不然下次同步还会去云端删它）。
+// sync.js 没有对外的接口，只能直接读写它存在 localStorage 的 'tingkeben.tomb'（{ '表/id': 删除时间 }）；
+// 以后 sync.js 有了 Sync.untomb 之类的接口应改用它
+function takeTomb(st, id) {
+  try {
+    const k = 'tingkeben.tomb', t = JSON.parse(localStorage.getItem(k) || '{}') || {}, at = Number(t[st + '/' + id]) || 0;
+    if (at) { delete t[st + '/' + id]; localStorage.setItem(k, JSON.stringify(t)); }
+    return at;
+  } catch (e) { return 0; }
+}
+// 本机没有的记录导回来时用的修改时间。删除记录有两种：本机还没同步出去的（takeTomb 拿得到准确时间），
+// 和已经同步到云端的（本机读不到云端索引）。后者一定是在本机上一次同步开始之前就有了
+// （本机删的，删了才同步出去；别的设备删的，本机同步时才跟着删掉），所以挪到「上次同步开始」之后就盖得过它。
+// 只挪到刚好晚一点、不用「现在」：别的设备在那之后真改过同一条的话，云端那份更新，同步时照样以它为准。
+// 从没同步过的设备（新 iPad 先恢复备份）不挪：云端有的以云端为准，免得每条都冒出冲突副本
+function ibStamp(st, it) {
+  const del = takeTomb(st, it.id), last = typeof Sync !== 'undefined' ? Number(Sync.status().at) || 0 : 0, t = Math.max(del, last);
+  return t ? Math.max(it.updatedAt || 0, t + 1) : it.updatedAt;
+}
 async function importBackup(file) {
   try {
     const data = JSON.parse(await file.text());
     if (data.app !== 'tingkeben') throw new Error('这不是听课本的备份文件');
-    let n = 0;
-    for (const st of ['courses', 'notes', 'sessions', 'files']) for (const it of data[st] || []) { await DB.put(st, it); n++; }
-    await loadCourses(); toast(`导入了 ${n} 条记录`); route();
+    const plan = [];   // 要写的，顺序跟原来一样：courses 先写，笔记 / 录音 / 课件挂在课程下面
+    let total = 0, skip = 0, gone = 0;   // gone：本机没有的条数
+    for (const st of ['courses', 'notes', 'sessions', 'files']) {
+      const mine = new Map((await DB.all(st)).map(r => [r.id, r]));
+      for (const it of data[st] || []) {
+        if (!it || !it.id) continue;   // 坏记录没有 id 也写不进去，不计数
+        total++;
+        const cur = mine.get(it.id);
+        // 老备份里没有 updatedAt 的当作 0：只在本机没有时导入。两边一样新也跳过（就是同一份）
+        if (cur && (it.updatedAt || 0) <= (cur.updatedAt || 0)) { skip++; continue; }
+        if (!cur) gone++;
+        // 备份时正好在生成的笔记：开机扫尾只修本机发起的生成，导进来的不会被修，这里直接改掉，不然一直显示「生成中」。
+        // 有正文的是那时的原文（生成开始不再清空），不写 error：笔记页见到 error 会说「内容可能不完整」
+        if (st === 'notes' && it.status === 'generating') { if (it.markdown) { it.status = 'done'; it.error = ''; } else { it.status = 'error'; it.error = '备份时这份笔记正在生成，点「重新生成」'; } }
+        plan.push([st, it]);
+      }
+    }
+    if (!plan.length) { toast(`备份里共 ${total} 条，本机都已经是一样新或更新的，没有要导入的`, 5000); return; }
+    modal(`<h2>导入备份</h2>
+      <p>备份里共 <b>${total}</b> 条：</p>
+      <p><b>${plan.length}</b> 条会导入（本机没有的，或者本机比备份旧的会被备份里的更新）；<br><b>${skip}</b> 条本机的更新，会跳过、不动。</p>
+      ${gone ? `<p>其中 <b>${gone}</b> 条本机没有：删掉过的会恢复回来，开了云同步的话别的设备上也会跟着恢复。</p>` : ''}
+      <p class="hint">导入的记录保留备份里原来的修改时间，之后按时间正常同步：别的设备上更新的版本不会被它顶掉。</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ib-go">导入 ${plan.length} 条</button></div>`, (box, close) => {
+      $('#ib-go', box).onclick = async () => {
+        close();
+        let n = 0, late = 0, ok = false;
+        try {
+          for (const [st, it] of plan) {
+            // 弹窗开着的这段时间，同步可能下载了更新的版本、后台生成 / 出复习材料也可能刚写过：写之前再读一次最新的比
+            const cur = await DB.get(st, it.id);
+            if (cur && (it.updatedAt || 0) <= (cur.updatedAt || 0)) { late++; continue; }
+            const rec = Object.assign({}, it);
+            // 很老的课件记录里可能还夹着原文件（没搬进 blobs 表的），备份里没有它，别因为导入把原文件弄丢
+            if (st === 'files' && cur && cur.blob && !rec.blob) rec.blob = cur.blob;
+            if (!cur) rec.updatedAt = ibStamp(st, it);
+            await DB.put(st, rec, { fromSync: true }); n++;
+          }
+          ok = true;
+        } catch (e) { toast(`导入到一半出错了（${e.message}）：已导入 ${n} 条，没导入的还是本机原来的`, 6000); }
+        // fromSync 写入不会自己排同步，全部写完排一次，让导入的数据按时间戳正常同步
+        if (n && typeof Sync !== 'undefined') Sync.schedule();
+        if (ok) toast(`导入了 ${n} 条，跳过 ${skip + late} 条（本机的更新）`, 4000);
+        await loadCourses().catch(() => {}); route();
+      };
+    });
   } catch (e) { toast('导入失败：' + e.message, 5000); }
 }
 
@@ -3422,8 +3525,37 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
     runSync(courses, ebook);
   });
   window.postMessage({ tkbAppReady: true }, location.origin);
-  // 把上次没生成完的笔记标记为中断
-  for (const n of await DB.all('notes')) if (n.status === 'generating') { n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
+  // 把上次没生成完的笔记标记为中断：只管本机发起的那些（localGens 里记着）。
+  // 别的设备正在生成、或者已经生成好只是还没同步过来的，状态也是 generating，这里一律不动 ——
+  // 以前全改一遍再刷新修改时间，会把另一台设备的笔记冲掉。本机发起的由本机来修，刷新修改时间、同步出去是对的。
+  let keptOld = 0;
+  for (const id of localGens()) {
+    if (State.gens.has(id)) continue;   // 防万一：正在跑的不算中断
+    try {
+      await DB.patch('notes', id, n => {
+        if (n.status !== 'generating') return false;
+        // 现在生成开始时不再清空正文：还有正文就是原来那份（重新生成被打断），没有就是新笔记没写成。
+        // 保留原文的不写 error：笔记页见到 error 会加「内容可能不完整」，原文其实是完整的，改用下面的 toast 说
+        if (n.markdown) { n.status = 'done'; n.error = ''; keptOld++; }
+        else { n.status = 'error'; n.error = '上次生成被中断，点「重新生成」'; }
+      });
+      markLocalGen(id, false);
+    } catch (e) { /* 这条这次没改成，留着下次开机再试 */ }
+  }
+  if (keptOld) toast(`上次有 ${keptOld} 份笔记重新生成到一半被中断，原来的笔记保留着`, 5000);
+  // 兜底：不在本机列表里、却「生成中」好几个小时的（任何一次生成都不会这么久）——比如本机清过 localStorage、
+  // 老版本留下的、发起它的设备崩了没再打开，或者别处用旧对象整条写回把 generating 又写了回去。
+  // 只在本机改个显示（fromSync：不改修改时间、不上传），别的设备上真有更新的版本照样按时间同步下来盖掉它，不会冲掉谁
+  try {
+    for (const n of await DB.all('notes')) {
+      if (n.status !== 'generating' || State.gens.has(n.id) || Date.now() - (n.updatedAt || n.createdAt || 0) < 6 * 3600e3) continue;
+      await DB.patch('notes', n.id, c => {
+        if (c.status !== 'generating' || State.gens.has(c.id)) return false;
+        c.status = c.markdown ? 'done' : 'error';
+        if (!c.markdown) c.error = '这份笔记没生成完，点「重新生成」';
+      }, { fromSync: true });
+    }
+  } catch (e) { /* 修不了就下次开机再看，不影响打开 */ }
   // 每次打开听课本都从课程主页开始（不回到上次退出时停在的页面）
   try { sessionStorage.removeItem('tingkeben.navstack'); history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   Nav.reset();
