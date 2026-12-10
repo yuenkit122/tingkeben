@@ -1965,8 +1965,22 @@ const Chat = (() => {
       const sb = $('#chat-send', host); if (sb) { sb.textContent = busy ? '停止' : '发送'; sb.classList.toggle('primary', !busy); }
       log.innerHTML = store.chat.length ? store.chat.map(m => `<div class="msg ${m.role}">${m.role === 'user' ? esc(m.content) : md(m.content)}${m.note ? `<div class="hint">${esc(m.note)}</div>` : ''}</div>`).join('')
         : `<div class="chat-empty"><b>围绕${note ? '这份笔记' : '这门课'}提问</b><br>解释、总结、翻译、出题都行。上课时点「老师刚才问了什么」，只用最近一分钟的录音来回答，又快又省。</div>`;
-      if (busy) log.insertAdjacentHTML('beforeend', `<div class="msg assistant">${busy.text ? md(busy.text) : busy.think ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : '<span class="spin"></span>'}</div>`);
+      if (busy) log.insertAdjacentHTML('beforeend', `<div class="msg assistant busy">${busyHTML()}</div>`);
       if (stick || !busy) log.scrollTop = log.scrollHeight;
+    };
+    const busyHTML = () => busy.text ? md(busy.text) : busy.think ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : '<span class="spin"></span>';
+    // 回答一个字一个字出来时只重画正在写的那一条，而且一帧最多画一次。以前每来几个字就把整段聊天记录（最多 80 条）全部重排一遍，聊久了 iPad 上会卡
+    const paintBusy = () => {
+      const b = busy, el = log.querySelector('.msg.busy');
+      if (!b || !el) return paint();
+      if (b.raf) return;
+      b.raf = requestAnimationFrame(() => {
+        b.raf = 0;
+        if (busy !== b || !el.isConnected) return;
+        const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+        el.innerHTML = busyHTML();
+        if (stick) log.scrollTop = log.scrollHeight;
+      });
     };
     const qbox = $('#chat-quote', host);
     $('button', qbox).onclick = () => { quote = ''; qbox.hidden = true; };
@@ -2063,8 +2077,8 @@ const Chat = (() => {
         system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。'),
         messages: [...history, { role: 'user', content: q }],
         thinking: opt.mode === 'deep', maxTokens: opt.mode === 'deep' ? 8000 : 1500, signal: busy.ctl.signal, purpose: 'chat',
-        onThinking: opt.mode === 'deep' ? t => { busy.think = t; paint(); } : undefined,
-        onText: t => { busy.text = t; paint(); },
+        onThinking: opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
+        onText: t => { busy.text = t; paintBusy(); },
       });
       try {
         let ans;
@@ -3314,9 +3328,13 @@ async function noteSessions(note) {
 /* 笔记和录音的关联只从这两个函数写：sessionIds 是全部，sessionId（老字段）= 时间最晚的一段。
    以前有 5 处各写各的，有的只写 sessionId：再挂下一段时，前一段就从笔记上掉了。 */
 async function setNoteSessions(note, ids) {
-  const list = (await Promise.all([...new Set(ids.filter(Boolean))].map(id => DB.get('sessions', id)))).filter(Boolean).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
-  note.sessionIds = list.map(x => x.id);
-  note.sessionId = list.length ? list[list.length - 1].id : '';
+  const uniq = [...new Set(ids.filter(Boolean))];
+  const found = await Promise.all(uniq.map(id => DB.get('sessions', id).catch(() => null)));
+  const list = found.filter(Boolean).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  // 本机暂时查不到的录音（多半是另一台设备录的、还没同步过来）不能顺手摘掉，原样留在前面
+  const pending = uniq.filter((id, i) => !found[i]);
+  note.sessionIds = pending.concat(list.map(x => x.id));
+  note.sessionId = list.length ? list[list.length - 1].id : pending[pending.length - 1] || '';
   await DB.put('notes', note);
   return note;
 }

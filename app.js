@@ -2495,7 +2495,7 @@ async function renderSession(id) {
     caps.classList.toggle('editing', editing);
     $('#s-editmode').textContent = editing ? '保存修改' : '修改转写';
     if (!editing) {
-      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; g.en = $('.en', el).textContent.trim(); if (g.status === 'done') g.zh = $('.zh', el).textContent.trim(); });
+      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; if (!g) return; const en = $('.en', el), zh = $('.zh', el); if (en) g.en = en.textContent.trim(); if (zh && g.status === 'done') g.zh = zh.textContent.trim(); });   // 只录英文时没有中文那一行：以前这里取不到就抛错，改的字根本没存上
       await DB.put('sessions', s); toast('转写已保存');
     } else toast('直接点文字修改，改完点「保存修改」');
   };
