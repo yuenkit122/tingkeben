@@ -1,5 +1,28 @@
 /* 课件文字提取：PDF / PPTX / DOCX / TXT / MD / Moodle 打包下载的 ZIP */
+
+/* 读纯文本文件：先看 BOM（UTF-16），再试 UTF-8，解不出来就当 GBK（国内软件导出的 txt / 字幕常见），免得一片乱码 */
+function decodeTextSmart(buf) {
+  const u = new Uint8Array(buf);
+  try {
+    if (u[0] === 0xFF && u[1] === 0xFE) return new TextDecoder('utf-16le').decode(buf);
+    if (u[0] === 0xFE && u[1] === 0xFF) return new TextDecoder('utf-16be').decode(buf);
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch (e) {
+    try { return new TextDecoder('gbk').decode(buf); } catch (x) { return new TextDecoder().decode(buf); }
+  }
+}
+
 const Extract = (() => {
+  /* 读不了的时候说人话（pdf.js / JSZip 抛的都是英文） */
+  function friendly(e, kind) {
+    const m = String(e && e.message || e), n = e && e.name || '';
+    if (n === 'PasswordException' || /password/i.test(m)) return new Error('这个 PDF 有密码，先去掉密码再导入');
+    if (n === 'InvalidPDFException' || /invalid pdf/i.test(m)) return new Error('这个 PDF 文件坏了或者没下载完整，重新下载一份试试');
+    if (/central directory|corrupted zip|is this a zip/i.test(m)) return new Error('这个 ' + kind + ' 文件打不开（可能没下载完整，或者其实不是这个格式），重新下载一份试试');
+    if (/of null|of undefined|null is not|undefined is not/i.test(m)) return new Error('文件里没找到正文（可能是空文件，或者格式不标准）');
+    return e;
+  }
+
   if (window.pdfjsLib) {
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   }
@@ -82,10 +105,10 @@ const Extract = (() => {
     const e = ext(file.name);
     const buf = await file.arrayBuffer();
     let r;
-    if (e === 'pdf') r = await pdfText(buf, onProgress);
-    else if (e === 'pptx') r = await pptxText(buf);
-    else if (e === 'docx') r = await docxText(buf);
-    else if (e === 'txt' || e === 'md') r = { text: new TextDecoder().decode(buf), pages: null };
+    if (e === 'pdf') r = await pdfText(buf, onProgress).catch(x => { throw friendly(x, 'PDF'); });
+    else if (e === 'pptx') r = await pptxText(buf).catch(x => { throw friendly(x, 'PPT'); });
+    else if (e === 'docx') r = await docxText(buf).catch(x => { throw friendly(x, 'Word'); });
+    else if (e === 'txt' || e === 'md') r = { text: decodeTextSmart(buf), pages: null };
     else if (['png', 'jpg', 'jpeg', 'webp'].includes(e)) r = { text: '', pages: 1 };
     // 老格式 .ppt / .doc 读不了文字：Mac 版听课本会先用 Keynote / Pages 转成 PDF，转好后各设备都能看
     else if (e === 'ppt' || e === 'doc') throw new Error('老格式 ' + e.toUpperCase() + '：打开 Mac 版听课本会自动转成 PDF');

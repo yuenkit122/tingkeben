@@ -54,8 +54,9 @@ const TranscriptImport = (() => {
     for (const line of lines) {
       if (isZh(line) && cur && !cur.zh && cur.en) { cur.zh = line; continue; }
       cur = { t: Math.round(t), en: '', zh: '' }; addText(cur, line); segs.push(cur);
-      const words = (cur.en || '').split(/\s+/).length || Math.ceil((cur.zh || '').length / 4);
-      t += Math.max(3, words / 2.5);
+      // 英文按 150 词/分钟估；只有中文的按每秒 4 个字估（以前空英文也算 1 个词，每句都成了 3 秒）
+      const en = (cur.en || '').trim();
+      t += Math.max(3, en ? en.split(/\s+/).length / 2.5 : (cur.zh || '').length / 4);
     }
     return segs;
   }
@@ -100,7 +101,7 @@ const TranscriptImport = (() => {
       }
       return out.join('\n');
     }
-    if (['txt', 'md', 'srt', 'vtt', 'text'].includes(e) || !e) return file.text();
+    if (['txt', 'md', 'srt', 'vtt', 'text'].includes(e) || !e) return decodeTextSmart(await file.arrayBuffer());
     throw new Error('只支持 Word（.docx）、txt、srt、vtt 文稿');
   }
 

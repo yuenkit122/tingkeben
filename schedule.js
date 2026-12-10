@@ -81,7 +81,8 @@ const Schedule = (() => {
 
   /* ---------- 提醒 ----------
      网页端做不到「关掉 App 也能提醒」（那是系统级日历或推送的能力）。
-     这里退一步：只要听课本开着（含挂在后台的标签页），开课前 10 分钟提醒一次。 */
+     这里退一步：听课本开着的时候，开课前 10 分钟提醒一次。Mac 上挂在后台的标签页也行；
+     iPad / 手机切到后台后系统会暂停网页，所以只有听课本在前台时才会响。 */
   async function askNotify() {
     try {
       if (typeof Notification === 'undefined') return 'no';
@@ -107,6 +108,14 @@ const Schedule = (() => {
   }
 
   function start() {
+    // 清掉 7 天前的「已经提醒过」记号（以前只增不减）
+    try {
+      const old = Date.now() - 7 * 86400e3;
+      Object.keys(localStorage).filter(k => k.startsWith('tingkeben.reminded.')).forEach(k => {
+        const d = Date.parse(k.split('.').slice(3).join('.'));
+        if (!d || d < old) localStorage.removeItem(k);
+      });
+    } catch (e) {}
     clearInterval(timer);
     timer = setInterval(tick, 60000);
     setTimeout(tick, 4000);
