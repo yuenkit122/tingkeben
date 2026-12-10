@@ -488,7 +488,7 @@ function noteItem(n) {
   const c = State.courses.find(x => x.id === n.courseId);
   const st = n.status === 'generating' || State.gens.has(n.id) ? '<span class="pill">生成中</span>' : n.status === 'error' ? '<span class="pill bad">失败</span>' : '';
   const pg = Study.progress(n);
-  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${n.sessionId ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
+  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${noteSessionIds(n).length ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
 }
 
 function courseModal(course) {
@@ -1408,7 +1408,7 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   const p = AI.notesProvider();
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
-  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, aiFiles: fileIds.slice(), sessionId: sessionId || note.sessionId, style, extra, markdown: '', status: 'generating', model: p.label + ' ' + p.model, error: '' });
+  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, aiFiles: fileIds.slice(), sessionId: sessionId || note.sessionId, style, extra, prevMarkdown: note.markdown || note.prevMarkdown || '', markdown: '', status: 'generating', model: p.label + ' ' + p.model, error: '' });
   await DB.put('notes', note);
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
@@ -1444,15 +1444,19 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
       autoStudy = thenParts.length > 0 || Settings.load().autoStudy === true;
       toast('笔记生成好了：' + title + (autoStudy ? '，接着出你勾选的复习材料…' : ''));
     } catch (e) {
-      note.markdown = gen.text; note.status = gen.text ? 'done' : 'error';
+      // 一个字都没写出来就失败 / 被停掉：把原来的笔记放回去。以前开始生成时就把旧正文清空存盘了，
+      // 断网、余额不足、材料太长，原来写好的（含手动改过的）整份笔记就没了。
+      const restored = !gen.text && !!note.prevMarkdown;
+      note.markdown = gen.text || note.prevMarkdown || ''; note.status = note.markdown ? 'done' : 'error';
       note.error = e.name === 'AbortError' ? '已停止' : e.message;
-      if (e.name !== 'AbortError') toast(e.message, 6000);
+      if (e.name !== 'AbortError') toast((restored ? '重新生成没成功，原来的笔记还在。' : '') + e.message, 7000);
       // 笔记断了不等于勾选的那几样不用出了：照样从写好的部分和课件出（自己点的停止除外）
       autoStudy = e.name !== 'AbortError' && thenParts.length > 0;
     }
     // 生成期间用户可能在写手写：只写这几样，别用开始时的旧对象盖掉
     const latest = await DB.get('notes', note.id) || note;
     Object.assign(latest, { markdown: note.markdown, status: note.status, error: note.error });
+    delete latest.prevMarkdown;
     await DB.put('notes', latest);
     State.gens.delete(note.id);
     job.done();
@@ -1619,8 +1623,9 @@ async function insertFromClass(note, course, sel, after) {
     const refTxt = refs.map(f => `===== ${f.name} =====\n${f.text.slice(0, 60000)}`).join('\n\n').slice(0, 150000);
     const marks = sessions.flatMap(x => (x.highlights || []).map(h => `[${x.title} ${fmtTime(h.t)}] ${h.near || ''}`));
     const cfs = sessions.flatMap(x => (x.confused || []).map(c => `[${x.title} ${fmtTime(c.t)}] ${c.near || ''}`));
-    const transcript = sessions.map((x, i) => (sessions.length > 1 ? `### 第 ${i + 1} 段 · ${x.title}（${fmtDate(x.startedAt)}）\n` : '') + sessionTranscript(x)).join('\n\n');
-    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript.slice(0, 180000) || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
+    // 录音全部带上；实在太长时省掉的是最早的句子，并且会在文字里告诉 AI（以前是只留开头 18 万字，刚录的那节课反而被砍掉）
+    const transcript = sessions.length ? Chat.fitTranscripts(sessions, 300000).text : '';
+    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
     let started = false;
     const out = await AI.deepseekStream({ system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
     const ins = parseInserts(out, list);
@@ -1780,7 +1785,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
       ${Nav.crumb('course-' + note.courseId + '~notes', course ? course.name : '课程')}
       <div class="head" style="margin-top:6px">
         <div class="grow"><h1>${esc(note.title)} <button class="del-x ren-x" data-rename="note:${id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button></h1>
-          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', note.sessionId ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
+          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', noteSessionIds(note).length ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
         <div class="row"><a class="btn" href="#desk-${id}">上课工作台</a><button class="btn" id="n-ask">问 AI</button></div>
       </div>
       <div class="tabs" id="n-tabs">${noteTabsHTML(tab, note)}</div>
@@ -1886,7 +1891,8 @@ function recapInput(note, course, session) {
   const quiz = (note.study && note.study.quiz) || [];
   const wrong = (note.wrong || []).map(w => quiz[w.qi]).filter(Boolean).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
   // 好几段录音的都带上（以前只看第一段）
-  const tr = (Array.isArray(session) ? session : session ? [session] : []).map(sessionTranscript).join('\n\n').slice(0, 300000);
+  const list = (Array.isArray(session) ? session : session ? [session] : []).filter(x => x && (x.segments || []).length);
+  const tr = list.length ? Chat.fitTranscripts(list, 200000).text : '';
   return `课程：${course ? course.name : ''}\n这节课：${note.title}\n\n【笔记】\n${String(note.markdown || '').slice(0, 120000)}\n\n` +
     (todo ? `【没听懂 / 待搞懂】\n${todo}\n\n` : '') + (wrong ? `【做错的题】\n${wrong}\n\n` : '') +
     (tr && !/课堂上老师提到/.test(note.markdown || '') ? `【课堂录音转写（语音识别可能有错，只用来补充）】\n${tr}\n\n` : '') +
@@ -1972,13 +1978,6 @@ function bindNoteActs(note, course, id, view) {
   const ai = $('#n-ai'); if (ai) ai.onclick = () => aiPackModal(note, course);
   const xp = $('#n-export'); if (xp) xp.onclick = async () => { xp.closest('details')?.removeAttribute('open'); ExportPack.open({ course: course || await DB.get('courses', note.courseId), noteIds: [note.id] }); };
   const pdf = $('#n-pdf'); if (pdf) pdf.onclick = () => { toast('在打印窗口选「存储为 PDF」'); setTimeout(() => window.print(), 300); };
-  const re = $('#n-regen'); if (re) re.onclick = async () => {
-    if (!course) return;
-    if (!(note.sourceFileIds || []).length && !noteSessionIds(note).length) { generateModal({ course, noteId: note.id, title: note.title }); return; }
-    await startGeneration({ course, fileIds: note.sourceFileIds || [], sessionId: note.sessionId, sessionIds: noteSessionIds(note), title: note.title, style: note.style || 'detailed', extra: note.extra, noteId: note.id });
-    renderNote(id);
-  };
-  const rc = $('#n-recap'); if (rc) rc.onclick = () => enhanceNote(note, course, () => renderNote(id));
   const nf = $('#n-files'); if (nf) nf.onclick = () => noteFilesModal(note, course, () => renderNote(id, view === 'board' ? 'note' : 'text'));
   const lk = $('#n-link'); if (lk) lk.onclick = () => linkSessionModal(note, () => renderNote(id));
   const del = $('#n-del'); if (del) confirmClick(del, '确认删除', async () => { await DB.del('notes', id); toast('笔记已删除'); Nav.back('course-' + note.courseId + '~notes'); });
@@ -2057,9 +2056,7 @@ async function linkSessionModal(note, after) {
     <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ls-go">关联</button></div>`, (box, close) => {
     $('#ls-go', box).onclick = async () => {
       const ids = $$('#ls-list input:checked', box).map(i => i.value);
-      note.sessionIds = ids;
-      note.sessionId = ids[ids.length - 1] || '';
-      await DB.put('notes', note); close(); after && after();
+      await setNoteSessions(note, ids); close(); after && after();
     };
   });
 }
@@ -2356,9 +2353,11 @@ function renderLiveRunning() {
   $('#l-stop').onclick = async () => {
     const btn = $('#l-stop'); btn.disabled = true; btn.classList.remove('on');
     liveUI.status('error'); $('#l-status').textContent = '正在收尾…';
-    const rec = await sess.stop();
+    let rec = sess.record;
+    try { rec = await sess.stop(); } catch (e) { sess.saveError = sess.saveError || e; }
     State.live = null; clearInterval(tick);
     renderSide();
+    if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
     // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
     if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) await linkSession(n, rec.id); }
     location.hash = 'session-' + rec.id;
@@ -2432,8 +2431,8 @@ async function renderSession(id) {
     todoBtn.disabled = true;
     try {
       const notes = await DB.byIndex('notes', 'courseId', s.courseId);
-      let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
-      if (!n) { n = await newBlankNote(course, {}); n.sessionId = s.id; await DB.put('notes', n); }
+      let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (!n) { n = await newBlankNote(course, {}); await linkSession(n, s.id); }
       const items = await Learn.confusedList(n, s, course);
       toast(`整理出 ${items.length} 条，已经放进「${n.title}」的待办`);
       location.hash = 'note-' + n.id;
@@ -2441,7 +2440,7 @@ async function renderSession(id) {
   };
   const enh = $('#s-enhance'); if (enh) enh.onclick = async () => {
     const notes = await DB.byIndex('notes', 'courseId', course.id);
-    let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
+    let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
     if (!n) { n = await newBlankNote(course, {}); }
     await linkSession(n, s.id);
     await enhanceNote(n, course, () => { location.hash = 'note-' + n.id; });
@@ -2449,7 +2448,7 @@ async function renderSession(id) {
   const mg = $('#s-merge'); if (mg) mg.onclick = async () => {
     const notes = (await DB.byIndex('notes', 'courseId', course.id)).filter(n => n.markdown).sort((a, b) => b.createdAt - a.createdAt);
     if (!notes.length) { toast('这门课还没有笔记，点「整理成新笔记」'); return; }
-    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${n.sessionId === s.id ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
+    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${noteSessionIds(n).includes(s.id) ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="mg-go">开始整理</button></div>`, (box, close) => {
       $('#mg-go', box).onclick = async () => { const n = await DB.get('notes', $('#mg-n', box).value); await linkSession(n, s.id); close(); enhanceNote(n, course, () => { location.hash = 'note-' + n.id; }); };
     });
@@ -2576,7 +2575,7 @@ async function renderSession(id) {
     }
     await DB.put('sessions', s); renderSession(id);
   };
-  confirmClick($('#s-del'), '确认删除', async () => { await DB.delByIndex('audio', 'sessionId', s.id); await DB.del('sessions', s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
+  confirmClick($('#s-del'), '确认删除', async () => { await deleteSession(s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
   const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; s.courseId = mv.value; await DB.put('sessions', s); toast('已放进课程'); renderSession(id); };
 }
 
@@ -3424,7 +3423,7 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
   });
   window.postMessage({ tkbAppReady: true }, location.origin);
   // 把上次没生成完的笔记标记为中断
-  for (const n of await DB.all('notes')) if (n.status === 'generating') { n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
+  for (const n of await DB.all('notes')) if (n.status === 'generating') { if (!n.markdown && n.prevMarkdown) n.markdown = n.prevMarkdown; delete n.prevMarkdown; n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
   // 每次打开听课本都从课程主页开始（不回到上次退出时停在的页面）
   try { sessionStorage.removeItem('tingkeben.navstack'); history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   Nav.reset();
