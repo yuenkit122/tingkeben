@@ -90,9 +90,15 @@ const AI = (() => {
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', text = '', think = '';
+    let buf = '', text = '', think = '', finish = '';
     while (true) {
-      const { value, done } = await reader.read();
+      let value, done;
+      try { ({ value, done } = await reader.read()); }
+      catch (e) {
+        if (e.name === 'AbortError' || (signal && signal.aborted)) throw e;
+        // 写到一半网络断了：Safari 报的是英文「Load failed」，换成人话（已经写出来的部分调用方会留着）
+        throw new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0);
+      }
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
@@ -105,6 +111,7 @@ const AI = (() => {
         try {
           const j = JSON.parse(data);
           if (j.usage) recordDs(j.usage, purpose);
+          if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
           const d = j.choices?.[0]?.delta || {};
           if (d.reasoning_content) { think += d.reasoning_content; onThinking && onThinking(think); }
           if (d.content) { text += d.content; onText && onText(text); }
@@ -112,6 +119,8 @@ const AI = (() => {
       }
     }
     if (!text.trim()) throw new AIError(`${p.label} 没有返回内容，换个模型或少选几个文件再试。`, 0);
+    // 写到字数上限被掐断：以前照常当成写完了，笔记 / 回答缺了后半截也没人知道
+    if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。'; onText && onText(text); }
     return text;
   }
 
