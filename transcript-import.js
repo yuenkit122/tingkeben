@@ -134,10 +134,19 @@ const TranscriptImport = (() => {
       <div id="ti-more" hidden>
         <div class="field"><label for="ti-title">标题</label><input id="ti-title" type="text"></div>
         <div class="field"><label for="ti-course">放进哪门课</label><select id="ti-course"><option value="">不属于任何课程</option>${State.courses.map(c => `<option value="${c.id}" ${c.id === courseId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+        <div class="field" id="ti-note-f" hidden><label for="ti-note">挂到哪份笔记（可选，挂上后在那份笔记里问 AI 就能读到这段）</label><select id="ti-note"></select></div>
         <div class="ti-prev card pad" id="ti-prev" style="max-height:30vh;overflow:auto;font-size:14px;line-height:1.6"></div>
       </div>
       <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-close>取消</button><button class="btn primary" id="ti-go" disabled>导入</button></div>`, (box, close) => {
       const info = $('#ti-info', box), go = $('#ti-go', box);
+      // 选了课程，就列出这门课的笔记，导入时可以顺手挂上去
+      const fillNotes = async () => {
+        const cid = $('#ti-course', box).value;
+        const notes = cid ? (await DB.byIndex('notes', 'courseId', cid)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) : [];
+        $('#ti-note', box).innerHTML = '<option value="">先不挂</option>' + notes.map(n => `<option value="${n.id}">${esc(n.title || '未命名笔记')}</option>`).join('');
+        $('#ti-note-f', box).hidden = !notes.length;
+      };
+      $('#ti-course', box).onchange = fillNotes; fillNotes();
       $('#ti-file', box).onchange = async e => {
         file = e.target.files[0]; if (!file) return;
         info.textContent = '正在读取…'; go.disabled = true; $('#ti-more', box).hidden = true;
@@ -154,7 +163,10 @@ const TranscriptImport = (() => {
         if (!parsed) return; go.disabled = true;
         try {
           const rec = await save({ parsed, title: $('#ti-title', box).value.trim() || baseTitle(file, parsed.startedAt), courseId: $('#ti-course', box).value, fileName: file.name });
-          close(); toast(`已导入 ${rec.segments.length} 句`); location.hash = 'session-' + rec.id;
+          const nid = $('#ti-note-f', box).hidden ? '' : $('#ti-note', box).value;
+          const note = nid ? await DB.get('notes', nid) : null;
+          if (note) await linkSession(note, rec.id);
+          close(); toast(`已导入 ${rec.segments.length} 句` + (note ? '，已挂到「' + (note.title || '笔记') + '」' : '')); location.hash = 'session-' + rec.id;
         } catch (err) { toast('导入失败：' + err.message, 6000); go.disabled = false; }
       };
     });

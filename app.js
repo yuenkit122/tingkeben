@@ -488,7 +488,7 @@ function noteItem(n) {
   const c = State.courses.find(x => x.id === n.courseId);
   const st = n.status === 'generating' || State.gens.has(n.id) ? '<span class="pill">生成中</span>' : n.status === 'error' ? '<span class="pill bad">失败</span>' : '';
   const pg = Study.progress(n);
-  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${n.sessionId ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
+  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${noteSessionIds(n).length ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
 }
 
 function courseModal(course) {
@@ -1233,9 +1233,11 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
     <div class="field"><label>要生成什么（可以多选）</label>
       <div class="outs" id="g-outs">${GEN_OUTS.map(([k, l, d]) => `<label class="out"><input type="checkbox" value="${k}" ${outs.includes(k) ? 'checked' : ''}><b>${l}</b><small>${d}</small></label>`).join('')}</div></div>
     <div class="field"><label>用哪些课件</label>
-      ${files.length ? `<div class="checklist">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
+      ${files.length ? `<div class="checklist" id="g-files">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
     </div>
-    ${sessions.length ? `<div class="field"><label for="g-sess">加上课堂录音（可选）</label><select id="g-sess"><option value="">不用录音</option>${sessions.map(s => `<option value="${s.id}" ${s.id === sessionId ? 'selected' : ''}>${esc(s.title)} · ${fmtTime(s.duration)}</option>`).join('')}</select><span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
+    ${sessions.length ? `<div class="field"><label>加上课堂录音（可选，一节课分几段录的可以都勾上）</label>
+      <div class="checklist" id="g-sess">${sessions.map(s => `<label><input type="checkbox" value="${s.id}" ${s.id === sessionId ? 'checked' : ''}><span class="hint" style="min-width:58px">${new Date(s.startedAt).getMonth() + 1}/${new Date(s.startedAt).getDate()}</span>${esc(s.title)} · ${fmtTime(s.duration)}</label>`).join('')}</div>
+      <span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
     <div class="field"><label for="g-title">标题</label><input id="g-title" type="text" value="${esc(defTitle)}" placeholder="例如 Week 1 会计等式"></div>
     <div class="field g-notes-only"><label>笔记详细程度</label><div class="radios">
       <label><input type="radio" name="g-style" value="detailed" checked>详细（第一次学）</label>
@@ -1248,10 +1250,10 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const o = picked();
       $$('.g-notes-only', box).forEach(el => { el.hidden = !o.includes('note'); });
       $('#g-go', box).innerHTML = `${ICON.spark}${o.length ? '生成' + o.map(k => GEN_OUTS.find(x => x[0] === k)[1]).join(' + ') : '先选要生成什么'}`;
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
       const chars = files.filter(f => ids.includes(f.id)).reduce((n, f) => n + (f.text || '').length, 0);
-      const sid = $('#g-sess', box)?.value;
-      const sChars = sid ? sessions.find(s => s.id === sid).segments.reduce((n, g) => n + g.en.length + g.zh.length, 0) : 0;
+      const sids = $$('#g-sess input:checked', box).map(i => i.value);
+      const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
       const tokens = Math.round((chars + sChars) / 3.2) + 1500;
       $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${Math.round(tokens / 1000)}k tokens` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
@@ -1260,8 +1262,10 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const o = picked();
       if (!o.length) { toast('先勾选要生成什么'); return; }
       GenPref.set(o);
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
-      const sid = $('#g-sess', box)?.value || null;
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
+      // 按上课先后排好；sid = 最晚的一段（老字段 note.sessionId 用）
+      const sids = sessions.filter(s => $$('#g-sess input:checked', box).some(i => i.value === s.id)).sort((a, b) => a.startedAt - b.startedAt).map(s => s.id);
+      const sid = sids[sids.length - 1] || null;
       if (!ids.length && !sid) { toast('至少选一个课件或一段录音'); return; }
       if (!o.includes('note') && !ids.length) { toast('只出重点 / 卡片 / 测验时要选课件（录音要先生成笔记）'); return; }
       const title = $('#g-title', box).value.trim() || (sid ? '课堂笔记' : files.find(f => f.id === ids[0]).name.replace(/\.[^.]+$/, ''));
@@ -1271,7 +1275,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const parts = o.filter(k => k !== 'note');
       try {
         if (o.includes('note')) {
-          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, title, style, extra, noteId, thenParts: parts });
+          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, sessionIds: sids, title, style, extra, noteId, thenParts: parts });
           if (!id) return;
           State.selected = [];
           location.hash = 'note-' + id;
@@ -1426,9 +1430,10 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   // model、aiFiles 描述的是「正文是谁、用哪些课件写的」，等新正文真的写进去时再一起改（见下面收尾）
   const mine = { model: p.label + ' ' + p.model, aiFiles: fileIds.slice() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
-  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
+  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId: sessionId || note.sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
   markLocalGen(note.id, true);   // 先记下来再写库：万一写完就崩，开机也知道这条是本机发起的
-  await DB.put('notes', note);
+  // 这次用到的录音都记到笔记上（以前只记最后一段，问 AI 时前面几段读不到）；setNoteSessions 里会写库
+  await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)));
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
   // 进度条：连接 → 读课件思考 → 写笔记（按已写字数估算）
@@ -1655,8 +1660,9 @@ async function insertFromClass(note, course, sel, after) {
     const refTxt = refs.map(f => `===== ${f.name} =====\n${f.text.slice(0, 60000)}`).join('\n\n').slice(0, 150000);
     const marks = sessions.flatMap(x => (x.highlights || []).map(h => `[${x.title} ${fmtTime(h.t)}] ${h.near || ''}`));
     const cfs = sessions.flatMap(x => (x.confused || []).map(c => `[${x.title} ${fmtTime(c.t)}] ${c.near || ''}`));
-    const transcript = sessions.map((x, i) => (sessions.length > 1 ? `### 第 ${i + 1} 段 · ${x.title}（${fmtDate(x.startedAt)}）\n` : '') + sessionTranscript(x)).join('\n\n');
-    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript.slice(0, 180000) || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
+    // 录音全部带上；实在太长时省掉的是最早的句子，并且会在文字里告诉 AI（以前是只留开头 18 万字，刚录的那节课反而被砍掉）
+    const transcript = sessions.length ? Chat.fitTranscripts(sessions, 300000).text : '';
+    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
     let started = false;
     const out = await AI.deepseekStream({ system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
     const ins = parseInserts(out, list);
@@ -1816,7 +1822,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
       ${Nav.crumb('course-' + note.courseId + '~notes', course ? course.name : '课程')}
       <div class="head" style="margin-top:6px">
         <div class="grow"><h1>${esc(note.title)} <button class="del-x ren-x" data-rename="note:${id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button></h1>
-          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', note.sessionId ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
+          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', noteSessionIds(note).length ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
         <div class="row"><a class="btn" href="#desk-${id}">上课工作台</a><button class="btn" id="n-ask">问 AI</button></div>
       </div>
       <div class="tabs" id="n-tabs">${noteTabsHTML(tab, note)}</div>
@@ -1922,7 +1928,8 @@ function recapInput(note, course, session) {
   const quiz = (note.study && note.study.quiz) || [];
   const wrong = (note.wrong || []).map(w => quiz[w.qi]).filter(Boolean).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
   // 好几段录音的都带上（以前只看第一段）
-  const tr = (Array.isArray(session) ? session : session ? [session] : []).map(sessionTranscript).join('\n\n').slice(0, 40000);
+  const list = (Array.isArray(session) ? session : session ? [session] : []).filter(x => x && (x.segments || []).length);
+  const tr = list.length ? Chat.fitTranscripts(list, 200000).text : '';
   return `课程：${course ? course.name : ''}\n这节课：${note.title}\n\n【笔记】\n${String(note.markdown || '').slice(0, 120000)}\n\n` +
     (todo ? `【没听懂 / 待搞懂】\n${todo}\n\n` : '') + (wrong ? `【做错的题】\n${wrong}\n\n` : '') +
     (tr && !/课堂上老师提到/.test(note.markdown || '') ? `【课堂录音转写（语音识别可能有错，只用来补充）】\n${tr}\n\n` : '') +
@@ -1987,7 +1994,7 @@ const recapSig = n => { const s = String(n.markdown || '') + '|' + (n.todo || []
 function noteActsHTML(note, view) {
   return `
     <span id="ai-note-slot" class="ai-note-slot"></span>
-    ${(note.sessionIds || []).length || note.sessionId ? '' : '<button class="btn small" id="n-link">关联课堂录音</button>'}
+    <button class="btn small" id="n-link" title="选哪几段课堂录音算这份笔记的：问 AI、课后优化都会读它们">${noteSessionIds(note).length ? '录音 · ' + noteSessionIds(note).length + ' 段' : '关联课堂录音'}</button>
     <button class="btn small" id="n-files" title="给这份笔记加课件 / 去掉课件，可以随时加新的">＋ 课件${(note.sourceFileIds || []).length ? ' · ' + note.sourceFileIds.length : ''}</button>
     <button class="btn small" id="n-ai" title="把笔记 + 错题 + 没搞懂的打包成一段 prompt">复制给 AI</button>
     <details class="more">
@@ -2008,13 +2015,6 @@ function bindNoteActs(note, course, id, view) {
   const ai = $('#n-ai'); if (ai) ai.onclick = () => aiPackModal(note, course);
   const xp = $('#n-export'); if (xp) xp.onclick = async () => { xp.closest('details')?.removeAttribute('open'); ExportPack.open({ course: course || await DB.get('courses', note.courseId), noteIds: [note.id] }); };
   const pdf = $('#n-pdf'); if (pdf) pdf.onclick = () => { toast('在打印窗口选「存储为 PDF」'); setTimeout(() => window.print(), 300); };
-  const re = $('#n-regen'); if (re) re.onclick = async () => {
-    if (!course) return;
-    if (!(note.sourceFileIds || []).length && !note.sessionId) { generateModal({ course, noteId: note.id, title: note.title }); return; }
-    await startGeneration({ course, fileIds: note.sourceFileIds || [], sessionId: note.sessionId, title: note.title, style: note.style || 'detailed', extra: note.extra, noteId: note.id });
-    renderNote(id);
-  };
-  const rc = $('#n-recap'); if (rc) rc.onclick = () => enhanceNote(note, course, () => renderNote(id));
   const nf = $('#n-files'); if (nf) nf.onclick = () => noteFilesModal(note, course, () => renderNote(id, view === 'board' ? 'note' : 'text'));
   const lk = $('#n-link'); if (lk) lk.onclick = () => linkSessionModal(note, () => renderNote(id));
   const del = $('#n-del'); if (del) confirmClick(del, '确认删除', async () => { await DB.del('notes', id); toast('笔记已删除'); Nav.back('course-' + note.courseId + '~notes'); });
@@ -2087,15 +2087,15 @@ function linkPageRefs(body, note) {
 async function linkSessionModal(note, after) {
   const sessions = (await DB.byIndex('sessions', 'courseId', note.courseId)).sort((a, b) => b.startedAt - a.startedAt);
   if (!sessions.length) { toast('这门课还没有课堂录音'); return; }
-  const linked = new Set([].concat(note.sessionIds || [], note.sessionId || []).filter(Boolean));
+  const linked = new Set(noteSessionIds(note));
   modal(`<h2>关联课堂录音</h2><p class="hint" style="margin:0">同一份笔记可以关联好几段录音（一门课上好几节课），整理时一起用。</p>
     <div class="checklist" id="ls-list">${sessions.map(s => `<label><input type="checkbox" value="${s.id}" ${linked.has(s.id) ? 'checked' : ''}>${esc(s.title)} <span class="hint">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)}</span></label>`).join('')}</div>
     <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ls-go">关联</button></div>`, (box, close) => {
     $('#ls-go', box).onclick = async () => {
       const ids = $$('#ls-list input:checked', box).map(i => i.value);
-      note.sessionIds = ids;
-      note.sessionId = ids[ids.length - 1] || '';
-      await DB.put('notes', note); close(); after && after();
+      // 清单里没列出来的已关联录音（还没同步到这台设备的、被移到别的课程的）原样留着，只按清单里的勾选增减
+      const shown = new Set(sessions.map(x => x.id));
+      await setNoteSessions(note, ids.concat(noteSessionIds(note).filter(x => !shown.has(x)))); close(); after && after();
     };
   });
 }
@@ -2392,10 +2392,13 @@ function renderLiveRunning() {
   $('#l-stop').onclick = async () => {
     const btn = $('#l-stop'); btn.disabled = true; btn.classList.remove('on');
     liveUI.status('error'); $('#l-status').textContent = '正在收尾…';
-    const rec = await sess.stop();
+    let rec = sess.record;
+    try { rec = await sess.stop(); } catch (e) { sess.saveError = sess.saveError || e; }
     State.live = null; clearInterval(tick);
     renderSide();
-    if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) { n.sessionId = rec.id; await DB.put('notes', n); } }
+    if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
+    // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
+    if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) await linkSession(n, rec.id); }
     location.hash = 'session-' + rec.id;
   };
 }
@@ -2467,8 +2470,8 @@ async function renderSession(id) {
     todoBtn.disabled = true;
     try {
       const notes = await DB.byIndex('notes', 'courseId', s.courseId);
-      let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
-      if (!n) { n = await newBlankNote(course, {}); n.sessionId = s.id; await DB.put('notes', n); }
+      let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (!n) { n = await newBlankNote(course, {}); await linkSession(n, s.id); }
       const items = await Learn.confusedList(n, s, course);
       toast(`整理出 ${items.length} 条，已经放进「${n.title}」的待办`);
       location.hash = 'note-' + n.id;
@@ -2476,7 +2479,7 @@ async function renderSession(id) {
   };
   const enh = $('#s-enhance'); if (enh) enh.onclick = async () => {
     const notes = await DB.byIndex('notes', 'courseId', course.id);
-    let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
+    let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
     if (!n) { n = await newBlankNote(course, {}); }
     await linkSession(n, s.id);
     await enhanceNote(n, course, () => { location.hash = 'note-' + n.id; });
@@ -2484,7 +2487,7 @@ async function renderSession(id) {
   const mg = $('#s-merge'); if (mg) mg.onclick = async () => {
     const notes = (await DB.byIndex('notes', 'courseId', course.id)).filter(n => n.markdown).sort((a, b) => b.createdAt - a.createdAt);
     if (!notes.length) { toast('这门课还没有笔记，点「整理成新笔记」'); return; }
-    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${n.sessionId === s.id ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
+    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${noteSessionIds(n).includes(s.id) ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="mg-go">开始整理</button></div>`, (box, close) => {
       $('#mg-go', box).onclick = async () => { const n = await DB.get('notes', $('#mg-n', box).value); await linkSession(n, s.id); close(); enhanceNote(n, course, () => { location.hash = 'note-' + n.id; }); };
     });
@@ -2531,7 +2534,7 @@ async function renderSession(id) {
     caps.classList.toggle('editing', editing);
     $('#s-editmode').textContent = editing ? '保存修改' : '修改转写';
     if (!editing) {
-      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; g.en = $('.en', el).textContent.trim(); if (g.status === 'done') g.zh = $('.zh', el).textContent.trim(); });
+      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; if (!g) return; const en = $('.en', el), zh = $('.zh', el); if (en) g.en = en.textContent.trim(); if (zh && g.status === 'done') g.zh = zh.textContent.trim(); });   // 只录英文时没有中文那一行：以前这里取不到就抛错，改的字根本没存上
       await DB.put('sessions', s); toast('转写已保存');
     } else toast('直接点文字修改，改完点「保存修改」');
   };
@@ -2611,7 +2614,7 @@ async function renderSession(id) {
     }
     await DB.put('sessions', s); renderSession(id);
   };
-  confirmClick($('#s-del'), '确认删除', async () => { await DB.delByIndex('audio', 'sessionId', s.id); await DB.del('sessions', s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
+  confirmClick($('#s-del'), '确认删除', async () => { await deleteSession(s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
   const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; s.courseId = mv.value; await DB.put('sessions', s); toast('已放进课程'); renderSession(id); };
 }
 
@@ -3534,6 +3537,8 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
     try {
       await DB.patch('notes', id, n => {
         if (n.status !== 'generating') return false;
+        if (!n.markdown && n.prevMarkdown) n.markdown = n.prevMarkdown;   // 2.3.7 测试版生成时会先把旧正文挪到 prevMarkdown
+        delete n.prevMarkdown;
         // 现在生成开始时不再清空正文：还有正文就是原来那份（重新生成被打断），没有就是新笔记没写成。
         // 保留原文的不写 error：笔记页见到 error 会加「内容可能不完整」，原文其实是完整的，改用下面的 toast 说
         if (n.markdown) { n.status = 'done'; n.error = ''; keptOld++; }
@@ -3548,6 +3553,7 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
   // 只在本机改个显示（fromSync：不改修改时间、不上传），别的设备上真有更新的版本照样按时间同步下来盖掉它，不会冲掉谁
   try {
     for (const n of await DB.all('notes')) {
+      if (!n.markdown && n.prevMarkdown && !State.gens.has(n.id)) { await DB.patch('notes', n.id, c => { if (c.markdown || !c.prevMarkdown) return false; c.markdown = c.prevMarkdown; delete c.prevMarkdown; if (c.status === 'generating') { c.status = 'done'; c.error = ''; } }, { fromSync: true }); continue; }
       if (n.status !== 'generating' || State.gens.has(n.id) || Date.now() - (n.updatedAt || n.createdAt || 0) < 6 * 3600e3) continue;
       await DB.patch('notes', n.id, c => {
         if (c.status !== 'generating' || State.gens.has(c.id)) return false;

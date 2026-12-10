@@ -211,7 +211,7 @@ const Sync = (() => {
       counts = { by, ...sum, exact: !!items };
       pending = sum.up + sum.del;
       emit();
-    }, 250);
+    }, (typeof State !== 'undefined' && State.live) ? 8000 : 250);   // 录音时每一两秒就存一次转写，别每次都把四张表全扫一遍（iPad 上费电、会卡）
   }
   // 打开同步面板时看一眼云端索引（只读一个小文件），「要下载几条」才准
   async function peek() {
