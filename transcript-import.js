@@ -166,8 +166,9 @@ const TranscriptImport = (() => {
           const rec = await save({ parsed, title: $('#ti-title', box).value.trim() || baseTitle(file, parsed.startedAt), courseId: $('#ti-course', box).value, fileName: file.name });
           const nid = $('#ti-note-f', box).hidden ? '' : $('#ti-note', box).value;
           const note = nid ? await DB.get('notes', nid) : null;
-          if (note) await linkSession(note, rec.id);
-          close(); toast(`已导入 ${rec.segments.length} 句` + (note ? '，已挂到「' + (note.title || '笔记') + '」' : '')); location.hash = 'session-' + rec.id;
+          let linked = !!note;
+          if (note) try { await linkSession(note, rec.id); } catch (x) { linked = false; } // 挂不上不算导入失败，免得重试时导两遍
+          close(); toast(`已导入 ${rec.segments.length} 句` + (linked ? '，已挂到「' + (note.title || '笔记') + '」' : note ? '（没挂上笔记，去笔记页点「录音」再勾一下）' : '')); location.hash = 'session-' + rec.id;
         } catch (err) { toast('导入失败：' + err.message, 6000); go.disabled = false; }
       };
     });

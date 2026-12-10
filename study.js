@@ -787,7 +787,10 @@ const Board = (() => {
     }
     function removeText(t, quiet) {
       wd.texts = wd.texts.filter(x => x !== t);
-      const el = $(`.ic-text[data-id="${t.id}"]`, worldEl); if (el) el.remove();
+      const el = $(`.ic-text[data-id="${t.id}"]`, worldEl);
+      // 正在打字时直接点 ×：先把刚打的字收下来，撤销时才找得回
+      if (el && !quiet) { const b = $('.ic-tx-body', el); if (b && b.isContentEditable) t.text = b.innerText.replace(/\n+$/, ''); }
+      if (el) el.remove();
       // 有字的文本框删掉后能用「撤销」找回（以前一碰 × 就没了）
       if (!quiet && (t.text || '').trim()) { undo.push({ type: 'deltext', t }); redo.length = 0; }
       persist(); if (!quiet) toast((t.text || '').trim() ? '删掉了文本框（点撤销可以找回）' : '删掉了文本框', 2200);
@@ -988,7 +991,7 @@ const Board = (() => {
       if (touches.size >= 2) {
         // 第二根手指落下：取消单指拖动和正在写的那一笔（手指写的），改成捏合
         // 先记下单指拖动开始时画布在哪（以前先把 pan 清掉再读，读到的永远是被手掌拖偏之后的位置，恢复不回去）
-        const pan0 = pan && pan.touch ? { x: pan.vx, y: pan.vy } : null;
+        const pan0 = pan && pan.touch && Date.now() - pan.t < 900 ? { x: pan.vx, y: pan.vy } : null; // 拖了很久的是正经平移，不往回弹
         pan = null; touchLock = true;
         if (cur && !cur.er && cur.touch) { cur = null; liveClear(); }
         const m = mid2(), r = stage.getBoundingClientRect();
@@ -1736,7 +1739,7 @@ const MindMap = (() => {
     if (!root.kids.length) { el.innerHTML = '<div class="empty"><strong>笔记还没有内容</strong>生成笔记之后，这里会按笔记的标题自动画出思维导图。</div>'; return; }
     let zoom = 1;
     const collapsed = new Set();
-    el.innerHTML = `<div class="mm-tools noprint"><button class="btn small" data-z="-">−</button><button class="btn small" data-z="0">适应宽度</button><button class="btn small" data-z="+">＋</button><button class="btn small ghost" id="mm-all">全部展开</button><span class="hint">${matchMedia('(pointer: coarse)').matches ? '按住拖动平移 · 两指捏合缩放' : '按住拖动或双指滑动平移 · 触控板捏合 / Ctrl+滚轮缩放'} · 点圆点收起 / 展开</span></div><div class="mm-wrap" id="mm-wrap"><svg class="mm"></svg></div>`;
+    el.innerHTML = `<div class="mm-tools noprint"><button class="btn small" data-z="-">−</button><button class="btn small" data-z="0">适应宽度</button><button class="btn small" data-z="+">＋</button><button class="btn small ghost" id="mm-all">全部展开</button><span class="hint">${matchMedia('(pointer: coarse)').matches ? '按住拖动平移 · 用左边的 − / ＋ 缩放' : '按住拖动或双指滑动平移 · 触控板捏合 / Ctrl+滚轮缩放'} · 点圆点收起 / 展开</span></div><div class="mm-wrap" id="mm-wrap"><svg class="mm"></svg></div>`;
     const svg = $('svg', el), wrap = $('.mm-wrap', el);
     const COLORS_ = ['#2C47A5', '#2B7A4B', '#B5532A', '#7A4BB0', '#A23B62', '#1F7A8C', '#8A6D1F'];
     const measure = (() => { const c = document.createElement('canvas').getContext('2d'); return (t, bold) => { c.font = `${bold ? 700 : 500} 14px ${getComputedStyle(document.body).fontFamily}`; return c.measureText(t).width; }; })();
@@ -1830,6 +1833,9 @@ const MindMap = (() => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const step = e.deltaMode === 1 ? 0.16 : 0.01; // 滚轮按「行」给的时候也不同
+      // 鼠标滚轮一格的 deltaY 有 100 左右，不封顶的话一格就放大近 3 倍
+      zoomAt(Math.exp(Math.max(-.25, Math.min(.25, -e.deltaY * step))), e.clientX, e.clientY);
+      return;
       zoomAt(Math.exp(-e.deltaY * step), e.clientX, e.clientY);
     }, { passive: false });
     // 太宽就先缩到适应宽度

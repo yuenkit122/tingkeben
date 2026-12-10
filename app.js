@@ -1164,8 +1164,11 @@ function showSyncProgress(force) {
   const m = $('#modal'), box = $('#modal-box');
   const open = !m.hidden && box.dataset.sync;
   if (!open && !force) return;
-  // 正开着别的弹窗（可能正在里面打字）：不抢，只弹一句话
-  if (!open && !m.hidden) { if (S.finished) toast(`Moodle 同步完成：新增 ${S.added} 项` + (S.failed.length ? `，${S.failed.length} 个没成功` : ''), 5000); return; }
+  // 正开着一个能打字的弹窗（编辑正文、补充笔记…）：不抢，只弹一句话。没有输入框的弹窗（同步面板、Moodle 选择）照常换成进度
+  if (!open && !m.hidden && !box.dataset.syncui && box.querySelector('textarea, input[type=text], input:not([type]), [contenteditable]')) {
+    if (S.finished) toast(`Moodle 同步结束：新增 ${S.added} 项` + (S.failed.length ? `，${S.failed.length} 个没成功（点侧栏的同步状态看详情）` : ''), 6000);
+    return;
+  }
   const html = `
     <h2>${S.finished ? '同步完成' : '正在同步 Moodle'}</h2>
     <div class="level" style="width:100%;height:8px"><i style="width:${S.total ? Math.round(S.done / S.total * 100) : 3}%"></i></div>
