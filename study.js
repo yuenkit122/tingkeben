@@ -581,6 +581,8 @@ const Board = (() => {
     let sc = targetW / bw;
     if (bw * bh * sc * sc > maxPx) sc = Math.sqrt(maxPx / (bw * bh));
     sc = Math.max(sc, .8);
+    // 上面保底 0.8 倍之后，极长的板块还是可能超过 iOS 的画布上限（约 1600 万像素，超了就是一张白图）：最后硬性封顶一次
+    if (bw * bh * sc * sc > 16e6) sc = Math.sqrt(16e6 / (bw * bh));
     const c = document.createElement('canvas');
     c.width = Math.round(bw * sc); c.height = Math.round(bh * sc);
     const ctx = c.getContext('2d');
@@ -712,6 +714,9 @@ const Board = (() => {
       return cur;
     }));
     const persist = () => { commit(); if (gone) return; pending = true; clearTimeout(save); save = setTimeout(async () => { pending = false; saveView(); await saveNow(); }, 500); };
+    // 最后一笔本来要等 0.5 秒才存：这期间切到别的 App 又被系统杀掉的话就丢了，所以一切到后台马上存
+    const hideSave = e => { if ((e.type === 'pagehide' || document.visibilityState === 'hidden') && pending && !gone && !cleaned) { clearTimeout(save); pending = false; saveNow(); } };
+    document.addEventListener('visibilitychange', hideSave); window.addEventListener('pagehide', hideSave);
 
     /* ---- 视图 ---- */
     let raf = 0;
@@ -733,7 +738,10 @@ const Board = (() => {
     const resize = () => {
       fitStage();
       dpr = Math.min(2.5, window.devicePixelRatio || 1);
-      for (const c of [ink, live]) { c.width = Math.round(stage.clientWidth * dpr); c.height = Math.round(stage.clientHeight * dpr); }
+      const cw = Math.round(stage.clientWidth * dpr), ch = Math.round(stage.clientHeight * dpr);
+      if (resize.done && ink.width === cw && ink.height === ch && live.width === cw && live.height === ch) return; // 尺寸没变：不清画布、不全量重画（第一次一定要画）
+      resize.done = true;
+      for (const c of [ink, live]) { c.width = cw; c.height = ch; }
       paint();
     };
     const toWorld = (cx, cy) => {
@@ -1489,6 +1497,7 @@ const Board = (() => {
     // 离开这页就把监听全撤掉（以前每打开一次笔记就多挂一组，越用越卡）
     function cleanup() {
       if (cleaned) return; cleaned = true;
+      document.removeEventListener('visibilitychange', hideSave); window.removeEventListener('pagehide', hideSave);
       ro.disconnect(); bodyRo.disconnect(); window.removeEventListener('resize', refit);
       document.removeEventListener('keydown', onKey); document.removeEventListener('keyup', onUp);
       // 画板已经卸掉了：Board.current 还指着自己的话清掉，别处就不会去 flush / gotoPage 一块已经不在页面上的画板
@@ -2661,7 +2670,18 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
     const pdf = isPdf(f);
     if (!pdf && typeof autoPdf === 'function') autoPdf(f);   // Mac 版：PPT / Word 在后台转成 PDF，转好后再打开就是原样
     let n;
-    if (pdf) { try { n = await Pdf.count(f.id); } catch (e) { body.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; } }
+    if (pdf) {
+      try { n = await Pdf.count(f.id); } catch (e) {
+        const m = String(e && e.message || e), nm = e && e.name || '';
+        const why = nm === 'PasswordException' || /password/i.test(m) ? '这个 PDF 有密码，打不开。去掉密码后重新导入。'
+          : nm === 'InvalidPDFException' || /invalid pdf/i.test(m) ? '这个 PDF 文件坏了或者没下载完整。删掉重新导入试试。'
+          : /fetch|network|load failed|worker/i.test(m) ? '打开 PDF 要用的组件没加载出来（多半是网络问题）。连上网后点「重试」。'
+          : /[\u4e00-\u9fff]/.test(m) ? m : '这份 PDF 打不开。';
+        body.innerHTML = `<div class="empty"><strong>课件打不开</strong>${esc(why)}<div class="row" style="justify-content:center;margin-top:12px"><button class="btn" id="dv-retry">重试</button></div>${/[\u4e00-\u9fff]/.test(m) ? '' : `<details style="margin-top:10px"><summary class="hint">出错详情</summary><div class="hint">${esc(m)}</div></details>`}</div>`;
+        $('#dv-retry', body).onclick = () => paint();
+        return;
+      }
+    }
     const textPages = splitPages(f.text);
     if (!pdf) n = textPages.length ? Math.max(...textPages.map(p => p.n)) : 0;
     const tr = trByPage(f.translation), refs = noteRefsByPage(note && note.markdown);
@@ -2700,7 +2720,7 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
         if (!en.isIntersecting) return; const el = en.target; io.unobserve(el);
         if (el.dataset.st) return;
         el.dataset.st = 'loading';
-        try { await renderPdfPageInto(el, f.id, Number(el.dataset.p)); if (ink && el.isConnected) ink.attach(el, Number(el.dataset.p)); el.dataset.st = 'done'; freePage(el); } catch (e) { el.dataset.st = 'fail'; el.innerHTML = `<div class="ph">第 ${el.dataset.p} 页加载失败</div>`; }
+        try { await renderPdfPageInto(el, f.id, Number(el.dataset.p)); if (ink && el.isConnected) ink.attach(el, Number(el.dataset.p)); el.dataset.st = 'done'; freePage(el); } catch (e) { el.dataset.st = 'fail'; el.innerHTML = `<div class="ph">第 ${el.dataset.p} 页没加载出来 <button class="btn small" data-retry>重试</button></div>`; const rb = el.querySelector('[data-retry]'); if (rb) rb.onclick = ev => { ev.stopPropagation(); delete el.dataset.st; el.innerHTML = `<div class="ph">第 ${el.dataset.p} 页</div>`; io.observe(el); }; }
       }), { root: body, rootMargin: '800px' });
       const farIo = new IntersectionObserver(ents => {
         if (!body.isConnected) { farIo.disconnect(); io.disconnect(); return; }   // 换了模式 / 关掉了：不再管这批页

@@ -618,7 +618,7 @@ function fileStatus(f) {
   if (f.status === 'link') return `<span class="pill mute">${esc((f.kind && f.kind.label) || '链接')}</span>`;
   if (f.url && f.status === 'ready') return '<span class="pill ok">网页 · 已读取</span>';
   if (f.status === 'extracting') return '<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>提取中</span>';
-  if (f.status === 'ocr') return `<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>AI 识图中${f.ocrProgress ? ' ' + esc(f.ocrProgress) : ''}</span>`;
+  if (f.status === 'ocr') { const pg = f.ocrProgress || OcrProg.get(f.id); return `<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>AI 识图中${pg ? ' ' + esc(pg) : ''}</span>`; }
   if (f.status === 'scanned') return '<span class="pill warn">扫描件，等待识图</span>';
   if (f.status === 'error') return `<span class="pill bad" title="${esc(f.error)}">读取失败</span>${f.error ? `<span class="hint" style="margin-left:6px">${esc(String(f.error).slice(0, 60))}</span>` : ''}`;
   return `<span class="pill ok">已读取${f.pages ? ' ' + f.pages + ' 页' : ''}</span>` + pdfStatus(f);
@@ -1191,6 +1191,8 @@ function refreshIfOn(courseId) {
   }
 }
 
+/* 识图进度只放内存（不值得为它写库、触发同步）：课程页重画时从这里取，所以进度能显示出来 */
+const OcrProg = new Map();
 async function ocrFile(course, f, { silent = false } = {}) {
   f.status = 'ocr'; f.ocrProgress = ''; await DB.put('files', f); refreshIfOn(course.id);
   try {
@@ -1198,13 +1200,18 @@ async function ocrFile(course, f, { silent = false } = {}) {
     let blob = await DB.getBlob(f.id);
     if (!blob) { await Sync.ensureBlob(f); blob = await DB.getBlob(f.id); }
     if (!blob) throw new Error('课件原文件还不在本机，连上网再试');
-    const r = await AI.ocr(blob, mime, f.name, p => { f.ocrProgress = p; refreshIfOn(course.id); });
+    let lastPaint = 0;
+    const r = await AI.ocr(blob, mime, f.name, p => {
+      f.ocrProgress = p; OcrProg.set(f.id, p);
+      // 每次回调都整页重画的话，识一份长课件页面会一直闪、点不动：最多 2 秒画一次
+      if (Date.now() - lastPaint > 2000) { lastPaint = Date.now(); refreshIfOn(course.id); }
+    });
     f.text = r.text; if (r.pages) f.pages = r.pages;
     f.status = 'ready'; f.error = '';
     f.kind = (f.module && f.kind) || Extract.classify(f.name, f.folder, f.text);
     toast('识图完成：' + f.name);
   } catch (e) { f.status = 'error'; f.error = e.message; if (!silent) toast(e.message, 5000); }
-  delete f.ocrProgress;
+  delete f.ocrProgress; OcrProg.delete(f.id);
   await DB.put('files', f); refreshIfOn(course.id);
   if (f.status === 'ready') Learn.diffAuto([f]);
 }
@@ -2172,14 +2179,15 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
     const full = await DB.get('files', f.id);
     const pdf = isPdf(f);
     if (!pdf) autoPdf(f);
-    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (splitPages(full.text).length || 1);
+    const textPages = pdf ? [] : splitPages(full.text); // 只切一次（以前每画一页都把全文重新切一遍）
+    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (textPages.length || 1);
     if (!n) { host.innerHTML = '<div class="empty">这份课件读不出页数</div>'; return; }
     host.innerHTML = `<div class="nb-head">${pdfs.length > 1
       ? `<select id="nb-file" class="dk-sel">${pdfs.map(x => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
       : `<b class="grow">${esc(f.name)}</b>`}<span class="hint">${n} 页</span></div>
       <div class="nb-pages" id="nb-pages">${Array.from({ length: n }, (_, i) => i + 1).map(p => {
         if (pdf) return `<div class="pdfpage nb-page" data-p="${p}"><div class="ph">第 ${p} 页</div><span class="pnum">P${p}</span></div>`;
-        const txt = (splitPages(full.text).find(x => x.n === p) || {}).text || '';
+        const txt = (textPages.find(x => x.n === p) || textPages[p - 1] || {}).text || '';
         return `<div class="docpage nb-page" data-p="${p}"><div class="doc-text">${esc(txt)}</div><span class="pnum">P${p}</span></div>`;
       }).join('')}</div>`;
     const sel = $('#nb-file', host); if (sel) sel.onchange = async () => { cur = sel.value; if (onFile) await onFile(cur); const x = await draw(); if (onReady) onReady(x); };
