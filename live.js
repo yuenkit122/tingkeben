@@ -215,7 +215,8 @@ function int16ToB64(int16) {
 }
 
 class LiveTranscriber {
-  constructor({ vocab, onInterim, onFinal, onStatus, onError }) {
+  constructor({ vocab, onInterim, onFinal, onStatus, onError, onGap }) {
+    this.onGap = onGap;
     Object.assign(this, { vocab, onInterim, onFinal, onStatus, onError });
     this.ws = null; this.pending = null; this.queue = []; this.stopping = false; this.retries = 0; this.rotateTimer = null;
   }
@@ -230,7 +231,7 @@ class LiveTranscriber {
     return { setup: { model: 'models/' + s.liveModel, generationConfig: { responseModalities: ['TEXT'] }, inputAudioTranscription: cfg } };
   }
   start() {
-    this.stopping = false; this.open(false);
+    this.stopping = false; this.fatal = false; this.open(false);
     // 网络回来了就马上连，不等下一次定时重试
     this._online = () => { if (!this.stopping && !this.ws) { clearTimeout(this.retryTimer); this.open(false); } };
     window.addEventListener('online', this._online);
@@ -245,6 +246,7 @@ class LiveTranscriber {
     this.onStatus && this.onStatus('reconnecting');
     this.open(false);
   }
+  dead() { const ws = this.ws; return !!(ws && !this.stopping && !this.fatal && ws.readyState >= 2); }   // 手上这条其实已经关了，却没人去重连
   stalled() { const ws = this.ws; return !!(ws && ws.readyState === 1 && ws.bufferedAmount > 2000000); }
   ready() { const ws = this.ws; return !!(ws && ws._ready && ws.readyState === 1); }
 
@@ -257,12 +259,15 @@ class LiveTranscriber {
       if (raw instanceof Blob) raw = await raw.text();
       let msg; try { msg = JSON.parse(raw); } catch (e) { return; }
       if (msg.setupComplete) {
+        if (ws._retired) return;   // 已经被换下去的连接晚到的握手：不能再把它当成正在用的那条
         ws._ready = true; this.retries = 0;
         if (isRotation && this.ws && this.ws !== ws) {
           const old = this.ws;
           this.ws = ws;
-          try { old.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
-          setTimeout(() => { old._retired = true; try { old.close(); } catch (e) {} }, 4000);
+          if (old._ready) {
+            try { old.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
+            setTimeout(() => { old._retired = true; try { old.close(); } catch (e) {} }, 4000);
+          } else { old._retired = true; try { old.close(); } catch (e) {} }   // 旧的那条自己还没连上（刚好在重连）：直接不要了
         } else {
           this.ws = ws;
         }
@@ -275,8 +280,13 @@ class LiveTranscriber {
       }
       if (msg.goAway) { this.rotate(); return; }
       const sc = msg.serverContent;
-      if (sc?.interimInputTranscription?.text) this.onInterim && this.onInterim(sc.interimInputTranscription.text);
-      if (sc?.inputTranscription?.text) this.onFinal && this.onFinal(sc.inputTranscription.text);
+      // 9 分钟换线时，新旧两条连接会同时在线几秒。旧的那条只让它把最后一句说完：
+      // 它的草稿不要了；新连接已经开始出字以后，它的定稿也不要了（那几个词新连接的草稿一到就已经收进去了，再收一遍就是重复句）
+      const retiring = ws !== this.ws && !!this.ws;
+      // 真的又出字了才算额度恢复（连上之后一发声音又被掐掉的话，别每分钟重复提示一遍）
+      if (sc?.interimInputTranscription?.text || sc?.inputTranscription?.text) this.quotaTold = false;
+      if (sc?.interimInputTranscription?.text && !retiring) { ws._spoke = true; this.onInterim && this.onInterim(sc.interimInputTranscription.text); }
+      if (sc?.inputTranscription?.text && !(retiring && this.ws._spoke)) this.onFinal && this.onFinal(sc.inputTranscription.text);
       if (msg.error) this.onError && this.onError(msg.error.message || JSON.stringify(msg.error));
     };
     ws.onerror = () => { /* 细节在 onclose 里 */ };
@@ -293,6 +303,7 @@ class LiveTranscriber {
         if (/API key|PERMISSION|UNAUTHENTICATED|invalid/i.test(reason) || ev.code === 1007 || ev.code === 1008) {
           this.onError && this.onError('Gemini 实时转写连不上：' + (reason || '请检查 API key 和模型名') + `（${ev.code}）`);
           this.onStatus && this.onStatus('error');
+          this.fatal = true;   // key / 模型名不对：重连也没用，看门狗别再碰它
           return;
         }
       }
@@ -301,10 +312,16 @@ class LiveTranscriber {
       this.retries++;
       // 以前连续断 6 次（大约半分钟）就永久放弃，教室 Wi-Fi 掉一下，后面整节课都没有转写。
       // 现在一直重连：前几次很快，之后每 10 秒一次；只在第 7 次时提醒一句。
-      if (this.retries === 7) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
+      // 额度用完 / 请求太频繁被断开：不是网络问题，别说「网络恢复后会自动接上」
+      const quota = /quota|RESOURCE_EXHAUSTED|exceed|billing|rate limit/i.test(ev.reason || '');
+      if (quota && !this.quotaTold) {
+        this.quotaTold = true;
+        this.onError && this.onError('Gemini 的额度用完了（或者请求太频繁），实时转写暂时停了，会每分钟再试一次。录音还在继续保存，课后可以听录音。可以到「设置」换一个 Gemini key。');
+      }
+      if (this.retries === 7 && !quota) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
       this.onStatus && this.onStatus('reconnecting');
       clearTimeout(this.retryTimer);
-      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws) this.open(false); }, this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
+      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws) this.open(false); }, quota ? 60000 : this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
     };
     if (isRotation) this.pending = ws; else this.ws = ws;
   }
@@ -319,10 +336,15 @@ class LiveTranscriber {
       this.ws.send(JSON.stringify({ realtimeInput: { audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } } }));
     } else {
       this.queue.push(b64);
-      if (this.queue.length > 600) this.queue.shift(); // 最多缓存 60 秒
+      if (this.queue.length > 600) { this.queue.shift(); this.dropped = (this.dropped || 0) + 1; } // 最多缓存 60 秒，再早的发不出去了（音频本身照常存在本机）
     }
   }
+  /* 没能送去转写的声音有多少秒（断网太久被挤掉的 + 还排着队的） */
+  unsentSec() { return Math.round(((this.dropped || 0) + this.queue.length) / 10); }
   flushQueue() {
+    // 断网超过一分钟：中间那段不会有文字了。告诉上面在转写里留一个记号，免得看起来像老师那几分钟什么都没讲
+    if ((this.dropped || 0) >= 100) { const secs = Math.round(this.dropped / 10); this.dropped = 0; this.onGap && this.onGap(secs); }
+    this.dropped = 0;
     while (this.queue.length && this.ws && this.ws.readyState === 1) {
       this.ws.send(JSON.stringify({ realtimeInput: { audio: { data: this.queue.shift(), mimeType: 'audio/pcm;rate=16000' } } }));
     }
@@ -402,11 +424,14 @@ class LiveSession {
     if (this.resume && this.resume.id) {
       const r = this.resume;
       this.segments = (r.segments || []).map(x => Object.assign({}, x));
-      this.record = Object.assign({}, r, { segments: r.segments || [], highlights: r.highlights || [], confused: r.confused || [], glossary: r.glossary || {}, hasAudio: r.hasAudio || s.saveAudio, resumedAt: (r.resumedAt || []).concat(Date.now()) });
+      this.record = Object.assign({}, r, { segments: r.segments || [], highlights: r.highlights || [], confused: r.confused || [], glossary: r.glossary || {}, hasAudio: r.hasAudio || s.saveAudio, resumedAt: (r.resumedAt || []).concat(Date.now()), endedAt: 0 });
       Object.assign(this.glossary, r.glossary || {});
       const prev = Math.max(r.duration || 0, ...this.segments.map(g => (g.t || 0) + 5), 0);
       this.t0 = Date.now() - prev * 1000;
-      try { this.audioIdx = (await DB.byIndex('audio', 'sessionId', r.id)).length; } catch (e) {}
+      // 接在已有音频块的最大序号后面（不能按条数算：中间有一块没存上时，条数比序号小，会把最后一块覆盖掉）
+      // 上次停的时候还没翻完的句子：翻译模式下重新排队，只录英文就直接算完成（以前一直卡在「翻译中」）
+      for (const g of this.segments) if (g.status && g.status !== 'done' && g.status !== 'failed') { if (liveEnglishOnly()) g.status = 'done'; else { g.status = 'pending'; g.queuedAt = 0; this.tq.push(g); } }
+      try { this.audioIdx = (await DB.byIndex('audio', 'sessionId', r.id)).reduce((m, a) => Math.max(m, (a.idx || 0) + 1), 0); } catch (e) {}
     }
     this.transcriber = new LiveTranscriber({
       vocab: this.vocab,
@@ -414,6 +439,7 @@ class LiveSession {
       onFinal: t => this.onFinalText(t),
       onStatus: st => this.onStatus && this.onStatus(st),
       onError: m => this.onError && this.onError(m),
+      onGap: secs => this.markGap(secs),
     });
     const onChunk = (pcm, rms) => {
       this.transcriber.sendAudio(pcm);
@@ -447,16 +473,25 @@ class LiveSession {
     this.transcriber.start();
     try { this.wake = await navigator.wakeLock?.request('screen'); } catch (e) { /* 不支持就算了 */ }
     // 切走再回来：屏幕常亮会被系统收回，音频也可能被暂停，回来时都补上（iPad 上最常见）
+    // 切到后台 / 页面要关掉时：还有没存的转写（等着 1.5 秒后存的那次）就马上存，免得被系统挂起或关窗时丢掉最后几句
+    this._flush = () => {
+      if (this.stopped || this.closed || !this.saveTimer) return;
+      clearTimeout(this.saveTimer); this.saveTimer = null;
+      this.save().catch(() => {});   // 尽力而为；真存不进去，下一次定时存盘会照常提示
+    };
     this._vis = async () => {
+      if (document.visibilityState === 'hidden') { this._flush(); return; }
       if (this.stopped || document.visibilityState !== 'visible') return;
       this.capture && this.capture.wake();
       try { this.wake = await navigator.wakeLock?.request('screen'); } catch (e) {}
     };
     document.addEventListener('visibilitychange', this._vis);
+    window.addEventListener('pagehide', this._flush);
     this.lastTextAt = Date.now(); this.loudNoText = 0; this.lastKickAt = 0;
     this.watchQuiet();
     this.watchSegments();
     await DB.put('sessions', this.record);
+    if (this.tq.length) this.pump();
   }
   elapsed() { return Math.round((Date.now() - this.t0) / 1000); }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
@@ -471,6 +506,7 @@ class LiveSession {
       if (this.stopped) return;
       // 连接假死：数据发不出去越积越多，或者明明一直有人说话（累计 30 秒以上）却 1 分钟没出一个字 → 换一条连接。3 分钟内最多换一次。
       const tr = this.transcriber;
+      if (tr && tr.dead()) { tr.kick(); return; }
       if (tr && Date.now() - this.lastKickAt > 180000 && (tr.stalled() || (tr.ready() && this.loudNoText >= 300 && Date.now() - this.lastTextAt > 60000))) {
         this.lastKickAt = Date.now(); this.loudNoText = 0; tr.kick();
       }
@@ -514,7 +550,10 @@ class LiveSession {
     }
     if (cur.length) parts.push(cur);
     if (parts.length > 1 && parts[parts.length - 1].length < 4) parts[parts.length - 2] = parts[parts.length - 2].concat(parts.pop());
-    for (const part of parts) this.commitWords(part);
+    // 一次收进来好几句：时间从这一整段的开头依次往后排。以前每句都按「现在」往回推，长句反而排到短句前面
+    const base = Math.max(0, this.elapsed() - Math.round(words.length * 0.35) - 1);
+    let done = 0;
+    for (const part of parts) { this.commitWords(part, base + Math.round(done * 0.35)); done += part.length; }
   }
   cutNatural(reason) {
     if (!this.turn) return;
@@ -589,12 +628,13 @@ class LiveSession {
       rest = rest.slice(cut + 1);
     }
   }
-  commitWords(ws) {
+  commitWords(ws, at) {
     if (!ws.length) return;
     if (this.turn) { this.turn.committed += ws.length; this.turn.tail = ws.slice(-4).map(normWord); this.turn.pendingSince = Date.now(); }
     const text = ws.join(' ').trim();
     if (!text || !/[a-z0-9]/i.test(text)) return;
-    const seg = { id: DB.uid('g_'), t: Math.max(0, this.elapsed() - Math.round(ws.length * 0.35) - 1), en: text, zh: '', status: 'pending', important: EMPHASIS.test(text) };
+    const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;   // 时间只往后走，不倒退
+    const seg = { id: DB.uid('g_'), t: Math.max(lastT, at != null ? at : this.elapsed() - Math.round(ws.length * 0.35) - 1, 0), en: text, zh: '', status: 'pending', important: EMPHASIS.test(text) };
     this.draftVer = (this.draftVer || 0) + 1; this.draftZh = ''; this.draftFor = '';
     // 只录英文：这句直接算完成，不排队翻译、不花任何额度
     // 也要存盘：以前只有翻译完才存，「只录英文」（默认）下整节课的文字都只在内存里，中途闪退 / 刷新就全没了，只有点了「停止」才写进去
@@ -734,9 +774,17 @@ class LiveSession {
         }
       }
       this.emit();
-      this.scheduleSave();
+      if (this.closed) await this.patchSaved(batch); else this.scheduleSave();
     }
     this.translating = false;
+  }
+  /* 已经收尾以后才翻完的句子：读库里最新的那条，只改这几句（不动标题、分段等后来改过的东西） */
+  async patchSaved(batch) {
+    try {
+      const rec = await DB.get('sessions', this.record.id); if (!rec) return;
+      for (const g of batch) { const x = (rec.segments || []).find(y => y.id === g.id); if (x) Object.assign(x, { en: g.en, zh: g.zh, raw: g.raw, important: g.important, by: g.by, status: g.status }); }
+      await DB.put('sessions', rec);
+    } catch (e) {}
   }
   async retry(segId) {
     const seg = this.segments.find(s => s.id === segId);
@@ -761,38 +809,62 @@ class LiveSession {
     this.emit(); this.scheduleSave();
     return t;
   }
+  /* 断网太久、有一段声音没能转写：在转写里留一行记号。问 AI、整理笔记读的都是文字，
+     不留记号的话，这几分钟对 AI 来说就像不存在，也没人知道该回去听录音。 */
+  markGap(secs) {   // 注意：this.gap 是翻译节流用的毫秒数，别重名
+    if (!(secs > 0)) return;
+    const human = secs < 90 ? secs + ' 秒' : Math.round(secs / 60) + ' 分钟';
+    const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;
+    this.segments.push({ id: DB.uid('g_'), t: Math.max(lastT, this.elapsed() - 60 - secs, 0), gap: true, status: 'done',
+      en: `[About ${human} here were not transcribed because the network was down. The audio recording is still saved.]`,
+      zh: `（这里大约 ${human}因为断网没有转写出文字，录音音频还在，可以回放听）` });
+    this.emit(); this.scheduleSave();
+  }
   emit() { this.onUpdate && this.onUpdate(this.segments); }
   scheduleSave() {
     // 已经排了一次就不往后推：老师一直讲的时候每几秒都有新句子，一直往后推就一直存不上
-    if (this.saveTimer) return;
+    if (this.saveTimer || this.closed) return;
     this.saveTimer = setTimeout(() => { this.saveTimer = null; this.save().catch(e => { if (!this.saveWarned) { this.saveWarned = true; this.onError && this.onError('转写内容存不进本机：' + (e.message || e) + '。可能是存储空间满了，先别关这一页。'); } }); }, 1500);
   }
   async save() {
-    this.record.segments = this.segments.map(({ id, t, en, zh, raw, important, starred, status }) => ({ id, t, en, zh, raw, important, starred, status }));
+    this.record.segments = this.segments.map(({ id, t, en, zh, raw, important, starred, confused, gap, by, status }) => ({ id, t, en, zh, raw, important, starred, confused, gap, by, status }));
     this.record.glossary = this.glossary;
-    this.record.duration = this.elapsed();
+    this.record.duration = this.endSec != null ? this.endSec : this.elapsed();
     await DB.put('sessions', this.record);
   }
   async flushAudio() {
     if (!this.audioChunks.length) return;
     const blob = new Blob(this.audioChunks, { type: 'application/octet-stream' });
     this.audioChunks = [];
-    try { await DB.put('audio', { id: this.record.id + '_' + String(this.audioIdx).padStart(4, '0'), sessionId: this.record.id, idx: this.audioIdx++, blob }); }
+    const idx = this.audioIdx++;   // 先占号：两次 flush 挨得很近时不会抢到同一个序号
+    try { await DB.put('audio', { id: this.record.id + '_' + String(idx).padStart(4, '0'), sessionId: this.record.id, idx, blob }); }
     catch (e) { if (!this.audioWarned) { this.audioWarned = true; this.onError && this.onError('录音音频存不进本机（' + (e.message || e) + '），可能是存储空间满了。文字转写还在继续。'); } }
   }
   async stop() {
     this.stopped = true; clearTimeout(this.draftTimer); clearInterval(this.quietTimer); clearInterval(this.segTimer);
     clearTimeout(this.saveTimer); this.saveTimer = null;
     if (this._vis) document.removeEventListener('visibilitychange', this._vis);
+    if (this._flush) window.removeEventListener('pagehide', this._flush);
     this.capture && this.capture.stop();
+    this.endSec = this.elapsed();   // 时长在停止采集这一刻定下来。以前等转写、等翻译收尾的那二十几秒也算进时长，接着录时时间轴就往后错
     await (this.transcriber && this.transcriber.stop());
     this.flushBuffer();
+    // 停的时候正好断着网：最后那段没送出去的声音不会有文字，留个记号
+    if (this.transcriber && this.transcriber.unsentSec() >= 5) this.markGap(this.transcriber.unsentSec());
     this.pump();
     // 等翻译队列跑完（最多 20 秒）
     const until = Date.now() + 20000;
     while ((this.translating || this.tq.length) && Date.now() < until) await new Promise(r => setTimeout(r, 300));
+    // 20 秒还没翻完的句子不再在后台接着翻（录音回看页有「补翻」）。以前翻译循环停了以后还一直跑，
+    // 每翻完一批就把内存里这份旧记录整条写回去：时长越写越长，你在回看页改的标题、转写也会被盖掉。
+    this.tq.forEach(g => { g.status = 'pending'; }); this.tq.length = 0;
+    this.record.endedAt = Date.now();
     await this.flushAudio();
-    await this.save();
+    // 最后这次存盘失败（多半是存储满了）也要把录音正常收掉，不然按钮一直卡在「正在收尾…」、侧栏一直显示在录。
+    // 前面每隔一两秒都存过，丢的最多是最后几句；失败原因记在 saveError 里，界面上会提示。
+    clearTimeout(this.saveTimer); this.saveTimer = null;
+    try { await this.save(); } catch (e) { this.saveError = e; }
+    this.closed = true;   // 之后这个对象不再整条写库
     try { AI.Costs.add('live', { sec: this.elapsed(), sessions: 1 }); } catch (e) {}
     try { this.wake && this.wake.release(); } catch (e) {}
     return this.record;

@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "$(git status --porcelain)" ]; then
-  echo "⚠️  还有没提交的改动，zip 里会包含它们，但 BASE_COMMIT 只记录上一次提交。"
+  echo "⚠️  还有没提交的改动，zip 里会包含它们，但 BASE_COMMIT 只记录上一次提交。建议先提交再打包。"
 fi
 commit=$(git rev-parse --short HEAD)
 build=$(sed -n "s/.*const V = '\([0-9]*\)'.*/\1/p" sw.js)
@@ -13,7 +13,12 @@ out="${1:-../tingkeben-${build}-${commit}.zip}"
 tmp=$(mktemp -d)
 git archive --format=tar HEAD | tar -x -C "$tmp"
 # 带上没提交的改动（如果有）
-git ls-files -m -o --exclude-standard -z | xargs -0 -r -I{} cp --parents "{}" "$tmp"/ 2>/dev/null || true
+# （以前用 cp --parents，macOS 自带的 cp 没有这个参数，错误又被吞了，结果没提交的改动悄悄漏掉）
+git ls-files -m -o --exclude-standard -z | while IFS= read -r -d '' f; do
+  [ -f "$f" ] || continue
+  mkdir -p "$tmp/$(dirname "$f")"
+  cp "$f" "$tmp/$f"
+done
 cat > "$tmp/BASE_COMMIT.txt" <<TXT
 $(git rev-parse HEAD)
 构建号 $build

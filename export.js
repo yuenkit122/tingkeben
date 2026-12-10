@@ -224,7 +224,7 @@ const ExportPack = (() => {
   const cleanMd = s => String(s || '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n{3,}/g, '\n\n').trim();
   const attr = s => String(s ?? '').replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
   const today = () => new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' });
-  const noteSessIds = n => [...new Set([].concat(n.sessionIds || [], n.sessionId || []).filter(Boolean))];
+  const noteSessIds = noteSessionIds;   // study.js 里那一个，全项目只留一份
   const noteHasText = n => !!(String(n.markdown || '').trim() || String(n.extraNotes || '').trim());
 
   /* 录音转写：一句一行。只开了英文转写时没有中文那一行 */
@@ -349,6 +349,8 @@ const ExportPack = (() => {
     const run = running = { title: opts.title, text: '', think: '', ctl, repaint: null };
     const job = Jobs.start('export', '学习讲义：' + opts.title);
     const src = m.files.reduce((n, f) => n + (f.text || '').length, 0) + m.notes.reduce((n, x) => n + (x.markdown || '').length, 0);
+    // 材料特别多时先提醒一句：可能超过 AI 一次能读的量（真超了会报错），也更贵、更慢
+    try { const all = handoutPrompt(m, opts).length; if (all > 400000) toast(`这次选的材料很多（约 ${Math.round(all / 10000)} 万字），会比较慢、比较贵；如果失败，少选几份分开做。`, 8000); } catch (e) {}
     job.phase('正在连接 DeepSeek', 0, .04, { expectSec: 3 });
     let phase = 0;
     (async () => {
@@ -412,7 +414,7 @@ const ExportPack = (() => {
       box.classList.add('xp-box');
       $('#xp-docx', box).onclick = async e => {
         const b = e.currentTarget; b.disabled = true;
-        try { await Docx.save(r.markdown, { title: r.title, meta: r.meta, footer: r.title }); toast('Word 文件已下载，可以直接发给别人'); }
+        try { await Docx.save(r.markdown, { title: r.title, meta: r.meta, footer: r.title }); toast('Word 文件已生成，按浏览器的提示保存，可以直接发给别人'); }
         catch (err) { toast('导出 Word 失败：' + err.message, 6000); }
         b.disabled = false;
       };
@@ -430,7 +432,16 @@ const ExportPack = (() => {
 
   /* PDF：开一个只有讲义的打印页，选「存储为 PDF」 */
   function printMd(r) {
-    const w = window.open('', '_blank');
+    // iPad 从主屏图标打开时没有「新窗口」，window.open 出来的是白页：改在一个看不见的框里排好再打印
+    const standalone = navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+    let w, frame = null;
+    if (standalone) {
+      frame = document.createElement('iframe');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+      document.body.appendChild(frame);
+      w = frame.contentWindow;
+      setTimeout(() => { try { frame.remove(); } catch (e) {} }, 120000);
+    } else w = window.open('', '_blank');
     if (!w) { toast('浏览器拦住了新窗口。先下载 Word，再用 Word 另存为 PDF'); return; }
     w.document.write(`<!doctype html><meta charset="utf-8"><title>${esc(r.title)}</title><style>
       body{font:15px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2430;max-width:760px;margin:32px auto;padding:0 24px}

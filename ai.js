@@ -10,6 +10,8 @@ const AI = (() => {
   function friendly(provider, status, body) {
     let detail = '';
     try { const j = JSON.parse(body); detail = j.error?.message || j.message || ''; } catch (e) { detail = (body || '').slice(0, 200); }
+    // Gemini 的 key 填错时回的是 400 + 一段英文，不是 401
+    if (status === 400 && /api[ _]key/i.test(detail)) return `${provider} 不认这个 API key。去「设置」检查 key 有没有填错、有没有多复制空格。`;
     if (status === 401 || status === 403) return `${provider} 拒绝了这个 API key（${status}）。去「设置」检查 key 是否正确、是否已开通。${detail ? '\n' + detail : ''}`;
     if (status === 402) return `${provider} 账户余额不足（402），充值后再试。`;
     if (status === 429) return `${provider} 请求太频繁或额度用完（429），等一会儿再试。${detail ? '\n' + detail : ''}`;
@@ -79,12 +81,26 @@ const AI = (() => {
       if (e.name === 'AbortError') throw e;
       throw new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0);
     }
-    if (!res.ok) throw new AIError(friendly(p.label, res.status, await res.text()), res.status);
+    if (!res.ok) {
+      const raw = await res.text();
+      // 材料超过模型一次能读的长度：单独标出来（tooLong），问 AI 那边会自动少带一些再试
+      if ((res.status === 400 || res.status === 413) && /context|too long|too large|maximum|max.{0,12}(length|tokens)|token limit|exceed/i.test(raw)) {
+        const err = new AIError(`${p.label} 说这次给的材料太长，一次读不下。少选几份课件 / 录音再试。`, res.status);
+        err.tooLong = true; throw err;
+      }
+      throw new AIError(friendly(p.label, res.status, raw), res.status);
+    }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', text = '', think = '';
+    let buf = '', text = '', think = '', finish = '';
     while (true) {
-      const { value, done } = await reader.read();
+      let value, done;
+      try { ({ value, done } = await reader.read()); }
+      catch (e) {
+        if (e.name === 'AbortError' || (signal && signal.aborted)) throw e;
+        // 写到一半网络断了：Safari 报的是英文「Load failed」，换成人话（已经写出来的部分调用方会留着）
+        throw new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0);
+      }
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
@@ -97,6 +113,7 @@ const AI = (() => {
         try {
           const j = JSON.parse(data);
           if (j.usage) recordDs(j.usage, purpose);
+          if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
           const d = j.choices?.[0]?.delta || {};
           if (d.reasoning_content) { think += d.reasoning_content; onThinking && onThinking(think); }
           if (d.content) { text += d.content; onText && onText(text); }
@@ -104,6 +121,8 @@ const AI = (() => {
       }
     }
     if (!text.trim()) throw new AIError(`${p.label} 没有返回内容，换个模型或少选几个文件再试。`, 0);
+    // 写到字数上限被掐断：以前照常当成写完了，笔记 / 回答缺了后半截也没人知道
+    if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。'; onText && onText(text); }
     return text;
   }
 
@@ -117,6 +136,10 @@ const AI = (() => {
       method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+    }).catch(e => {
+      if (e && e.name === 'AbortError') throw e;
+      // 浏览器这里只会给一句英文 Load failed / Failed to fetch
+      throw new AIError('连不上 Gemini：网络断了，或者现在这个网络访问不了 Google。检查网络后再试。', 0);
     });
     const raw = await res.text();
     if (!res.ok) throw new AIError(friendly('Gemini', res.status, raw), res.status);

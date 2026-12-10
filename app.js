@@ -38,7 +38,14 @@ function modal(html, onMount) {
   const m = $('#modal'), box = $('#modal-box');
   box.className = 'box'; box.innerHTML = html; m.hidden = false; delete box.dataset.sync; delete box.dataset.syncui;
   const close = () => { m.hidden = true; box.innerHTML = ''; delete box.dataset.sync; delete box.dataset.syncui; };
-  m.onclick = e => { if (e.target === m) close(); };
+  // 在弹窗里打过字（编辑正文、补充笔记…）之后，点外面的阴影不直接关：iPad 上很容易误碰，一碰就全丢了
+  let dirty = false, armed = 0;
+  box.oninput = e => { if (e.target.matches && e.target.matches('textarea, input[type=text], input:not([type]), [contenteditable]')) dirty = true; };
+  m.onclick = e => {
+    if (e.target !== m) return;
+    if (dirty && Date.now() - armed > 3000) { armed = Date.now(); toast('里面改过的内容还没保存。再点一次空白处才会关掉'); return; }
+    close();
+  };
   $$('[data-close]', box).forEach(b => b.onclick = close);
   onMount && onMount(box, close);
   return close;
@@ -53,11 +60,15 @@ function confirmClick(btn, label, fn) {
   };
 }
 
+// 请浏览器别在空间紧张时自动清掉听课本的数据（以前只在导入课件时申请，只录音、记笔记的人从没申请过）
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
+
 function download(blob, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  // iPad Safari 会先问「要下载吗」，点慢了链接已经作废就下载失败，所以留足时间
+  setTimeout(() => URL.revokeObjectURL(a.href), 120000);
 }
 
 function keysReady() { const s = Settings.load(); return { gemini: !!s.geminiKey, notes: !!s.deepseekKey }; }
@@ -208,7 +219,7 @@ async function route() {
     else await renderHome();
   } catch (e) {
     console.error(e);
-    view.innerHTML = `<div class="empty"><strong>页面出错了</strong>${esc(e.message)}</div>`;
+    view.innerHTML = `<div class="empty"><strong>页面出错了</strong>刷新一下试试；还不行就回主页重新进来。<div class="row" style="justify-content:center;margin-top:10px"><button class="btn" onclick="location.reload()">刷新</button><a class="btn" href="#home">回主页</a></div><details style="margin-top:10px"><summary class="hint">出错详情（给开发者看）</summary><div class="hint">${esc(e && e.message || String(e))}</div></details></div>`;
   }
   GNav.mount();
   // 每次换页让内容重新淡入（上课工作台是全屏网格，CSS 里已经排除）
@@ -407,7 +418,7 @@ function scheduleModal() {
       <label class="switch" style="margin:0"><input type="checkbox" id="sc-remind" ${Schedule.remindOn() ? 'checked' : ''}>开课前 10 分钟提醒</label>
       <button class="btn primary small" id="sc-add2">＋ 添加</button>
     </div>
-    <div class="hint" style="margin-top:8px">提醒用的是页面里的定时器：听课本要开着（挂在后台也行），关掉浏览器就不会响。</div>`, box => {
+    <div class="hint" style="margin-top:8px">提醒用的是页面里的定时器：Mac 上听课本开着就行（挂在后台也可以）；iPad / 手机上只有听课本在前台时才会提醒，切到别的 App 就不响了。重要的课建议同时在系统日历里设提醒。</div>`, box => {
     $$('[data-sc-del]', box).forEach(b => confirmClick(b, '删除', () => { Schedule.remove(b.dataset.scDel); scheduleModal(); }));
     $('#sc-add2', box).onclick = () => Schedule.addModal(() => scheduleModal());
     $('#sc-remind', box).onchange = async e => {
@@ -416,6 +427,7 @@ function scheduleModal() {
       Schedule.setRemind(true);
       if (p === 'denied') toast('浏览器通知被拒绝了，只能在页面里提醒', 6000);
       else if (p === 'granted') toast('已开启，开课前 10 分钟提醒');
+      else toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
     };
   });
 }
@@ -488,7 +500,7 @@ function noteItem(n) {
   const c = State.courses.find(x => x.id === n.courseId);
   const st = n.status === 'generating' || State.gens.has(n.id) ? '<span class="pill">生成中</span>' : n.status === 'error' ? '<span class="pill bad">失败</span>' : '';
   const pg = Study.progress(n);
-  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${n.sessionId ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
+  return `<a class="item" href="#note-${n.id}"><div class="grow"><div class="t">${esc(n.title)}</div><div class="s">${esc(c ? c.name : '')} · ${fmtDate(n.createdAt)}${pg.total ? ` · 掌握 ${Math.round(pg.done / pg.total * 100)}%` : ''}${noteSessionIds(n).length ? ' · 含录音' : ''}</div></div>${st}<button class="del-x ren-x" data-rename="note:${n.id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button><button class="del-x" data-del-note="${n.id}" title="删除这份笔记" aria-label="删除这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button></a>`;
 }
 
 function courseModal(course) {
@@ -606,9 +618,9 @@ function fileStatus(f) {
   if (f.status === 'link') return `<span class="pill mute">${esc((f.kind && f.kind.label) || '链接')}</span>`;
   if (f.url && f.status === 'ready') return '<span class="pill ok">网页 · 已读取</span>';
   if (f.status === 'extracting') return '<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>提取中</span>';
-  if (f.status === 'ocr') return `<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>AI 识图中${f.ocrProgress ? ' ' + esc(f.ocrProgress) : ''}</span>`;
+  if (f.status === 'ocr') { const pg = f.ocrProgress || OcrProg.get(f.id); return `<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>AI 识图中${pg ? ' ' + esc(pg) : ''}</span>`; }
   if (f.status === 'scanned') return '<span class="pill warn">扫描件，等待识图</span>';
-  if (f.status === 'error') return `<span class="pill bad" title="${esc(f.error)}">读取失败</span>`;
+  if (f.status === 'error') return `<span class="pill bad" title="${esc(f.error)}">读取失败</span>${f.error ? `<span class="hint" style="margin-left:6px">${esc(String(f.error).slice(0, 60))}</span>` : ''}`;
   return `<span class="pill ok">已读取${f.pages ? ' ' + f.pages + ' 页' : ''}</span>` + pdfStatus(f);
 }
 /* PPT / Word 转 PDF 的结果：转换中 / 已转成 PDF / 没转成（鼠标停上去看原因，点「重试」再转一次） */
@@ -703,7 +715,7 @@ async function renderFilesTab(course, body) {
       f.phase = order[(order.indexOf(phaseOf(f)) + 1) % order.length] || 'none';
       await DB.put('files', f); renderFilesTab(course, body);
     };
-    confirmClick($('[data-act=del]', row), '确认删除', async () => { await DB.del('files', id); State.selected = State.selected.filter(x => x !== id); renderCourse(course.id, 'files'); });
+    confirmClick($('[data-act=del]', row), '确认：连上面的手写、翻译一起删', async () => { await DB.del('files', id); State.selected = State.selected.filter(x => x !== id); renderCourse(course.id, 'files'); });
   });
   $('#sel-clear', body).onclick = () => { State.selected = []; renderFilesTab(course, body); };
   $('#sel-gen', body).onclick = () => generateModal({ course, preselect: State.selected });
@@ -1155,6 +1167,11 @@ function showSyncProgress(force) {
   const m = $('#modal'), box = $('#modal-box');
   const open = !m.hidden && box.dataset.sync;
   if (!open && !force) return;
+  // 正开着一个能打字的弹窗（编辑正文、补充笔记…）：不抢，只弹一句话。没有输入框的弹窗（同步面板、Moodle 选择）照常换成进度
+  if (!open && !m.hidden && !box.dataset.syncui && box.querySelector('textarea, input[type=text], input:not([type]), [contenteditable]')) {
+    if (S.finished) toast(`Moodle 同步结束：新增 ${S.added} 项` + (S.failed.length ? `，${S.failed.length} 个没成功（点侧栏的同步状态看详情）` : ''), 6000);
+    return;
+  }
   const html = `
     <h2>${S.finished ? '同步完成' : '正在同步 Moodle'}</h2>
     <div class="level" style="width:100%;height:8px"><i style="width:${S.total ? Math.round(S.done / S.total * 100) : 3}%"></i></div>
@@ -1174,6 +1191,8 @@ function refreshIfOn(courseId) {
   }
 }
 
+/* 识图进度只放内存（不值得为它写库、触发同步）：课程页重画时从这里取，所以进度能显示出来 */
+const OcrProg = new Map();
 async function ocrFile(course, f, { silent = false } = {}) {
   f.status = 'ocr'; f.ocrProgress = ''; await DB.put('files', f); refreshIfOn(course.id);
   try {
@@ -1181,13 +1200,18 @@ async function ocrFile(course, f, { silent = false } = {}) {
     let blob = await DB.getBlob(f.id);
     if (!blob) { await Sync.ensureBlob(f); blob = await DB.getBlob(f.id); }
     if (!blob) throw new Error('课件原文件还不在本机，连上网再试');
-    const r = await AI.ocr(blob, mime, f.name, p => { f.ocrProgress = p; refreshIfOn(course.id); });
+    let lastPaint = 0;
+    const r = await AI.ocr(blob, mime, f.name, p => {
+      f.ocrProgress = p; OcrProg.set(f.id, p);
+      // 每次回调都整页重画的话，识一份长课件页面会一直闪、点不动：最多 2 秒画一次
+      if (Date.now() - lastPaint > 2000) { lastPaint = Date.now(); refreshIfOn(course.id); }
+    });
     f.text = r.text; if (r.pages) f.pages = r.pages;
     f.status = 'ready'; f.error = '';
     f.kind = (f.module && f.kind) || Extract.classify(f.name, f.folder, f.text);
     toast('识图完成：' + f.name);
   } catch (e) { f.status = 'error'; f.error = e.message; if (!silent) toast(e.message, 5000); }
-  delete f.ocrProgress;
+  delete f.ocrProgress; OcrProg.delete(f.id);
   await DB.put('files', f); refreshIfOn(course.id);
   if (f.status === 'ready') Learn.diffAuto([f]);
 }
@@ -1233,9 +1257,11 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
     <div class="field"><label>要生成什么（可以多选）</label>
       <div class="outs" id="g-outs">${GEN_OUTS.map(([k, l, d]) => `<label class="out"><input type="checkbox" value="${k}" ${outs.includes(k) ? 'checked' : ''}><b>${l}</b><small>${d}</small></label>`).join('')}</div></div>
     <div class="field"><label>用哪些课件</label>
-      ${files.length ? `<div class="checklist">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
+      ${files.length ? `<div class="checklist" id="g-files">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
     </div>
-    ${sessions.length ? `<div class="field"><label for="g-sess">加上课堂录音（可选）</label><select id="g-sess"><option value="">不用录音</option>${sessions.map(s => `<option value="${s.id}" ${s.id === sessionId ? 'selected' : ''}>${esc(s.title)} · ${fmtTime(s.duration)}</option>`).join('')}</select><span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
+    ${sessions.length ? `<div class="field"><label>加上课堂录音（可选，一节课分几段录的可以都勾上）</label>
+      <div class="checklist" id="g-sess">${sessions.map(s => `<label><input type="checkbox" value="${s.id}" ${s.id === sessionId ? 'checked' : ''}><span class="hint" style="min-width:58px">${new Date(s.startedAt).getMonth() + 1}/${new Date(s.startedAt).getDate()}</span>${esc(s.title)} · ${fmtTime(s.duration)}</label>`).join('')}</div>
+      <span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
     <div class="field"><label for="g-title">标题</label><input id="g-title" type="text" value="${esc(defTitle)}" placeholder="例如 Week 1 会计等式"></div>
     <div class="field g-notes-only"><label>笔记详细程度</label><div class="radios">
       <label><input type="radio" name="g-style" value="detailed" checked>详细（第一次学）</label>
@@ -1248,20 +1274,22 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const o = picked();
       $$('.g-notes-only', box).forEach(el => { el.hidden = !o.includes('note'); });
       $('#g-go', box).innerHTML = `${ICON.spark}${o.length ? '生成' + o.map(k => GEN_OUTS.find(x => x[0] === k)[1]).join(' + ') : '先选要生成什么'}`;
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
       const chars = files.filter(f => ids.includes(f.id)).reduce((n, f) => n + (f.text || '').length, 0);
-      const sid = $('#g-sess', box)?.value;
-      const sChars = sid ? sessions.find(s => s.id === sid).segments.reduce((n, g) => n + g.en.length + g.zh.length, 0) : 0;
-      const tokens = Math.round((chars + sChars) / 3.2) + 1500;
-      $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${Math.round(tokens / 1000)}k tokens` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
+      const sids = $$('#g-sess input:checked', box).map(i => i.value);
+      const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
+      const wan = (chars + sChars) / 10000;
+      $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${wan >= 1 ? wan.toFixed(1) + ' 万字' : Math.round(chars + sChars) + ' 字'}` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
     $$('input,select', box).forEach(i => i.addEventListener('change', est)); est();
     $('#g-go', box).onclick = async () => {
       const o = picked();
       if (!o.length) { toast('先勾选要生成什么'); return; }
       GenPref.set(o);
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
-      const sid = $('#g-sess', box)?.value || null;
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
+      // 按上课先后排好；sid = 最晚的一段（老字段 note.sessionId 用）
+      const sids = sessions.filter(s => $$('#g-sess input:checked', box).some(i => i.value === s.id)).sort((a, b) => a.startedAt - b.startedAt).map(s => s.id);
+      const sid = sids[sids.length - 1] || null;
       if (!ids.length && !sid) { toast('至少选一个课件或一段录音'); return; }
       if (!o.includes('note') && !ids.length) { toast('只出重点 / 卡片 / 测验时要选课件（录音要先生成笔记）'); return; }
       const title = $('#g-title', box).value.trim() || (sid ? '课堂笔记' : files.find(f => f.id === ids[0]).name.replace(/\.[^.]+$/, ''));
@@ -1271,7 +1299,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const parts = o.filter(k => k !== 'note');
       try {
         if (o.includes('note')) {
-          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, title, style, extra, noteId, thenParts: parts });
+          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, sessionIds: sids, title, style, extra, noteId, thenParts: parts });
           if (!id) return;
           State.selected = [];
           location.hash = 'note-' + id;
@@ -1400,16 +1428,36 @@ async function appendFromFiles(note, course, fileIds, after) {
   } catch (e) { job.done(); toast('补进笔记失败：' + e.message, 6000); }
 }
 
+/* 本机发起、还没结束的生成（笔记 id 列表，存 localStorage）。
+   开机扫尾只修这里面的：status 是 generating 的笔记也可能是另一台设备正在生成、或者早生成好了只是还没同步过来，不能碰 */
+const LOCAL_GENS = 'tingkeben.localGens';
+function localGens() { try { const a = JSON.parse(localStorage.getItem(LOCAL_GENS) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+function markLocalGen(id, on) {
+  try { const s = new Set(localGens()); if (on) s.add(id); else s.delete(id); if (s.size) localStorage.setItem(LOCAL_GENS, JSON.stringify([...s])); else localStorage.removeItem(LOCAL_GENS); } catch (e) { /* 存不了就算了，最多开机时不帮它改状态 */ }
+}
+
 /* sessionIds：用这几段录音（不传就只用 sessionId 那一段）；addendum：这次额外交给 AI 的材料（手写、补充笔记），不存进 note.extra */
 async function startGeneration({ course, fileIds, sessionId, sessionIds, title, style, extra, addendum = '', noteId, thenParts = [], keepSources = false }) {
+  // 同一份笔记同时跑两次生成会互相覆盖，本机记录也会乱（工作台的「重新生成」按钮没挡这个）
+  if (noteId && State.gens.has(noteId)) { toast('这份笔记正在生成，等它写完'); return null; }
   if (await blockIfUnread(fileIds)) return null;
   const files = await Promise.all(fileIds.map(id => DB.get('files', id)));
   const sessions = (await Promise.all((sessionIds || (sessionId ? [sessionId] : [])).map(id => DB.get('sessions', id)))).filter(x => x && (x.segments || []).length);
   const p = AI.notesProvider();
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
+  if (!note) { toast('这份笔记已经被删掉了'); return null; }
+  // 原来的笔记文字：生成过程中一直留在库里，失败 / 中途停止时还能保住（以前一开始就清空，断网、余额不足就整份没了，还会同步到别的设备）
+  const prevMd = String(note.markdown || '');
+  const had = !!prevMd.trim();
+  // 老笔记没记过 aiFiles 时是按 sourceFileIds 推算的；下面要改 sourceFileIds，先按原样记死，失败保留原文时它才对得上原文
+  if (had) pinAiFiles(note);
+  // model、aiFiles 描述的是「正文是谁、用哪些课件写的」，等新正文真的写进去时再一起改（见下面收尾）
+  const mine = { model: p.label + ' ' + p.model, aiFiles: fileIds.slice() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
-  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, aiFiles: fileIds.slice(), sessionId, style, extra, markdown: '', status: 'generating', model: p.label + ' ' + p.model, error: '' });
-  await DB.put('notes', note);
+  Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId: sessionId || note.sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
+  markLocalGen(note.id, true);   // 先记下来再写库：万一写完就崩，开机也知道这条是本机发起的
+  // 这次用到的录音都记到笔记上（以前只记最后一段，问 AI 时前面几段读不到）；setNoteSessions 里会写库
+  await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)));
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
   // 进度条：连接 → 读课件思考 → 写笔记（按已写字数估算）
@@ -1434,29 +1482,46 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   });
   let autoStudy = false;
   (async () => {
+    let res, msg = '', ms = 0;   // res：收尾时要写回的字段（只写这次生成负责的）；msg：写完后提示的话
     try {
       const text = await AI.deepseekStream({
         system: AI.NOTES_SYSTEM, user, signal: gen.ctl.signal, purpose: 'notes',
         onThinking: t => { gen.think = t; ping(); },
         onText: t => { gen.text = t; ping(); },
       });
-      note.markdown = text; note.status = 'done';
+      res = Object.assign({ markdown: text, status: 'done', error: '' }, mine);
       autoStudy = thenParts.length > 0 || Settings.load().autoStudy === true;
-      toast('笔记生成好了：' + title + (autoStudy ? '，接着出你勾选的复习材料…' : ''));
+      msg = '笔记生成好了：' + title + (autoStudy ? '，接着出你勾选的复习材料…' : '');
     } catch (e) {
-      note.markdown = gen.text; note.status = gen.text ? 'done' : 'error';
-      note.error = e.name === 'AbortError' ? '已停止' : e.message;
-      if (e.name !== 'AbortError') toast(e.message, 6000);
-      // 笔记断了不等于勾选的那几样不用出了：照样从写好的部分和课件出（自己点的停止除外）
-      autoStudy = e.name !== 'AbortError' && thenParts.length > 0;
+      const stop = e.name === 'AbortError', part = gen.text || '';
+      // 原来有内容时，什么情况下保留原文：
+      // · 出错（断网、余额不足、超时）：一律保留原文，新写的半截不要 —— 半截笔记顶掉一整份完整笔记，等于丢数据
+      // · 自己点的停止：新写的不比原来短才换成新的（用户多半是觉得够了才停）；比原来短就保留原文，
+      //   因为停下来的那份必然缺后半截，而原文是完整的。宁可让用户再点一次重新生成，也不悄悄丢内容
+      if (had && (!stop || part.trim().length < prevMd.trim().length)) {
+        // error 留空、只用 toast 说：笔记页对「有正文又有 error」的统一加「内容可能不完整」，会让人以为原文也被截断了
+        res = { status: 'done', error: '' };
+        msg = stop ? '已停止：新写的还没原来的多，原来的笔记保留着' : '重新生成没成功（' + e.message + '），原来的笔记保留着'; ms = 6000;
+      } else {
+        res = Object.assign({ markdown: part, status: part ? 'done' : 'error', error: stop ? '已停止' : e.message }, part ? mine : {});
+        if (!stop) { msg = e.message; ms = 6000; }
+      }
+      // 笔记断了不等于勾选的那几样不用出了：照样从写好的部分（或保留的原文）和课件出（自己点的停止除外）
+      autoStudy = !stop && thenParts.length > 0;
     }
-    // 生成期间用户可能在写手写：只写这几样，别用开始时的旧对象盖掉
-    const latest = await DB.get('notes', note.id) || note;
-    Object.assign(latest, { markdown: note.markdown, status: note.status, error: note.error });
-    await DB.put('notes', latest);
-    State.gens.delete(note.id);
-    job.done();
-    ping();
+    // 生成期间用户可能在写手写、别的设备也可能同步过来改动：读库里最新那条，只改上面这几样
+    let saved = null, bad = '';
+    try { saved = await DB.patch('notes', note.id, cur => { Object.assign(cur, res); }); markLocalGen(note.id, false); }
+    catch (e) { bad = e.message; }   // 没存上：本机记录留着，下次打开时开机扫尾会把它从「生成中」改回来
+    finally {
+      State.gens.delete(note.id);   // 不管存没存上都要清，不然界面一直卡在「生成中」
+      job.done();
+      ping();
+    }
+    if (bad) { toast('笔记没存上：' + bad, 6000); return; }
+    // 生成期间笔记被删了（patch 返回 null，没写回）：不提示、也不接着出复习材料
+    if (!saved) return;
+    if (msg) toast(msg, ms || undefined);
     if (autoStudy) Study.background(note.id, thenParts.length ? thenParts : ['points', 'quiz']);
   })();
   return note.id;
@@ -1619,8 +1684,9 @@ async function insertFromClass(note, course, sel, after) {
     const refTxt = refs.map(f => `===== ${f.name} =====\n${f.text.slice(0, 60000)}`).join('\n\n').slice(0, 150000);
     const marks = sessions.flatMap(x => (x.highlights || []).map(h => `[${x.title} ${fmtTime(h.t)}] ${h.near || ''}`));
     const cfs = sessions.flatMap(x => (x.confused || []).map(c => `[${x.title} ${fmtTime(c.t)}] ${c.near || ''}`));
-    const transcript = sessions.map((x, i) => (sessions.length > 1 ? `### 第 ${i + 1} 段 · ${x.title}（${fmtDate(x.startedAt)}）\n` : '') + sessionTranscript(x)).join('\n\n');
-    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript.slice(0, 180000) || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
+    // 录音全部带上；实在太长时省掉的是最早的句子，并且会在文字里告诉 AI（以前是只留开头 18 万字，刚录的那节课反而被砍掉）
+    const transcript = sessions.length ? Chat.fitTranscripts(sessions, 300000).text : '';
+    const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
     let started = false;
     const out = await AI.deepseekStream({ system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
     const ins = parseInserts(out, list);
@@ -1780,7 +1846,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
       ${Nav.crumb('course-' + note.courseId + '~notes', course ? course.name : '课程')}
       <div class="head" style="margin-top:6px">
         <div class="grow"><h1>${esc(note.title)} <button class="del-x ren-x" data-rename="note:${id}" title="重命名这份笔记" aria-label="重命名这份笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button></h1>
-          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', note.sessionId ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
+          <div class="meta">${[fmtDate(note.createdAt), esc(note.model || ''), files.length ? '来源：' + files.map(f => esc(f.name)).join('、') : '', noteSessionIds(note).length ? '含课堂录音' : ''].filter(Boolean).join(' · ')}</div></div>
         <div class="row"><a class="btn" href="#desk-${id}">上课工作台</a><button class="btn" id="n-ask">问 AI</button></div>
       </div>
       <div class="tabs" id="n-tabs">${noteTabsHTML(tab, note)}</div>
@@ -1886,7 +1952,8 @@ function recapInput(note, course, session) {
   const quiz = (note.study && note.study.quiz) || [];
   const wrong = (note.wrong || []).map(w => quiz[w.qi]).filter(Boolean).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
   // 好几段录音的都带上（以前只看第一段）
-  const tr = (Array.isArray(session) ? session : session ? [session] : []).map(sessionTranscript).join('\n\n').slice(0, 40000);
+  const list = (Array.isArray(session) ? session : session ? [session] : []).filter(x => x && (x.segments || []).length);
+  const tr = list.length ? Chat.fitTranscripts(list, 200000).text : '';
   return `课程：${course ? course.name : ''}\n这节课：${note.title}\n\n【笔记】\n${String(note.markdown || '').slice(0, 120000)}\n\n` +
     (todo ? `【没听懂 / 待搞懂】\n${todo}\n\n` : '') + (wrong ? `【做错的题】\n${wrong}\n\n` : '') +
     (tr && !/课堂上老师提到/.test(note.markdown || '') ? `【课堂录音转写（语音识别可能有错，只用来补充）】\n${tr}\n\n` : '') +
@@ -1951,7 +2018,7 @@ const recapSig = n => { const s = String(n.markdown || '') + '|' + (n.todo || []
 function noteActsHTML(note, view) {
   return `
     <span id="ai-note-slot" class="ai-note-slot"></span>
-    ${(note.sessionIds || []).length || note.sessionId ? '' : '<button class="btn small" id="n-link">关联课堂录音</button>'}
+    <button class="btn small" id="n-link" title="选哪几段课堂录音算这份笔记的：问 AI、课后优化都会读它们">${noteSessionIds(note).length ? '录音 · ' + noteSessionIds(note).length + ' 段' : '关联课堂录音'}</button>
     <button class="btn small" id="n-files" title="给这份笔记加课件 / 去掉课件，可以随时加新的">＋ 课件${(note.sourceFileIds || []).length ? ' · ' + note.sourceFileIds.length : ''}</button>
     <button class="btn small" id="n-ai" title="把笔记 + 错题 + 没搞懂的打包成一段 prompt">复制给 AI</button>
     <details class="more">
@@ -1972,13 +2039,6 @@ function bindNoteActs(note, course, id, view) {
   const ai = $('#n-ai'); if (ai) ai.onclick = () => aiPackModal(note, course);
   const xp = $('#n-export'); if (xp) xp.onclick = async () => { xp.closest('details')?.removeAttribute('open'); ExportPack.open({ course: course || await DB.get('courses', note.courseId), noteIds: [note.id] }); };
   const pdf = $('#n-pdf'); if (pdf) pdf.onclick = () => { toast('在打印窗口选「存储为 PDF」'); setTimeout(() => window.print(), 300); };
-  const re = $('#n-regen'); if (re) re.onclick = async () => {
-    if (!course) return;
-    if (!(note.sourceFileIds || []).length && !note.sessionId) { generateModal({ course, noteId: note.id, title: note.title }); return; }
-    await startGeneration({ course, fileIds: note.sourceFileIds || [], sessionId: note.sessionId, title: note.title, style: note.style || 'detailed', extra: note.extra, noteId: note.id });
-    renderNote(id);
-  };
-  const rc = $('#n-recap'); if (rc) rc.onclick = () => enhanceNote(note, course, () => renderNote(id));
   const nf = $('#n-files'); if (nf) nf.onclick = () => noteFilesModal(note, course, () => renderNote(id, view === 'board' ? 'note' : 'text'));
   const lk = $('#n-link'); if (lk) lk.onclick = () => linkSessionModal(note, () => renderNote(id));
   const del = $('#n-del'); if (del) confirmClick(del, '确认删除', async () => { await DB.del('notes', id); toast('笔记已删除'); Nav.back('course-' + note.courseId + '~notes'); });
@@ -2051,15 +2111,15 @@ function linkPageRefs(body, note) {
 async function linkSessionModal(note, after) {
   const sessions = (await DB.byIndex('sessions', 'courseId', note.courseId)).sort((a, b) => b.startedAt - a.startedAt);
   if (!sessions.length) { toast('这门课还没有课堂录音'); return; }
-  const linked = new Set([].concat(note.sessionIds || [], note.sessionId || []).filter(Boolean));
+  const linked = new Set(noteSessionIds(note));
   modal(`<h2>关联课堂录音</h2><p class="hint" style="margin:0">同一份笔记可以关联好几段录音（一门课上好几节课），整理时一起用。</p>
     <div class="checklist" id="ls-list">${sessions.map(s => `<label><input type="checkbox" value="${s.id}" ${linked.has(s.id) ? 'checked' : ''}>${esc(s.title)} <span class="hint">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)}</span></label>`).join('')}</div>
     <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ls-go">关联</button></div>`, (box, close) => {
     $('#ls-go', box).onclick = async () => {
       const ids = $$('#ls-list input:checked', box).map(i => i.value);
-      note.sessionIds = ids;
-      note.sessionId = ids[ids.length - 1] || '';
-      await DB.put('notes', note); close(); after && after();
+      // 清单里没列出来的已关联录音（还没同步到这台设备的、被移到别的课程的）原样留着，只按清单里的勾选增减
+      const shown = new Set(sessions.map(x => x.id));
+      await setNoteSessions(note, ids.concat(noteSessionIds(note).filter(x => !shown.has(x)))); close(); after && after();
     };
   });
 }
@@ -2119,26 +2179,49 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
     const full = await DB.get('files', f.id);
     const pdf = isPdf(f);
     if (!pdf) autoPdf(f);
-    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (splitPages(full.text).length || 1);
+    const textPages = pdf ? [] : splitPages(full.text); // 只切一次（以前每画一页都把全文重新切一遍）
+    const maxN = textPages.reduce((a, x) => Math.max(a, x.n), 0); // 页码可能有跳号（比如空白页没有标记），按最大页码排
+    const n = pdf ? await Pdf.count(f.id).catch(() => 0) : (Math.max(textPages.length, maxN) || 1);
     if (!n) { host.innerHTML = '<div class="empty">这份课件读不出页数</div>'; return; }
     host.innerHTML = `<div class="nb-head">${pdfs.length > 1
       ? `<select id="nb-file" class="dk-sel">${pdfs.map(x => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
       : `<b class="grow">${esc(f.name)}</b>`}<span class="hint">${n} 页</span></div>
       <div class="nb-pages" id="nb-pages">${Array.from({ length: n }, (_, i) => i + 1).map(p => {
         if (pdf) return `<div class="pdfpage nb-page" data-p="${p}"><div class="ph">第 ${p} 页</div><span class="pnum">P${p}</span></div>`;
-        const txt = (splitPages(full.text).find(x => x.n === p) || {}).text || '';
+        const txt = (textPages.find(x => x.n === p) || {}).text || '';
         return `<div class="docpage nb-page" data-p="${p}"><div class="doc-text">${esc(txt)}</div><span class="pnum">P${p}</span></div>`;
       }).join('')}</div>`;
     const sel = $('#nb-file', host); if (sel) sel.onchange = async () => { cur = sel.value; if (onFile) await onFile(cur); const x = await draw(); if (onReady) onReady(x); };
     const pages = $('.nb-pages', host);
     const ink = DocInk.controller(full);   // 这里的课件也能直接用笔写，和文档查看器存在同一份 f.ink
     if (pdf) {
+      // 和课件查看器（study.js mountDocViewer）一样：离视口 600px 内才画；滚出上下 3 屏（至少 2400px）以外，
+      // 就把这一页的底图内存还掉，回来时再画。释放范围必须比开始画的范围大，不然会来回画。
+      // 标注笔迹存在 f.ink 里，不会丢；正写到一半的那一页 ink.release 会拒绝，这次先不放
+      const far = new Set();   // 现在在「很远」那一圈外面的页
+      const freePage = node => {
+        if (node.dataset.st !== 'done' || !far.has(node)) return;
+        const c = node.querySelector('canvas:not(.docink)');
+        if (!c || !c.width || !c.height) return;
+        if (!ink.release(node)) return;
+        // 先按原来的长宽比把页高锁住，清掉画布后这一页不会变矮，滚动位置不乱（重画时 renderPdfPageInto 会解开）
+        node.style.aspectRatio = c.width + ' / ' + c.height;
+        c.width = 0; c.height = 0;
+        const tl = node.querySelector('.textLayer'); if (tl) tl.remove();
+        delete node.dataset.st; io.observe(node);   // 标回「没画」，滚回来时重新画
+      };
       const io = new IntersectionObserver(ents => ents.forEach(async en => {
         if (!en.isIntersecting) return;
-        const node = en.target; if (node.dataset.done) return; node.dataset.done = '1';
-        try { await renderPdfPageInto(node, f.id, Number(node.dataset.p)); if (node.isConnected) ink.attach(node, Number(node.dataset.p)); } catch (e) { node.innerHTML = `<div class="ph">第 ${node.dataset.p} 页加载失败</div>`; }
+        const node = en.target; io.unobserve(node);
+        if (node.dataset.st) return;
+        node.dataset.st = 'loading';
+        try { await renderPdfPageInto(node, f.id, Number(node.dataset.p)); if (node.isConnected) ink.attach(node, Number(node.dataset.p)); node.dataset.st = 'done'; freePage(node); } catch (e) { node.dataset.st = 'fail'; node.innerHTML = `<div class="ph">第 ${node.dataset.p} 页加载失败</div>`; }
       }), { root: pages, rootMargin: '600px' });
-      $$('.nb-page', host).forEach(x => io.observe(x));
+      const farIo = new IntersectionObserver(ents => {
+        if (!pages.isConnected) { farIo.disconnect(); io.disconnect(); return; }   // 换了课件 / 离开了这页：不再管这批页
+        ents.forEach(en => { if (en.isIntersecting) far.delete(en.target); else { far.add(en.target); freePage(en.target); } });
+      }, { root: pages, rootMargin: Math.max(2400, pages.clientHeight * 3) + 'px 0px' });
+      $$('.nb-page', host).forEach(x => { io.observe(x); farIo.observe(x); });
     } else $$('.nb-page', host).forEach(x => ink.attach(x, Number(x.dataset.p)));
     let rz; const ro = new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(() => { if (!pages.isConnected) { ro.disconnect(); return; } ink.resize(); }, 150); }); ro.observe(pages);
     let ticking = false;
@@ -2277,8 +2360,15 @@ const liveUI = {
         el = document.createElement('div'); el.className = 'cap'; el.dataset.id = g.id;
         box.appendChild(el); this.els.set(g.id, el);
       }
+      // 省电：这一句和上次画的时候完全一样（capHTML 用到的字段 + 各种标记都没变），就不再拼一遍 HTML。
+      // 一节课几百句，以前每来一句都把全部句子重新拼、重新转义一遍
+      const fl = (g.important ? 1 : 0) | (g.starred ? 2 : 0) | (g.confused ? 4 : 0), k = el._k;
+      if (k && k.status === g.status && k.t === g.t && k.en === g.en && k.zh === g.zh && k.zhDraft === g.zhDraft && k.by === g.by && k.fl === fl) continue;
+      el._k = { status: g.status, t: g.t, en: g.en, zh: g.zh, zhDraft: g.zhDraft, by: g.by, fl };
       const html = capHTML(g);
-      if (el._html !== html || el._cf !== !!g.confused) { el.innerHTML = html; el._html = html; el._cf = !!g.confused; el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : ''); const r = $('[data-retry]', el); if (r) r.onclick = () => State.live && State.live.retry(g.id); }
+      // 标记（重点 / 星标 / 没听懂）只改外框样式、不改内容，所以每次都要设；以前放在下面的 if 里，录音中点「标记重点」不会高亮
+      el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : '');
+      if (el._html !== html) { el.innerHTML = html; el._html = html; const r = $('[data-retry]', el); if (r) r.onclick = () => State.live && State.live.retry(g.id); }
     }
     if (this.follow) box.scrollTop = box.scrollHeight;
   },
@@ -2295,7 +2385,15 @@ const liveUI = {
     el.className = 'pill ' + cls; el.textContent = txt;
   },
   error(m) { toast(m, 7000); const el = $('#l-err'); if (el) { el.hidden = false; el.textContent = m; } },
-  level(r) { const el = $('#l-level'); if (el) el.style.width = Math.min(100, r * 400) + '%'; },
+  // 音量条：以前每 0.1 秒改一次 width（还带过渡），整节课页面都在重新排版。
+  // 现在条本身铺满，用 scaleX 伸缩（只走合成，不排版）；变化不到 3% 就不写；窗口看不见时也不写
+  level(r) {
+    const el = $('#l-level'); if (!el || document.hidden) return;
+    const v = Math.max(0, Math.min(1, (Number(r) || 0) * 4));
+    if (el._lv === undefined) { el.style.width = '100%'; el.style.transformOrigin = 'left center'; el.style.transition = 'none'; el._lv = -1; }
+    if (Math.abs(v - el._lv) < 0.03) return;
+    el._lv = v; el.style.transform = 'scaleX(' + v.toFixed(3) + ')';
+  },
   /* 10 分钟没听到声音：不自动停，问一句（学 Otter 的 NO_SPEECH，但决定权留给人） */
   quiet(mins) {
     const el = $('#l-quiet'); if (!el) return;
@@ -2356,10 +2454,15 @@ function renderLiveRunning() {
   $('#l-stop').onclick = async () => {
     const btn = $('#l-stop'); btn.disabled = true; btn.classList.remove('on');
     liveUI.status('error'); $('#l-status').textContent = '正在收尾…';
-    const rec = await sess.stop();
+    let rec = sess.record;
+    try { rec = await sess.stop(); } catch (e) { sess.saveError = sess.saveError || e; }
     State.live = null; clearInterval(tick);
+    // 录音期间同步被放慢了（最后那次存盘时还在录音，只排到很久以后）：停了就 2 秒后补一次，转写尽快上云
+    if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住后面跳回放页
     renderSide();
-    if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) { n.sessionId = rec.id; await DB.put('notes', n); } }
+    if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
+    // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
+    if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) await linkSession(n, rec.id); }
     location.hash = 'session-' + rec.id;
   };
 }
@@ -2431,8 +2534,8 @@ async function renderSession(id) {
     todoBtn.disabled = true;
     try {
       const notes = await DB.byIndex('notes', 'courseId', s.courseId);
-      let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
-      if (!n) { n = await newBlankNote(course, {}); n.sessionId = s.id; await DB.put('notes', n); }
+      let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (!n) { n = await newBlankNote(course, {}); await linkSession(n, s.id); }
       const items = await Learn.confusedList(n, s, course);
       toast(`整理出 ${items.length} 条，已经放进「${n.title}」的待办`);
       location.hash = 'note-' + n.id;
@@ -2440,7 +2543,7 @@ async function renderSession(id) {
   };
   const enh = $('#s-enhance'); if (enh) enh.onclick = async () => {
     const notes = await DB.byIndex('notes', 'courseId', course.id);
-    let n = notes.filter(x => x.sessionId === s.id).sort((a, b) => b.createdAt - a.createdAt)[0];
+    let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
     if (!n) { n = await newBlankNote(course, {}); }
     await linkSession(n, s.id);
     await enhanceNote(n, course, () => { location.hash = 'note-' + n.id; });
@@ -2448,7 +2551,7 @@ async function renderSession(id) {
   const mg = $('#s-merge'); if (mg) mg.onclick = async () => {
     const notes = (await DB.byIndex('notes', 'courseId', course.id)).filter(n => n.markdown).sort((a, b) => b.createdAt - a.createdAt);
     if (!notes.length) { toast('这门课还没有笔记，点「整理成新笔记」'); return; }
-    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${n.sessionId === s.id ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
+    modal(`<h2>并入已有笔记</h2><div class="field"><select id="mg-n">${notes.map(n => `<option value="${n.id}" ${noteSessionIds(n).includes(s.id) ? 'selected' : ''}>${esc(n.title)}</option>`).join('')}</select><span class="hint">课件笔记不动，在下面加一部分「课堂上老师提到的」：老师强调的、课件之外的补充、课堂提问和答案、你的手写</span></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="mg-go">开始整理</button></div>`, (box, close) => {
       $('#mg-go', box).onclick = async () => { const n = await DB.get('notes', $('#mg-n', box).value); await linkSession(n, s.id); close(); enhanceNote(n, course, () => { location.hash = 'note-' + n.id; }); };
     });
@@ -2495,7 +2598,7 @@ async function renderSession(id) {
     caps.classList.toggle('editing', editing);
     $('#s-editmode').textContent = editing ? '保存修改' : '修改转写';
     if (!editing) {
-      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; g.en = $('.en', el).textContent.trim(); if (g.status === 'done') g.zh = $('.zh', el).textContent.trim(); });
+      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; if (!g) return; const en = $('.en', el), zh = $('.zh', el); if (en) g.en = en.textContent.trim(); if (zh && g.status === 'done') g.zh = zh.textContent.trim(); });   // 只录英文时没有中文那一行：以前这里取不到就抛错，改的字根本没存上
       await DB.put('sessions', s); toast('转写已保存');
     } else toast('直接点文字修改，改完点「保存修改」');
   };
@@ -2509,6 +2612,10 @@ async function renderSession(id) {
       if (audio) return audio;
       const w = await sessionWav(s.id); if (!w) { toast('这段没有保存录音'); return null; }
       url = URL.createObjectURL(w); audio = new Audio(url); audio.preload = 'auto';
+      // 离开这一页就停掉并释放（以前暂停着离开的话，整段录音一直占着内存）
+      const at = location.hash, a0 = audio, u0 = url;
+      const bye = () => { if (location.hash === at) return; removeEventListener('hashchange', bye); try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
+      addEventListener('hashchange', bye);
       // 断点续听：上次听到哪，下次从哪接着听（借鉴 Otter；只存本机，不参与同步）
       const resumeAt = Number(localStorage.getItem(POS_KEY) || 0);
       if (resumeAt > 5 && (!s.duration || resumeAt < s.duration - 10)) {
@@ -2575,7 +2682,7 @@ async function renderSession(id) {
     }
     await DB.put('sessions', s); renderSession(id);
   };
-  confirmClick($('#s-del'), '确认删除', async () => { await DB.delByIndex('audio', 'sessionId', s.id); await DB.del('sessions', s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
+  confirmClick($('#s-del'), '确认删除', async () => { await deleteSession(s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
   const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; s.courseId = mv.value; await DB.put('sessions', s); toast('已放进课程'); renderSession(id); };
 }
 
@@ -2727,6 +2834,7 @@ function renderSettings(cat = '') {
     if (!e.target.checked) { Schedule.setRemind(false); return; }
     const p = await Schedule.askNotify(); Schedule.setRemind(true);
     if (p === 'denied') toast('浏览器通知被拒绝了，只能在页面里提醒', 6000);
+    else if (p !== 'granted') toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
   };
   bind('#m-ds', 'deepseekModel', v => v.trim()); bind('#ds-think', 'deepseekThinking');
   bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
@@ -2737,7 +2845,7 @@ function renderSettings(cat = '') {
       const cur = Settings.load().micId;
       $('#s-mic').innerHTML = '<option value="">系统默认麦克风</option>' + devs.map(d => `<option value="${esc(d.deviceId)}" ${d.deviceId === cur ? 'selected' : ''}>${esc(d.label || '麦克风')}</option>`).join('');
       toast(`找到 ${devs.length} 个麦克风`);
-    } catch (e) { toast('没有麦克风权限：' + e.message, 5000); }
+    } catch (e) { toast(e && e.name === 'NotFoundError' ? '没找到麦克风：检查一下有没有插好 / 连上' : e && e.name === 'NotAllowedError' ? '没有麦克风权限：到浏览器或系统设置里允许听课本用麦克风' : '麦克风打不开：' + (e && e.message || e), 6000); }
   };
   bind('#w-max', 'maxWaitSec', v => Math.max(3, Math.min(20, Number(v) || 6)));
   const dst = $('#d-st'), ddl = $('#d-dl');
@@ -3000,13 +3108,80 @@ async function exportBackup() {
   download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `听课本备份-${new Date().toISOString().slice(0, 10)}.json`);
   toast('备份已导出（不含原始课件文件和录音音频）', 4000);
 }
+/* 导入备份：不再整份覆盖。逐条比修改时间，本机没有、或者本机那条比备份旧，才导入；本机更新的跳过。
+   以前逐条 DB.put，旧备份会盖掉新改的笔记，还被记成「现在改的」同步到所有设备。
+   现在写入时保留备份里原来的修改时间（fromSync），之后的云同步照常按时间比较，旧数据不会顶掉别的设备上更新的版本。
+   例外是本机没有的（多半是删掉了、想从备份找回来）：删除在同步里是一条带删除时间的记录，
+   旧的修改时间比它早，同步时会被当成「已删」再删一遍，所以这种要把修改时间挪到删除之后（见 ibStamp）。 */
+// 本机删过、还没同步出去的删除记录：取出删除时间，并把这条删除记录去掉（不然下次同步还会去云端删它）。
+// sync.js 没有对外的接口，只能直接读写它存在 localStorage 的 'tingkeben.tomb'（{ '表/id': 删除时间 }）；
+// 以后 sync.js 有了 Sync.untomb 之类的接口应改用它
+function takeTomb(st, id) {
+  try {
+    const k = 'tingkeben.tomb', t = JSON.parse(localStorage.getItem(k) || '{}') || {}, at = Number(t[st + '/' + id]) || 0;
+    if (at) { delete t[st + '/' + id]; localStorage.setItem(k, JSON.stringify(t)); }
+    return at;
+  } catch (e) { return 0; }
+}
+// 本机没有的记录导回来时用的修改时间。删除记录有两种：本机还没同步出去的（takeTomb 拿得到准确时间），
+// 和已经同步到云端的（本机读不到云端索引）。后者一定是在本机上一次同步开始之前就有了
+// （本机删的，删了才同步出去；别的设备删的，本机同步时才跟着删掉），所以挪到「上次同步开始」之后就盖得过它。
+// 只挪到刚好晚一点、不用「现在」：别的设备在那之后真改过同一条的话，云端那份更新，同步时照样以它为准。
+// 从没同步过的设备（新 iPad 先恢复备份）不挪：云端有的以云端为准，免得每条都冒出冲突副本
+function ibStamp(st, it) {
+  const del = takeTomb(st, it.id), last = typeof Sync !== 'undefined' ? Number(Sync.status().at) || 0 : 0, t = Math.max(del, last);
+  return t ? Math.max(it.updatedAt || 0, t + 1) : it.updatedAt;
+}
 async function importBackup(file) {
   try {
     const data = JSON.parse(await file.text());
     if (data.app !== 'tingkeben') throw new Error('这不是听课本的备份文件');
-    let n = 0;
-    for (const st of ['courses', 'notes', 'sessions', 'files']) for (const it of data[st] || []) { await DB.put(st, it); n++; }
-    await loadCourses(); toast(`导入了 ${n} 条记录`); route();
+    const plan = [];   // 要写的，顺序跟原来一样：courses 先写，笔记 / 录音 / 课件挂在课程下面
+    let total = 0, skip = 0, gone = 0;   // gone：本机没有的条数
+    for (const st of ['courses', 'notes', 'sessions', 'files']) {
+      const mine = new Map((await DB.all(st)).map(r => [r.id, r]));
+      for (const it of data[st] || []) {
+        if (!it || !it.id) continue;   // 坏记录没有 id 也写不进去，不计数
+        total++;
+        const cur = mine.get(it.id);
+        // 老备份里没有 updatedAt 的当作 0：只在本机没有时导入。两边一样新也跳过（就是同一份）
+        if (cur && (it.updatedAt || 0) <= (cur.updatedAt || 0)) { skip++; continue; }
+        if (!cur) gone++;
+        // 备份时正好在生成的笔记：开机扫尾只修本机发起的生成，导进来的不会被修，这里直接改掉，不然一直显示「生成中」。
+        // 有正文的是那时的原文（生成开始不再清空），不写 error：笔记页见到 error 会说「内容可能不完整」
+        if (st === 'notes' && it.status === 'generating') { if (it.markdown) { it.status = 'done'; it.error = ''; } else { it.status = 'error'; it.error = '备份时这份笔记正在生成，点「重新生成」'; } }
+        plan.push([st, it]);
+      }
+    }
+    if (!plan.length) { toast(`备份里共 ${total} 条，本机都已经是一样新或更新的，没有要导入的`, 5000); return; }
+    modal(`<h2>导入备份</h2>
+      <p>备份里共 <b>${total}</b> 条：</p>
+      <p><b>${plan.length}</b> 条会导入（本机没有的，或者本机比备份旧的会被备份里的更新）；<br><b>${skip}</b> 条本机的更新，会跳过、不动。</p>
+      ${gone ? `<p>其中 <b>${gone}</b> 条本机没有：删掉过的会恢复回来，开了云同步的话别的设备上也会跟着恢复。</p>` : ''}
+      <p class="hint">导入的记录保留备份里原来的修改时间，之后按时间正常同步：别的设备上更新的版本不会被它顶掉。</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ib-go">导入 ${plan.length} 条</button></div>`, (box, close) => {
+      $('#ib-go', box).onclick = async () => {
+        close();
+        let n = 0, late = 0, ok = false;
+        try {
+          for (const [st, it] of plan) {
+            // 弹窗开着的这段时间，同步可能下载了更新的版本、后台生成 / 出复习材料也可能刚写过：写之前再读一次最新的比
+            const cur = await DB.get(st, it.id);
+            if (cur && (it.updatedAt || 0) <= (cur.updatedAt || 0)) { late++; continue; }
+            const rec = Object.assign({}, it);
+            // 很老的课件记录里可能还夹着原文件（没搬进 blobs 表的），备份里没有它，别因为导入把原文件弄丢
+            if (st === 'files' && cur && cur.blob && !rec.blob) rec.blob = cur.blob;
+            if (!cur) rec.updatedAt = ibStamp(st, it);
+            await DB.put(st, rec, { fromSync: true }); n++;
+          }
+          ok = true;
+        } catch (e) { toast(`导入到一半出错了（${e.message}）：已导入 ${n} 条，没导入的还是本机原来的`, 6000); }
+        // fromSync 写入不会自己排同步，全部写完排一次，让导入的数据按时间戳正常同步
+        if (n && typeof Sync !== 'undefined') Sync.schedule();
+        if (ok) toast(`导入了 ${n} 条，跳过 ${skip + late} 条（本机的更新）`, 4000);
+        await loadCourses().catch(() => {}); route();
+      };
+    });
   } catch (e) { toast('导入失败：' + e.message, 5000); }
 }
 
@@ -3324,20 +3499,28 @@ const SyncUI = (() => {
     const last = '最近同步 ' + when(st.at);
     if (!st.online) return { k: 'bad', title: n ? `${n} 个没同步 · 没网络` : '没有网络', sub: '联网后自动同步 · ' + last, p: ratio, green: true };
     if (st.err) return { k: 'bad', title: '同步出错' + (n ? ` · ${n} 个没同步` : ''), sub: st.err + (st.nextAt ? ` · ${secs(st.nextAt)} 秒后重试` : ''), p: ratio, green: true };
-    if (n) return { k: 'wait', title: `还有 ${n} 个没同步`, sub: (st.auto ? (st.nextAt ? `${secs(st.nextAt)} 秒后自动同步` : '马上自动同步') : '自动同步已关') + ' · ' + last, p: ratio, green: true };
+    if (n) return { k: 'wait', title: `还有 ${n} 个没同步`, sub: (st.auto ? (st.nextAt ? (State.live ? '录音中，稍后自动同步' : `${secs(st.nextAt)} 秒后自动同步`) : '马上自动同步') : '自动同步已关') + ' · ' + last, p: ratio, green: true };
     return { k: 'ok', title: c ? `全部已同步 ${c.synced} / ${c.total}` : '已同步', sub: last, p: c ? 100 : null, green: true };
   }
 
   function render() {
     const st = Sync.status(), x = state(st);
     const box = $('#syncbox');
-    if (box) box.innerHTML = `<button class="syncbox-btn s-${x.k}" id="sb-open" title="同步详情">
+    // 省电：这个函数每秒都可能跑一次。先把整段拼好，和上次写进去的比一比，一样就不动 DOM
+    const h = `<button class="syncbox-btn s-${x.k}" id="sb-open" title="同步详情">
         <span class="sb-row"><span class="sb-dot"></span><b>${esc(x.title)}</b></span>
         ${x.p != null ? `<span class="sb-bar ${x.green ? 'green' : ''}"><i style="width:${x.p}%"></i></span>` : ''}
         <span class="sb-sub">${esc(x.sub)}</span></button>`;
+    if (box && box._h !== h) { box._h = h; box.innerHTML = h; }
     const dot = $('#syncdot'), n = unsynced(st.counts);
     // 没登录云服务时不挂这个浮标：首页已经有提示，手机上也别挡着标题
-    if (dot) { dot.hidden = x.k === 'off'; dot.className = 'syncdot s-' + x.k; dot.innerHTML = `<span class="sb-dot"></span>${x.k === 'run' ? (x.p || 0) + '%' : x.k === 'ok' ? '✓ 已同步' : n ? n + ' 个没同步' : '!'}`; }
+    if (dot) {
+      const off = x.k === 'off', cls = 'syncdot s-' + x.k, dh = `<span class="sb-dot"></span>${x.k === 'run' ? (x.p || 0) + '%' : x.k === 'ok' ? '✓ 已同步' : n ? n + ' 个没同步' : '!'}`;
+      if (dot.hidden !== off) dot.hidden = off;
+      if (dot.className !== cls) dot.className = cls;
+      if (dot._h !== dh) { dot._h = dh; dot.innerHTML = dh; }
+    }
+    // 按钮被换掉（或侧栏重画过）后要重新绑；没换时再绑一次也没坏处
     const ob = $('#sb-open'); if (ob) ob.onclick = open;
     const mbox = $('#modal-box'); if (mbox && mbox.dataset.syncui && !$('#modal').hidden) paintDetail(mbox);
   }
@@ -3399,7 +3582,8 @@ const SyncUI = (() => {
 
   Sync.listeners.add(render);
   setInterval(render, 1000 * 30);
-  setInterval(() => { const st = Sync.status(); const mb2 = $('#modal-box'); if (st.nextAt || (mb2 && mb2.dataset.syncui)) render(); }, 1000);
+  // 倒计时每秒刷一下；录音时侧栏不跟着每秒刷（录音时同步本来就一分钟最多一次，省电），同步详情窗口开着时照刷
+  setInterval(() => { const st = Sync.status(); const mb2 = $('#modal-box'); const ui = mb2 && mb2.dataset.syncui; if ((st.nextAt && !State.live) || ui) render(); }, 1000);
   return { render, open };
 })();
 
@@ -3422,8 +3606,40 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
     runSync(courses, ebook);
   });
   window.postMessage({ tkbAppReady: true }, location.origin);
-  // 把上次没生成完的笔记标记为中断
-  for (const n of await DB.all('notes')) if (n.status === 'generating') { n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
+  // 把上次没生成完的笔记标记为中断：只管本机发起的那些（localGens 里记着）。
+  // 别的设备正在生成、或者已经生成好只是还没同步过来的，状态也是 generating，这里一律不动 ——
+  // 以前全改一遍再刷新修改时间，会把另一台设备的笔记冲掉。本机发起的由本机来修，刷新修改时间、同步出去是对的。
+  let keptOld = 0;
+  for (const id of localGens()) {
+    if (State.gens.has(id)) continue;   // 防万一：正在跑的不算中断
+    try {
+      await DB.patch('notes', id, n => {
+        if (n.status !== 'generating') return false;
+        if (!n.markdown && n.prevMarkdown) n.markdown = n.prevMarkdown;   // 2.3.7 测试版生成时会先把旧正文挪到 prevMarkdown
+        delete n.prevMarkdown;
+        // 现在生成开始时不再清空正文：还有正文就是原来那份（重新生成被打断），没有就是新笔记没写成。
+        // 保留原文的不写 error：笔记页见到 error 会加「内容可能不完整」，原文其实是完整的，改用下面的 toast 说
+        if (n.markdown) { n.status = 'done'; n.error = ''; keptOld++; }
+        else { n.status = 'error'; n.error = '上次生成被中断，点「重新生成」'; }
+      });
+      markLocalGen(id, false);
+    } catch (e) { /* 这条这次没改成，留着下次开机再试 */ }
+  }
+  if (keptOld) toast(`上次有 ${keptOld} 份笔记重新生成到一半被中断，原来的笔记保留着`, 5000);
+  // 兜底：不在本机列表里、却「生成中」好几个小时的（任何一次生成都不会这么久）——比如本机清过 localStorage、
+  // 老版本留下的、发起它的设备崩了没再打开，或者别处用旧对象整条写回把 generating 又写了回去。
+  // 只在本机改个显示（fromSync：不改修改时间、不上传），别的设备上真有更新的版本照样按时间同步下来盖掉它，不会冲掉谁
+  try {
+    for (const n of await DB.all('notes')) {
+      if (!n.markdown && n.prevMarkdown && !State.gens.has(n.id)) { await DB.patch('notes', n.id, c => { if (c.markdown || !c.prevMarkdown) return false; c.markdown = c.prevMarkdown; delete c.prevMarkdown; if (c.status === 'generating') { c.status = 'done'; c.error = ''; } }, { fromSync: true }); continue; }
+      if (n.status !== 'generating' || State.gens.has(n.id) || Date.now() - (n.updatedAt || n.createdAt || 0) < 6 * 3600e3) continue;
+      await DB.patch('notes', n.id, c => {
+        if (c.status !== 'generating' || State.gens.has(c.id)) return false;
+        c.status = c.markdown ? 'done' : 'error';
+        if (!c.markdown) c.error = '这份笔记没生成完，点「重新生成」';
+      }, { fromSync: true });
+    }
+  } catch (e) { /* 修不了就下次开机再看，不影响打开 */ }
   // 每次打开听课本都从课程主页开始（不回到上次退出时停在的页面）
   try { sessionStorage.removeItem('tingkeben.navstack'); history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   Nav.reset();
@@ -3442,7 +3658,7 @@ async function splashChecks() {
   const prog = document.getElementById('sp-prog');
   const skip = () => window.__tkSplashSkip;
   const wait = ms => new Promise(r => setTimeout(r, skip() ? 0 : ms));
-  const MIN = 600;
+  const MIN = 150; // 以前每项至少 0.6 秒，8 项下来要等 5 秒多
   const steps = [];
   const s = Settings.load();
   const files = await DB.all('files').catch(() => []);
