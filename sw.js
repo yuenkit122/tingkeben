@@ -75,18 +75,26 @@ self.addEventListener('fetch', e => {
   if (req.mode === 'navigate') {
     const isApp = !u.pathname.includes('/download/'); // 下载页不是 App 本体，别把它存成离线首页
     const cp = caches.open(CACHE);
-    const net = fetch(req).then(async r => {
-      // 只把正常的 HTML 存成离线首页：错误页、跳转来的别的站点都不存
-      if (isApp && r.ok && r.type === 'basic' && (r.headers.get('content-type') || '').includes('text/html')) (await cp).put(abs('index.html'), r.clone()).catch(() => {});
+    const net = fetch(req).then(r => {
+      // 只把正常的 HTML 存成离线首页：错误页、跳转来的别的站点都不存。
+      // 而且只存「和这个缓存同一版」的页面：网上已经是新版时，新页面交给新版 Service Worker 连同它的脚本一起装，
+      // 不然这个缓存里会变成「新页面 + 旧脚本」，下次断网打开就是坏的。
+      if (isApp && r.ok && r.type === 'basic' && (r.headers.get('content-type') || '').includes('text/html')) {
+        const copy = r.clone();
+        e.waitUntil((async () => {
+          const t = await copy.text();
+          if (t.includes('?v=' + V)) await (await cp).put(abs('index.html'), new Response(t, { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+        })().catch(() => {}));
+      }
       return r;
     });
-    e.waitUntil(net.catch(() => {})); // 慢的那次请求回来后照样更新缓存，下次打开就是新的
+    e.waitUntil(net.catch(() => {}));
     e.respondWith((async () => {
       const c = await cp;
       const cached = isApp ? (await c.match(abs('index.html'))) || (await c.match(abs(''))) : await c.match(req, { ignoreSearch: true });
       if (!cached) { try { return await net; } catch (err) { return offlinePage(); } }
       const r = await Promise.race([net.catch(() => null), new Promise(res => setTimeout(() => res(null), 2500))]);
-      return r && r.ok ? r : cached;
+      return r && (r.ok || r.type === 'opaqueredirect') ? r : cached; // 跳转（比如网址少了结尾的 /）要原样交回去让浏览器跟
     })());
     return;
   }

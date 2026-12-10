@@ -260,7 +260,7 @@ class LiveTranscriber {
       let msg; try { msg = JSON.parse(raw); } catch (e) { return; }
       if (msg.setupComplete) {
         if (ws._retired) return;   // 已经被换下去的连接晚到的握手：不能再把它当成正在用的那条
-        ws._ready = true; this.retries = 0; this.quotaTold = false;
+        ws._ready = true; this.retries = 0;
         if (isRotation && this.ws && this.ws !== ws) {
           const old = this.ws;
           this.ws = ws;
@@ -283,6 +283,8 @@ class LiveTranscriber {
       // 9 分钟换线时，新旧两条连接会同时在线几秒。旧的那条只让它把最后一句说完：
       // 它的草稿不要了；新连接已经开始出字以后，它的定稿也不要了（那几个词新连接的草稿一到就已经收进去了，再收一遍就是重复句）
       const retiring = ws !== this.ws && !!this.ws;
+      // 真的又出字了才算额度恢复（连上之后一发声音又被掐掉的话，别每分钟重复提示一遍）
+      if (sc?.interimInputTranscription?.text || sc?.inputTranscription?.text) this.quotaTold = false;
       if (sc?.interimInputTranscription?.text && !retiring) { ws._spoke = true; this.onInterim && this.onInterim(sc.interimInputTranscription.text); }
       if (sc?.inputTranscription?.text && !(retiring && this.ws._spoke)) this.onFinal && this.onFinal(sc.inputTranscription.text);
       if (msg.error) this.onError && this.onError(msg.error.message || JSON.stringify(msg.error));

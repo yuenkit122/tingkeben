@@ -2371,15 +2371,16 @@ const Recap = (() => {
    ====================================================================== */
 const DocTr = (() => {
   const running = new Map();
-  // 按页切成每段约 6000 字；last = 这一段最后一页的页码（用来判断翻到哪了）
+  // 按页切成每段约 6000 字；first = 这一段第一页的页码（用来判断翻到哪了）
   function chunksOf(f) {
-    const chunks = []; let cur = '', last = 0;
+    const chunks = []; let cur = '', first = 0;
     for (const pg of splitPages(f.text || '')) {
       const block = `[第${pg.n}页]\n${pg.text}\n\n`;
-      if (cur && cur.length + block.length > 6000) { chunks.push({ text: cur, last }); cur = ''; }
-      cur += block; last = pg.n;
+      if (cur && cur.length + block.length > 6000) { chunks.push({ text: cur, first }); cur = ''; }
+      if (!cur) first = pg.n;
+      cur += block;
     }
-    if (cur) chunks.push({ text: cur, last });
+    if (cur) chunks.push({ text: cur, first });
     return chunks;
   }
   /* 翻到第几段了：{ done, total }。译文是翻完一整段才存一次的，所以看译文里出现过的最大页码就知道。
@@ -2388,10 +2389,13 @@ const DocTr = (() => {
     const chunks = chunksOf(f), total = chunks.length;
     if (!f.translation) return { done: 0, total };
     if (f.translationDone) return { done: total, total };
-    const ns = [...String(f.translation).matchAll(/\[第\s*(\d+)\s*页\]/g)].map(m => Number(m[1]));
+    // 译文里每页是「## 第N页」这样的小标题（AI.DOC_TR_SYSTEM 要求的）；[第N页] 的写法也认
+    const ns = [...String(f.translation).matchAll(/(?:^#{1,3}\s*|\[)第\s*(\d+)\s*页/gm)].map(m => Number(m[1]));
     if (!ns.length) return { done: total, total };
     const max = Math.max(...ns);
-    let k = 0; while (k < total && chunks[k].last <= max) k++;
+    // 译文里出现过某一段里的页码，就说明这一段（以及它前面的）已经存好了。
+    // 用每段的第一页来比：空白页、只有版权行的页 AI 会略过不写标题，拿最后一页比会误判成没翻完、重翻一遍。
+    let k = 0; while (k < total && chunks[k].first <= max) k++;
     return { done: k, total };
   }
   async function translate(f, onProgress) {
