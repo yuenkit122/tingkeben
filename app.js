@@ -1233,9 +1233,11 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
     <div class="field"><label>要生成什么（可以多选）</label>
       <div class="outs" id="g-outs">${GEN_OUTS.map(([k, l, d]) => `<label class="out"><input type="checkbox" value="${k}" ${outs.includes(k) ? 'checked' : ''}><b>${l}</b><small>${d}</small></label>`).join('')}</div></div>
     <div class="field"><label>用哪些课件</label>
-      ${files.length ? `<div class="checklist">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
+      ${files.length ? `<div class="checklist" id="g-files">${files.map(f => `<label><input type="checkbox" value="${f.id}" ${preselect.includes(f.id) ? 'checked' : ''}><span class="hint" style="min-width:58px">${esc(weekOf(f).label)}</span>${phaseOf(f) ? `<span class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}">${phaseOf(f)}</span>` : ''}${esc(f.name)}</label>`).join('')}</div>` : '<span class="hint">这门课还没有已读取的课件</span>'}
     </div>
-    ${sessions.length ? `<div class="field"><label for="g-sess">加上课堂录音（可选）</label><select id="g-sess"><option value="">不用录音</option>${sessions.map(s => `<option value="${s.id}" ${s.id === sessionId ? 'selected' : ''}>${esc(s.title)} · ${fmtTime(s.duration)}</option>`).join('')}</select><span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
+    ${sessions.length ? `<div class="field"><label>加上课堂录音（可选，一节课分几段录的可以都勾上）</label>
+      <div class="checklist" id="g-sess">${sessions.map(s => `<label><input type="checkbox" value="${s.id}" ${s.id === sessionId ? 'checked' : ''}><span class="hint" style="min-width:58px">${new Date(s.startedAt).getMonth() + 1}/${new Date(s.startedAt).getDate()}</span>${esc(s.title)} · ${fmtTime(s.duration)}</label>`).join('')}</div>
+      <span class="hint">会把老师强调的考试、作业重点单独列出来</span></div>` : ''}
     <div class="field"><label for="g-title">标题</label><input id="g-title" type="text" value="${esc(defTitle)}" placeholder="例如 Week 1 会计等式"></div>
     <div class="field g-notes-only"><label>笔记详细程度</label><div class="radios">
       <label><input type="radio" name="g-style" value="detailed" checked>详细（第一次学）</label>
@@ -1248,10 +1250,10 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const o = picked();
       $$('.g-notes-only', box).forEach(el => { el.hidden = !o.includes('note'); });
       $('#g-go', box).innerHTML = `${ICON.spark}${o.length ? '生成' + o.map(k => GEN_OUTS.find(x => x[0] === k)[1]).join(' + ') : '先选要生成什么'}`;
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
       const chars = files.filter(f => ids.includes(f.id)).reduce((n, f) => n + (f.text || '').length, 0);
-      const sid = $('#g-sess', box)?.value;
-      const sChars = sid ? sessions.find(s => s.id === sid).segments.reduce((n, g) => n + g.en.length + g.zh.length, 0) : 0;
+      const sids = $$('#g-sess input:checked', box).map(i => i.value);
+      const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
       const tokens = Math.round((chars + sChars) / 3.2) + 1500;
       $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${Math.round(tokens / 1000)}k tokens` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
@@ -1260,8 +1262,10 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const o = picked();
       if (!o.length) { toast('先勾选要生成什么'); return; }
       GenPref.set(o);
-      const ids = $$('.checklist input:checked', box).map(i => i.value);
-      const sid = $('#g-sess', box)?.value || null;
+      const ids = $$('#g-files input:checked', box).map(i => i.value);
+      // 按上课先后排好；sid = 最晚的一段（老字段 note.sessionId 用）
+      const sids = sessions.filter(s => $$('#g-sess input:checked', box).some(i => i.value === s.id)).sort((a, b) => a.startedAt - b.startedAt).map(s => s.id);
+      const sid = sids[sids.length - 1] || null;
       if (!ids.length && !sid) { toast('至少选一个课件或一段录音'); return; }
       if (!o.includes('note') && !ids.length) { toast('只出重点 / 卡片 / 测验时要选课件（录音要先生成笔记）'); return; }
       const title = $('#g-title', box).value.trim() || (sid ? '课堂笔记' : files.find(f => f.id === ids[0]).name.replace(/\.[^.]+$/, ''));
@@ -1271,7 +1275,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const parts = o.filter(k => k !== 'note');
       try {
         if (o.includes('note')) {
-          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, title, style, extra, noteId, thenParts: parts });
+          const id = await startGeneration({ course, fileIds: ids, sessionId: sid, sessionIds: sids, title, style, extra, noteId, thenParts: parts });
           if (!id) return;
           State.selected = [];
           location.hash = 'note-' + id;
@@ -1409,7 +1413,8 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
   Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, aiFiles: fileIds.slice(), sessionId: sessionId || note.sessionId, style, extra, prevMarkdown: note.markdown || note.prevMarkdown || '', markdown: '', status: 'generating', model: p.label + ' ' + p.model, error: '' });
-  await DB.put('notes', note);
+  // 这次用到的录音都记到笔记上（以前只记最后一段，问 AI 时前面几段读不到）
+  await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)));
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
   // 进度条：连接 → 读课件思考 → 写笔记（按已写字数估算）

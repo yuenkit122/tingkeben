@@ -3764,16 +3764,22 @@ const Learn = (() => {
     const job = Jobs.start('topic:' + session.id, '按话题分段');
     try {
       job.phase('正在听这节课讲了几个话题', .06, .95, { expectSec: 18 });
-      const lines = session.segments.slice(0, 900).map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n');
+      // 整节课都给 AI 看（以前只看前 900 句，长课后半节没有话题）。太长就每句截短，再不行隔句抽样，时间轴仍然覆盖到最后
+      const segs = session.segments.filter(g => (g.en || '').trim());
+      let lines = segs.map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n');
+      if (lines.length > 240000) lines = segs.map(g => `[${fmtTime(g.t)}] ${g.en.slice(0, 120)}`).join('\n');
+      if (lines.length > 240000) { const k = Math.ceil(lines.length / 240000); lines = segs.filter((g, i) => i % k === 0).map(g => `[${fmtTime(g.t)}] ${g.en.slice(0, 120)}`).join('\n'); }
+      const lastT = segs.length ? segs[segs.length - 1].t : 0;
+      const maxN = Math.min(30, Math.max(12, Math.ceil(lastT / 300)));
       const out = await AI.deepseekStream({
-        thinking: false, json: true, maxTokens: 2000, purpose: 'recap',
+        thinking: false, json: true, maxTokens: 3000, purpose: 'recap',
         onText: t => job.len(t.length),
         system: '你是课堂录音的编辑，负责按老师换话题的位置切段落。只输出 JSON。',
-        user: `课程：${course ? course.name : ''}\n下面是一节课的转写（每行开头是时间）。老师讲到新话题的地方切开，给每段起一个 8-16 字的中文小标题。只输出 JSON：\n{"topics":[{"t":123,"title":"小标题"}]}\n第一段必须从 0 开始；每 2-6 分钟一段；最多 12 段；标题要具体（写讲的是什么内容，不要写「继续讲解」）。\n\n<转写>\n${lines}\n</转写>`,
+        user: `课程：${course ? course.name : ''}\n下面是一节课的转写（每行开头是时间）。老师讲到新话题的地方切开，给每段起一个 8-16 字的中文小标题。只输出 JSON：\n{"topics":[{"t":123,"title":"小标题"}]}\n第一段必须从 0 开始；每 2-6 分钟一段；最多 ${maxN} 段，要一直切到这节课结束；标题要具体（写讲的是什么内容，不要写「继续讲解」）。\n\n<转写>\n${lines}\n</转写>`,
       });
       const j = AI.parseJSON(out);
       const tps = (j.topics || []).map(x => ({ t: Math.max(0, Number(x.t) || 0), title: String(x.title || '').trim() }))
-        .filter(x => x.title).sort((a, b) => a.t - b.t).slice(0, 12);
+        .filter(x => x.title).sort((a, b) => a.t - b.t).slice(0, maxN);
       if (tps.length < 2) throw new Error('没能切出话题，再点一次');
       session.topics = tps;
       await DB.put('sessions', session);
