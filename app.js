@@ -38,7 +38,14 @@ function modal(html, onMount) {
   const m = $('#modal'), box = $('#modal-box');
   box.className = 'box'; box.innerHTML = html; m.hidden = false; delete box.dataset.sync; delete box.dataset.syncui;
   const close = () => { m.hidden = true; box.innerHTML = ''; delete box.dataset.sync; delete box.dataset.syncui; };
-  m.onclick = e => { if (e.target === m) close(); };
+  // 在弹窗里打过字（编辑正文、补充笔记…）之后，点外面的阴影不直接关：iPad 上很容易误碰，一碰就全丢了
+  let dirty = false, armed = 0;
+  box.oninput = e => { if (e.target.matches && e.target.matches('textarea, input[type=text], input:not([type]), [contenteditable]')) dirty = true; };
+  m.onclick = e => {
+    if (e.target !== m) return;
+    if (dirty && Date.now() - armed > 3000) { armed = Date.now(); toast('里面改过的内容还没保存。再点一次空白处才会关掉'); return; }
+    close();
+  };
   $$('[data-close]', box).forEach(b => b.onclick = close);
   onMount && onMount(box, close);
   return close;
@@ -57,7 +64,8 @@ function download(blob, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  // iPad Safari 会先问「要下载吗」，点慢了链接已经作废就下载失败，所以留足时间
+  setTimeout(() => URL.revokeObjectURL(a.href), 120000);
 }
 
 function keysReady() { const s = Settings.load(); return { gemini: !!s.geminiKey, notes: !!s.deepseekKey }; }
@@ -208,7 +216,7 @@ async function route() {
     else await renderHome();
   } catch (e) {
     console.error(e);
-    view.innerHTML = `<div class="empty"><strong>页面出错了</strong>${esc(e.message)}</div>`;
+    view.innerHTML = `<div class="empty"><strong>页面出错了</strong>刷新一下试试；还不行就回主页重新进来。<div class="row" style="justify-content:center;margin-top:10px"><button class="btn" onclick="location.reload()">刷新</button><a class="btn" href="#home">回主页</a></div><details style="margin-top:10px"><summary class="hint">出错详情（给开发者看）</summary><div class="hint">${esc(e && e.message || String(e))}</div></details></div>`;
   }
   GNav.mount();
   // 每次换页让内容重新淡入（上课工作台是全屏网格，CSS 里已经排除）
@@ -407,7 +415,7 @@ function scheduleModal() {
       <label class="switch" style="margin:0"><input type="checkbox" id="sc-remind" ${Schedule.remindOn() ? 'checked' : ''}>开课前 10 分钟提醒</label>
       <button class="btn primary small" id="sc-add2">＋ 添加</button>
     </div>
-    <div class="hint" style="margin-top:8px">提醒用的是页面里的定时器：听课本要开着（挂在后台也行），关掉浏览器就不会响。</div>`, box => {
+    <div class="hint" style="margin-top:8px">提醒用的是页面里的定时器：Mac 上听课本开着就行（挂在后台也可以）；iPad / 手机上只有听课本在前台时才会提醒，切到别的 App 就不响了。重要的课建议同时在系统日历里设提醒。</div>`, box => {
     $$('[data-sc-del]', box).forEach(b => confirmClick(b, '删除', () => { Schedule.remove(b.dataset.scDel); scheduleModal(); }));
     $('#sc-add2', box).onclick = () => Schedule.addModal(() => scheduleModal());
     $('#sc-remind', box).onchange = async e => {
@@ -416,6 +424,7 @@ function scheduleModal() {
       Schedule.setRemind(true);
       if (p === 'denied') toast('浏览器通知被拒绝了，只能在页面里提醒', 6000);
       else if (p === 'granted') toast('已开启，开课前 10 分钟提醒');
+      else toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
     };
   });
 }
@@ -608,7 +617,7 @@ function fileStatus(f) {
   if (f.status === 'extracting') return '<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>提取中</span>';
   if (f.status === 'ocr') return `<span class="pill"><span class="spin" style="width:10px;height:10px;border-width:1.5px"></span>AI 识图中${f.ocrProgress ? ' ' + esc(f.ocrProgress) : ''}</span>`;
   if (f.status === 'scanned') return '<span class="pill warn">扫描件，等待识图</span>';
-  if (f.status === 'error') return `<span class="pill bad" title="${esc(f.error)}">读取失败</span>`;
+  if (f.status === 'error') return `<span class="pill bad" title="${esc(f.error)}">读取失败</span>${f.error ? `<span class="hint" style="margin-left:6px">${esc(String(f.error).slice(0, 60))}</span>` : ''}`;
   return `<span class="pill ok">已读取${f.pages ? ' ' + f.pages + ' 页' : ''}</span>` + pdfStatus(f);
 }
 /* PPT / Word 转 PDF 的结果：转换中 / 已转成 PDF / 没转成（鼠标停上去看原因，点「重试」再转一次） */
@@ -703,7 +712,7 @@ async function renderFilesTab(course, body) {
       f.phase = order[(order.indexOf(phaseOf(f)) + 1) % order.length] || 'none';
       await DB.put('files', f); renderFilesTab(course, body);
     };
-    confirmClick($('[data-act=del]', row), '确认删除', async () => { await DB.del('files', id); State.selected = State.selected.filter(x => x !== id); renderCourse(course.id, 'files'); });
+    confirmClick($('[data-act=del]', row), '确认：连上面的手写、翻译一起删', async () => { await DB.del('files', id); State.selected = State.selected.filter(x => x !== id); renderCourse(course.id, 'files'); });
   });
   $('#sel-clear', body).onclick = () => { State.selected = []; renderFilesTab(course, body); };
   $('#sel-gen', body).onclick = () => generateModal({ course, preselect: State.selected });
@@ -1155,6 +1164,11 @@ function showSyncProgress(force) {
   const m = $('#modal'), box = $('#modal-box');
   const open = !m.hidden && box.dataset.sync;
   if (!open && !force) return;
+  // 正开着一个能打字的弹窗（编辑正文、补充笔记…）：不抢，只弹一句话。没有输入框的弹窗（同步面板、Moodle 选择）照常换成进度
+  if (!open && !m.hidden && !box.dataset.syncui && box.querySelector('textarea, input[type=text], input:not([type]), [contenteditable]')) {
+    if (S.finished) toast(`Moodle 同步结束：新增 ${S.added} 项` + (S.failed.length ? `，${S.failed.length} 个没成功（点侧栏的同步状态看详情）` : ''), 6000);
+    return;
+  }
   const html = `
     <h2>${S.finished ? '同步完成' : '正在同步 Moodle'}</h2>
     <div class="level" style="width:100%;height:8px"><i style="width:${S.total ? Math.round(S.done / S.total * 100) : 3}%"></i></div>
@@ -1254,8 +1268,8 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const chars = files.filter(f => ids.includes(f.id)).reduce((n, f) => n + (f.text || '').length, 0);
       const sids = $$('#g-sess input:checked', box).map(i => i.value);
       const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
-      const tokens = Math.round((chars + sChars) / 3.2) + 1500;
-      $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${Math.round(tokens / 1000)}k tokens` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
+      const wan = (chars + sChars) / 10000;
+      $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${wan >= 1 ? wan.toFixed(1) + ' 万字' : Math.round(chars + sChars) + ' 字'}` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
     $$('input,select', box).forEach(i => i.addEventListener('change', est)); est();
     $('#g-go', box).onclick = async () => {
@@ -2766,6 +2780,7 @@ function renderSettings(cat = '') {
     if (!e.target.checked) { Schedule.setRemind(false); return; }
     const p = await Schedule.askNotify(); Schedule.setRemind(true);
     if (p === 'denied') toast('浏览器通知被拒绝了，只能在页面里提醒', 6000);
+    else if (p !== 'granted') toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
   };
   bind('#m-ds', 'deepseekModel', v => v.trim()); bind('#ds-think', 'deepseekThinking');
   bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
@@ -2776,7 +2791,7 @@ function renderSettings(cat = '') {
       const cur = Settings.load().micId;
       $('#s-mic').innerHTML = '<option value="">系统默认麦克风</option>' + devs.map(d => `<option value="${esc(d.deviceId)}" ${d.deviceId === cur ? 'selected' : ''}>${esc(d.label || '麦克风')}</option>`).join('');
       toast(`找到 ${devs.length} 个麦克风`);
-    } catch (e) { toast('没有麦克风权限：' + e.message, 5000); }
+    } catch (e) { toast(e && e.name === 'NotFoundError' ? '没找到麦克风：检查一下有没有插好 / 连上' : e && e.name === 'NotAllowedError' ? '没有麦克风权限：到浏览器或系统设置里允许听课本用麦克风' : '麦克风打不开：' + (e && e.message || e), 6000); }
   };
   bind('#w-max', 'maxWaitSec', v => Math.max(3, Math.min(20, Number(v) || 6)));
   const dst = $('#d-st'), ddl = $('#d-dl');
@@ -3580,7 +3595,7 @@ async function splashChecks() {
   const prog = document.getElementById('sp-prog');
   const skip = () => window.__tkSplashSkip;
   const wait = ms => new Promise(r => setTimeout(r, skip() ? 0 : ms));
-  const MIN = 600;
+  const MIN = 150; // 以前每项至少 0.6 秒，8 项下来要等 5 秒多
   const steps = [];
   const s = Settings.load();
   const files = await DB.all('files').catch(() => []);

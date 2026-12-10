@@ -842,8 +842,13 @@ const Board = (() => {
     }
     function removeText(t, quiet) {
       wd.texts = wd.texts.filter(x => x !== t);
-      const el = $(`.ic-text[data-id="${t.id}"]`, worldEl); if (el) el.remove();
-      persist(); if (!quiet) toast('删掉了文本框', 1200);
+      const el = $(`.ic-text[data-id="${t.id}"]`, worldEl);
+      // 正在打字时直接点 ×：先把刚打的字收下来，撤销时才找得回
+      if (el && !quiet) { const b = $('.ic-tx-body', el); if (b && b.isContentEditable) t.text = b.innerText.replace(/\n+$/, ''); }
+      if (el) el.remove();
+      // 有字的文本框删掉后能用「撤销」找回（以前一碰 × 就没了）
+      if (!quiet && (t.text || '').trim()) { undo.push({ type: 'deltext', t }); redo.length = 0; }
+      persist(); if (!quiet) toast((t.text || '').trim() ? '删掉了文本框（点撤销可以找回）' : '删掉了文本框', 2200);
     }
 
     let curBlock = 0;
@@ -1041,10 +1046,12 @@ const Board = (() => {
       else if (tap) tap.n = Math.max(tap.n, touches.size);
       if (touches.size >= 2) {
         // 第二根手指落下：取消单指拖动和正在写的那一笔（手指写的），改成捏合
+        // 先记下单指拖动开始时画布在哪（以前先把 pan 清掉再读，读到的永远是被手掌拖偏之后的位置，恢复不回去）
+        const pan0 = pan && pan.touch && Date.now() - pan.t < 900 ? { x: pan.vx, y: pan.vy } : null; // 拖了很久的是正经平移，不往回弹
         pan = null; touchLock = true;
         if (cur && !cur.er && cur.touch) { cur = null; liveClear(); }
         const m = mid2(), r = stage.getBoundingClientRect();
-        pinch = { t: Date.now(), v0: { x: (pan && pan.touch ? pan.vx : view.x), y: (pan && pan.touch ? pan.vy : view.y), z: view.z }, d: m.d, z: view.z, wx: view.x + (m.x - r.left) / view.z, wy: view.y + (m.y - r.top) / view.z };
+        pinch = { t: Date.now(), v0: { x: pan0 ? pan0.x : view.x, y: pan0 ? pan0.y : view.y, z: view.z }, d: m.d, z: view.z, wx: view.x + (m.x - r.left) / view.z, wy: view.y + (m.y - r.top) / view.z };
       }
     }, true);
     stage.addEventListener('pointermove', e => {
@@ -1217,6 +1224,7 @@ const Board = (() => {
       const a = undo.pop(); if (!a) { if (!quiet) toast('没有可以撤销的'); return; }
       if (a.type === 'add') wd.strokes = wd.strokes.filter(s => s !== a.stroke);
       else if (a.type === 'text') { wd.texts = wd.texts.filter(x => x !== a.t); renderTexts(); }
+      else if (a.type === 'deltext') { if (!wd.texts.includes(a.t)) wd.texts.push(a.t); renderTexts(); }
       else wd.strokes.push(...a.strokes);
       redo.push(a); paint(); persist(); if (quiet) toast('已撤销', 900);
     };
@@ -1224,6 +1232,7 @@ const Board = (() => {
       const a = redo.pop(); if (!a) { if (!quiet) toast('没有可以重做的'); return; }
       if (a.type === 'add') wd.strokes.push(a.stroke);
       else if (a.type === 'text') { if (!wd.texts.includes(a.t)) wd.texts.push(a.t); renderTexts(); }
+      else if (a.type === 'deltext') { wd.texts = wd.texts.filter(x => x !== a.t); renderTexts(); }
       else wd.strokes = wd.strokes.filter(s => !a.strokes.includes(s));
       undo.push(a); paint(); persist(); if (quiet) toast('已重做', 900);
     };
@@ -1358,7 +1367,7 @@ const Board = (() => {
       if (!w) { toast('浏览器拦截了新窗口，允许弹出窗口后再试'); return; }
       const imgs = secs.map(bl => {
         const c = inkImage({ strokes: wd.strokes.filter(s => s.p === bl.p) }, 1400);
-        return c ? `<h3 style="font:600 15px -apple-system">${pgOf(bl) ? 'P' + pgOf(bl) : ''}</h3><img src="${c.toDataURL('image/jpeg', .9)}">` : '';
+        return c ? `<h3 style="font:600 15px -apple-system">${pgOf(bl) ? 'P' + pgOf(bl) : ''}</h3><img src="${shoot(c, 'image/jpeg', .9)}">` : '';
       });
       w.document.write(`<title>${esc(note.title)} · 手写</title><style>body{margin:0;background:#888}img{display:block;width:100%;max-width:900px;margin:12px auto;background:#fff}h3{max-width:900px;margin:16px auto 0;color:#fff}@media print{body{background:#fff}img{margin:0;page-break-after:always;max-width:none}h3{color:#000}}</style>${imgs.join('')}<script>setTimeout(()=>print(),400)<\/script>`);
       w.document.close();
@@ -1795,7 +1804,7 @@ const MindMap = (() => {
     if (!root.kids.length) { el.innerHTML = '<div class="empty"><strong>笔记还没有内容</strong>生成笔记之后，这里会按笔记的标题自动画出思维导图。</div>'; return; }
     let zoom = 1;
     const collapsed = new Set();
-    el.innerHTML = `<div class="mm-tools noprint"><button class="btn small" data-z="-">−</button><button class="btn small" data-z="0">适应宽度</button><button class="btn small" data-z="+">＋</button><button class="btn small ghost" id="mm-all">全部展开</button><span class="hint">按住拖动可以平移 · 滚轮放大缩小 · 点圆点收起 / 展开</span></div><div class="mm-wrap" id="mm-wrap"><svg class="mm"></svg></div>`;
+    el.innerHTML = `<div class="mm-tools noprint"><button class="btn small" data-z="-">−</button><button class="btn small" data-z="0">适应宽度</button><button class="btn small" data-z="+">＋</button><button class="btn small ghost" id="mm-all">全部展开</button><span class="hint">${matchMedia('(pointer: coarse)').matches ? '按住拖动平移 · 用左边的 − / ＋ 缩放' : '按住拖动或双指滑动平移 · 触控板捏合 / Ctrl+滚轮缩放'} · 点圆点收起 / 展开</span></div><div class="mm-wrap" id="mm-wrap"><svg class="mm"></svg></div>`;
     const svg = $('svg', el), wrap = $('.mm-wrap', el);
     const COLORS_ = ['#2C47A5', '#2B7A4B', '#B5532A', '#7A4BB0', '#A23B62', '#1F7A8C', '#8A6D1F'];
     const measure = (() => { const c = document.createElement('canvas').getContext('2d'); return (t, bold) => { c.font = `${bold ? 700 : 500} 14px ${getComputedStyle(document.body).fontFamily}`; return c.measureText(t).width; }; })();
@@ -1885,9 +1894,13 @@ const MindMap = (() => {
       wrap.scrollTop = oy * ratio - (cy - r.top);
     }
     wrap.addEventListener('wheel', e => {
-      if (e.ctrlKey && Math.abs(e.deltaY) < 2) return; // 触控板捏合交给浏览器
+      // 触控板双指滑动 / 普通滚轮 = 平移（交给浏览器滚动）；捏合（浏览器报成 ctrl+滚轮）或按住 Ctrl / ⌘ 才缩放
+      if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      const step = e.deltaMode === 1 ? 0.16 : 0.0012; // 滚轮按「行」给的时候也不同
+      const step = e.deltaMode === 1 ? 0.16 : 0.01; // 滚轮按「行」给的时候也不同
+      // 鼠标滚轮一格的 deltaY 有 100 左右，不封顶的话一格就放大近 3 倍
+      zoomAt(Math.exp(Math.max(-.25, Math.min(.25, -e.deltaY * step))), e.clientX, e.clientY);
+      return;
       zoomAt(Math.exp(-e.deltaY * step), e.clientX, e.clientY);
     }, { passive: false });
     // 太宽就先缩到适应宽度
@@ -2863,10 +2876,12 @@ const SelPop = (() => {
     if (bottom < 0 || top > window.innerHeight) return hide(); // 整段已经滚出屏幕
     const w = pop.offsetWidth || 220, h = pop.offsetHeight || 40;
     // 横向跟第一行（或最后一行）的中点对齐，别用整块的宽度
-    const anchor = top - h - 10 >= 8 ? first : last;
+    const below = matchMedia('(pointer: coarse)').matches; // 触屏上系统菜单在选区上方
+    const anchor = !below && top - h - 10 >= 8 ? first : last;
     const cx = anchor.left + Math.min(anchor.width, 260) / 2;
     const left = Math.max(8, Math.min(window.innerWidth - w - 8, cx - w / 2));
-    let y = top - h - 10;
+    let y = below ? bottom + 14 : top - h - 10;
+    if (below && y + h > window.innerHeight - 8) y = top - h - 10; // 下面放不下才放上面
     if (y < 8) y = bottom + 10;                       // 上面放不下就放下面
     if (y + h > window.innerHeight - 8) y = Math.max(8, window.innerHeight - h - 8);
     pop.style.left = Math.round(left) + 'px';
