@@ -33,35 +33,13 @@ const DB = (() => {
           s.createIndex('sessionId', 'sessionId');
         }
         if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'id' });
-
-        // v1 → v2：把每条 files.blob 搬进 blobs，再从 files 里删掉（同一个事务，要么全成要么全不成）。
-        // 一次最多搬 200MB：搬的过程原文件会短暂存在两份，iPad 存储紧张时可能不够，
-        // 所以搬不完的就留在 files 里（DB.getBlob 仍然能读到），下次打开再接着搬。
-        if (ev.oldVersion >= 1) {
-          try {
-            const files = req.transaction.objectStore('files');
-            const blobs = req.transaction.objectStore('blobs');
-            let moved = 0;
-            const CAP = 200 * 1024 * 1024;
-            files.openCursor().onsuccess = e => {
-              const c = e.target.result;
-              if (!c) return;
-              const v = c.value;
-              if (v && v.blob) {
-                if (moved + (v.blob.size || 0) > CAP) { c.continue(); return; }
-                moved += v.blob.size || 0;
-                try { blobs.put({ id: v.id, blob: v.blob }); } catch (_) {}
-                delete v.blob;
-                v.hasBlob = true;
-                c.update(v);
-              }
-              c.continue();
-            };
-          } catch (_) { /* 老库结构不对就跳过，原文件还能从云端重新下回来 */ }
-        }
+        // 这里只建表，不搬老数据：升级事务里搬，iPad 空间一紧张就配额报错，整个升级 abort，库卡在 v1 以后每次都打不开；
+        // 而且升到 v2 后这里再也不会触发，搬不完的会永远留在 files 里。老数据改成打开后在后台慢慢搬（见下面 migrateBlobs）。
       };
       req.onsuccess = () => {
         const db = req.result;
+        // 每个会话只排一次后台搬家；等几秒再开始，别跟开屏、首页加载、同步抢
+        if (!migrateTimer) migrateTimer = setTimeout(() => { migrateBlobs().catch(() => {}); }, 8000);
         // 浏览器随时可能关掉这条连接（另一个标签页升级数据库、iPad 回收内存、清除存储）。
         // 关掉之后必须把缓存清掉重新开，否则之后每一次读写都在用一个死连接，
         // 报 "The database connection is closing"，整个 app 到刷新前都好不了。
@@ -112,6 +90,60 @@ const DB = (() => {
 
   const req2p = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
+  /* ---- 老数据搬家：v1 时课件原文件存在 files.blob 里，要挪到 blobs 表 ----
+     一条一个普通事务：files 和 blobs 在同一个事务里改，要么这条整个搬完，要么原样不动，不会丢文件。
+     直接用 objectStore.put，不走 DB.put：搬家不算用户改动，不能改 updatedAt、不能触发同步。
+     任何一条失败（多半是 iPad 空间不够 QuotaExceededError）就停，不重试，下次打开 app 再接着搬。
+     连接被关掉（另一个标签页升级、iPad 回收、清除存储）时 dbp 会被清掉或换成新的，发现这点就停。 */
+  let migrateTimer = null, migrating = null;
+  function migrateBlobs() { return migrating || (migrating = runMigrate().finally(() => { migrating = null; })); }
+  async function runMigrate() {
+    const p0 = open();
+    let db;
+    try { db = await p0; } catch (e) { return 0; }
+    const alive = () => dbp === p0;
+    // 先用游标找出还带 blob 的课件 id：一次只拿一条，不像 getAll 那样把所有原文件同时攥在内存里
+    let ids;
+    try {
+      ids = await new Promise((res, rej) => {
+        const out = [], t = db.transaction('files', 'readonly');
+        t.objectStore('files').openCursor().onsuccess = e => { const c = e.target.result; if (!c) return; if (c.value && c.value.blob) out.push(c.key); c.continue(); };
+        t.oncomplete = () => res(out);
+        t.onabort = () => rej(t.error || new Error('搬家扫描中断'));
+      });
+    } catch (e) { return 0; }
+    let moved = 0;
+    for (const id of ids) {
+      if (!alive()) break;
+      try { if (await moveOne(db, id)) moved++; } catch (e) { break; }
+      await new Promise(r => setTimeout(r, 30)); // 让出主线程，别跟用户操作抢
+    }
+    return moved;
+  }
+  function moveOne(db, id) {
+    return new Promise((res, rej) => {
+      const t = db.transaction(['files', 'blobs'], 'readwrite'); // 连接已关会直接抛错 → reject → 停
+      const fs = t.objectStore('files'), bs = t.objectStore('blobs');
+      let did = false;
+      // 在事务里重新读最新那条：扫描之后这条可能已被删、被改，或已经被别的写入去掉了 blob
+      fs.get(id).onsuccess = e => {
+        const v = e.target.result;
+        if (!v || !v.blob) return;
+        bs.get(id).onsuccess = e2 => {
+          const cur = e2.target.result;
+          // blobs 里已经有就以它为准（那是后来重新导入 / 从云端下回来的，比 files.blob 新），只把旧副本去掉
+          if (!(cur && cur.blob)) bs.put({ id, blob: v.blob });
+          delete v.blob;
+          v.hasBlob = true; // 和原来升级时一样；同步打包时本来就把带 blob 的记成 hasBlob，云端看到的内容不变
+          fs.put(v);
+          did = true;
+        };
+      };
+      t.oncomplete = () => res(did);
+      t.onabort = () => rej(t.error || new Error('搬家事务中断'));
+    });
+  }
+
   return {
     STORES,
     // 课程/课件/笔记/录音改动时记下时间，云同步按这个判断哪边新
@@ -147,7 +179,13 @@ const DB = (() => {
       .then(r => (r && r.blob) || null)
       .then(b => b || tx('files', 'readonly', s => req2p(s.get(id))).then(f => (f && f.blob) || null)), // 还没搬过来的老数据
     putBlob(id, blob) { return tx('blobs', 'readwrite', s => req2p(s.put({ id, blob }))); },
-    delBlob: id => tx('blobs', 'readwrite', s => req2p(s.delete(id))),
+    // 删原文件要两处都删：还没搬家的老数据，原文件挂在 files.blob 上（getBlob 也会去那儿读）。
+    // 必须先去掉 files.blob 再删 blobs：后台搬家要是夹在中间，要么它先搬、随后被这里删掉，要么它看到 files.blob 已没了就不搬，
+    // 不会把旧原文件搬回 blobs（sync 发现云端换了原文件时就靠这个，不然会一直打开旧版课件）。直接写 objectStore，不改 updatedAt、不触发同步
+    delBlob: id => tx('files', 'readwrite', s => { const r = s.get(id); r.onsuccess = () => { const v = r.result; if (v && v.blob) { delete v.blob; s.put(v); } }; })
+      .catch(() => {}).then(() => tx('blobs', 'readwrite', s => req2p(s.delete(id)))),
+    // 手动触发老数据搬家（测试用），返回这次搬了几条；打开后 8 秒也会自动跑一次
+    migrateBlobs: () => migrateBlobs(),
     blobIds: () => tx('blobs', 'readonly', s => req2p(s.getAllKeys())).then(ks => new Set(ks || [])),
     uid: (p = '') => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
   };
