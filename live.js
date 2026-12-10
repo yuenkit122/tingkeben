@@ -231,7 +231,7 @@ class LiveTranscriber {
     return { setup: { model: 'models/' + s.liveModel, generationConfig: { responseModalities: ['TEXT'] }, inputAudioTranscription: cfg } };
   }
   start() {
-    this.stopping = false; this.open(false);
+    this.stopping = false; this.fatal = false; this.open(false);
     // 网络回来了就马上连，不等下一次定时重试
     this._online = () => { if (!this.stopping && !this.ws) { clearTimeout(this.retryTimer); this.open(false); } };
     window.addEventListener('online', this._online);
@@ -246,7 +246,7 @@ class LiveTranscriber {
     this.onStatus && this.onStatus('reconnecting');
     this.open(false);
   }
-  dead() { const ws = this.ws; return !!(ws && !this.stopping && ws.readyState >= 2); }   // 手上这条其实已经关了，却没人去重连
+  dead() { const ws = this.ws; return !!(ws && !this.stopping && !this.fatal && ws.readyState >= 2); }   // 手上这条其实已经关了，却没人去重连
   stalled() { const ws = this.ws; return !!(ws && ws.readyState === 1 && ws.bufferedAmount > 2000000); }
   ready() { const ws = this.ws; return !!(ws && ws._ready && ws.readyState === 1); }
 
@@ -301,6 +301,7 @@ class LiveTranscriber {
         if (/API key|PERMISSION|UNAUTHENTICATED|invalid/i.test(reason) || ev.code === 1007 || ev.code === 1008) {
           this.onError && this.onError('Gemini 实时转写连不上：' + (reason || '请检查 API key 和模型名') + `（${ev.code}）`);
           this.onStatus && this.onStatus('error');
+          this.fatal = true;   // key / 模型名不对：重连也没用，看门狗别再碰它
           return;
         }
       }
@@ -430,7 +431,7 @@ class LiveSession {
       onFinal: t => this.onFinalText(t),
       onStatus: st => this.onStatus && this.onStatus(st),
       onError: m => this.onError && this.onError(m),
-      onGap: secs => this.gap(secs),
+      onGap: secs => this.markGap(secs),
     });
     const onChunk = (pcm, rms) => {
       this.transcriber.sendAudio(pcm);
@@ -794,7 +795,7 @@ class LiveSession {
   }
   /* 断网太久、有一段声音没能转写：在转写里留一行记号。问 AI、整理笔记读的都是文字，
      不留记号的话，这几分钟对 AI 来说就像不存在，也没人知道该回去听录音。 */
-  gap(secs) {
+  markGap(secs) {   // 注意：this.gap 是翻译节流用的毫秒数，别重名
     if (!(secs > 0)) return;
     const human = secs < 90 ? secs + ' 秒' : Math.round(secs / 60) + ' 分钟';
     const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;
@@ -832,7 +833,7 @@ class LiveSession {
     await (this.transcriber && this.transcriber.stop());
     this.flushBuffer();
     // 停的时候正好断着网：最后那段没送出去的声音不会有文字，留个记号
-    if (this.transcriber && this.transcriber.unsentSec() >= 5) this.gap(this.transcriber.unsentSec());
+    if (this.transcriber && this.transcriber.unsentSec() >= 5) this.markGap(this.transcriber.unsentSec());
     this.pump();
     // 等翻译队列跑完（最多 20 秒）
     const until = Date.now() + 20000;
