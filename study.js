@@ -2025,6 +2025,8 @@ const Chat = (() => {
         live.noteId = cur.id;
         try { await linkSession(cur, live.record.id); if (cur !== note) Object.assign(note, { sessionIds: cur.sessionIds, sessionId: cur.sessionId }); } catch (e) {}
       }
+      // 正在重新生成时库里的正文是空的，旧正文暂存在 prevMarkdown：问 AI 先照旧正文读（用副本；必须在上面 linkSession 之后，不能把它写回库）
+      if (cur && !String(cur.markdown || '').trim() && cur.prevMarkdown) cur = Object.assign({}, cur, { markdown: cur.prevMarkdown });
       // 这份笔记的所有录音段，按时间从早到晚；正在录的那段用内存里最新的（库里的可能慢一两秒）
       const saved = cur ? await noteSessions(cur) : [];
       const liveId = live && live.record ? live.record.id : null;
@@ -3120,7 +3122,7 @@ function liveFor(course) {
   return !l.course || !course || l.course.id === course.id ? l : null;
 }
 /* 再点开始时，是接着上一段录，还是新开一段：
-   只有上一段是在这台设备上刚录的（3 小时以内：课间休息、误点了停止、页面被刷新）才接着录；
+   只有上一段是刚录的（3 小时以内：课间休息、误点了停止、页面被刷新）才接着录；
    隔了一天 / 一周的下一节课，新开一段。导入的文稿不接。
    以前不管隔多久都接在最近那段后面，几周的课挤成一条越来越长的录音，标题和日期还是第一周的。 */
 const RESUME_WITHIN = 3 * 3600 * 1000;
@@ -3128,7 +3130,8 @@ function resumable(list) {
   const r = list[list.length - 1];
   if (!r || r.imported || r.source === 'import') return null;
   const lastStart = Math.max(r.startedAt || 0, ...(r.resumedAt || []));
-  const end = r.endedAt || Math.max(lastStart, (r.startedAt || 0) + (r.duration || 0) * 1000);
+  // endedAt 只在正常点了停止时才写；比最后一次开始还早，说明后来又接着录过、没正常收尾（刷新 / 闪退），不能信它
+  const end = r.endedAt && r.endedAt >= lastStart ? r.endedAt : Math.max(lastStart, (r.startedAt || 0) + (r.duration || 0) * 1000);
   return Date.now() - end < RESUME_WITHIN ? r : null;
 }
 /* 工作台右栏：实时转写翻译（和「课堂录音」页共用 liveUI） */

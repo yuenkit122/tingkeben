@@ -2056,7 +2056,9 @@ async function linkSessionModal(note, after) {
     <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ls-go">关联</button></div>`, (box, close) => {
     $('#ls-go', box).onclick = async () => {
       const ids = $$('#ls-list input:checked', box).map(i => i.value);
-      await setNoteSessions(note, ids); close(); after && after();
+      // 清单里没列出来的已关联录音（还没同步到这台设备的、被移到别的课程的）原样留着，只按清单里的勾选增减
+      const shown = new Set(sessions.map(x => x.id));
+      await setNoteSessions(note, ids.concat(noteSessionIds(note).filter(x => !shown.has(x)))); close(); after && after();
     };
   });
 }
@@ -3423,7 +3425,7 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
   });
   window.postMessage({ tkbAppReady: true }, location.origin);
   // 把上次没生成完的笔记标记为中断
-  for (const n of await DB.all('notes')) if (n.status === 'generating') { if (!n.markdown && n.prevMarkdown) n.markdown = n.prevMarkdown; delete n.prevMarkdown; n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
+  for (const n of await DB.all('notes')) if (n.status === 'generating' || (!n.markdown && n.prevMarkdown)) { if (!n.markdown && n.prevMarkdown) n.markdown = n.prevMarkdown; delete n.prevMarkdown; n.status = n.markdown ? 'done' : 'error'; n.error = '上次生成被中断，点「重新生成」'; await DB.put('notes', n); }
   // 每次打开听课本都从课程主页开始（不回到上次退出时停在的页面）
   try { sessionStorage.removeItem('tingkeben.navstack'); history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   Nav.reset();
