@@ -393,6 +393,8 @@ const Board = (() => {
      （以前已经落单的旧手写，打开笔记时也会顺手挂回来；位置不动，只改归属） */
   function adopt(w) {
     if (!w.blocks.length || !(w.strokes.length || (w.texts || []).length)) return;
+    // 多份课件的笔记：每份课件的块各自从 0 往下排，位置互相重叠，按位置认会挂到别的课件上，这种先不动
+    if (w.blocks.some(b => b.f)) return;
     if (w.blocks.some(b => typeof b.y !== 'number')) return; // 位置还没排过，没法按位置认，等排好了再说
     const ps = new Set(w.blocks.map(b => b.p));
     const at = y => { let best = w.blocks[0]; for (const b of w.blocks) if (typeof b.y === 'number' && y >= b.y - 40) best = b; return best.p; };

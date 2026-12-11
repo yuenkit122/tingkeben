@@ -301,6 +301,10 @@ const Sync = (() => {
         // 首次同步（或换了账号）时旧记录不可信，当成空的
         let seen = {}; if (lastSync) { try { seen = JSON.parse(localStorage.getItem(SEEN) || '{}') || {}; } catch (e) {} }
         const seenNext = {}, see = (k, u) => { if (u > t0) seenNext[k] = u; };
+        // 检查点（见下面）中途写进云端索引的、这台设备自己传的版本：上一轮被打断时 LAST 没更新，
+        // 不记下来的话，下一轮会把自己传的东西当成「另一台设备改的」，白白多出冲突副本
+        let ckpt = {}; try { ckpt = JSON.parse(localStorage.getItem('tingkeben.syncCkpt') || '{}') || {}; } catch (e) {}
+        const mineUp = {};
         let carry = {}; try { carry = JSON.parse(localStorage.getItem(CARRY) || '{}') || {}; } catch (e) {}
         const carryNext = {};
 
@@ -323,7 +327,7 @@ const Sync = (() => {
             // 已知漏判：拿「云端时间 > 本机上次同步开始时间」判断有个窗口——另一台设备在本机上一轮开始前改了、
             // 却在本机读完索引之后才写进索引；或者两台设备时钟差得多。这种情况仍会直接覆盖、不留副本。
             // 要彻底解决得按每条记住「本机上次确认过的云端版本」，改动大，先不做
-            const conflict = (CONFLICT_OK.includes(store) || store === 'courses') && !!rm && !rm.d && ((rm.u > lastSync && stamp(r) > lastSync && seen[key] !== rm.u) || carry[key] === rm.u);
+            const conflict = (CONFLICT_OK.includes(store) || store === 'courses') && !!rm && !rm.d && ((rm.u > lastSync && stamp(r) > lastSync && seen[key] !== rm.u && ckpt[key] !== rm.u) || carry[key] === rm.u);
             ops.push({ kind: 'up', store, key, r, rm, conflict });
             if (needBlob) ops.push({ kind: 'blob', store, key, r, bytes: r.size || 0 });
           }
@@ -364,7 +368,7 @@ const Sync = (() => {
               see(o.key, o.rm.u); // 副本已经存了；就算下面上传失败，下一轮也别为同一个版本再存一份
             }
             await putJSON(`tingkeben/db/${o.key}.json`, pack(o.store, o.r));
-            see(o.key, stamp(o.r));
+            see(o.key, stamp(o.r)); mineUp[o.key] = stamp(o.r); o.done = true;
             // 合并而不是整条换掉：并行时「上传原文件」可能先跑完，它记下的 b / bAt 不能被冲掉
             items[o.key] = Object.assign({}, items[o.key] || {}, { u: stamp(o.r) }); delete items[o.key].d;
             up++; tick(`上传${NAMES[o.store]} · ${nameOf(o.store, o.r)}`);
@@ -446,7 +450,13 @@ const Sync = (() => {
           if (ckBusy || !ckN || (ckN < 20 && Date.now() - ckAt < 30000)) return;
           ckN = 0; ckAt = Date.now();
           ckBusy = (async () => {
-            try { await putJSON('tingkeben/index.json', Object.assign({}, remote, { items: await mergeIndex(items), at: Date.now() })); }
+            try {
+              // 记录本身还没传完的（并行时原文件可能先传完）先不写进索引：不然中途被打断，另一台设备会以为这条已经在云端、却下载不到
+              const snap = Object.assign({}, items), mine = Object.assign({}, mineUp);
+              for (const o of ops) if (o.kind === 'up' && !o.done) { if (o.rm) snap[o.key] = o.rm; else delete snap[o.key]; }
+              await putJSON('tingkeben/index.json', Object.assign({}, remote, { items: await mergeIndex(snap), at: Date.now() }));
+              try { localStorage.setItem('tingkeben.syncCkpt', JSON.stringify(Object.assign(ckpt, mine))); } catch (e) {}
+            }
             catch (e) { /* 检查点没写成不要紧，结尾还会写 */ }
             finally { ckBusy = null; }
           })();
@@ -487,7 +497,7 @@ const Sync = (() => {
           catch (e) { await new Promise(r => setTimeout(r, 800)); await putJSON('tingkeben/index.json', remote); }
         }
         remoteItems = nextItems;
-        try { localStorage.setItem(LAST, String(t0)); localStorage.setItem(SEEN, JSON.stringify(seenNext)); localStorage.setItem(CARRY, JSON.stringify(carryNext)); } catch (e) {}
+        try { localStorage.setItem(LAST, String(t0)); localStorage.setItem(SEEN, JSON.stringify(seenNext)); localStorage.setItem(CARRY, JSON.stringify(carryNext)); localStorage.removeItem('tingkeben.syncCkpt'); } catch (e) {}
         retryN = 0; lastResult = { up, down, del, failed: failed.length, failedList: failed.slice(0, 20).map(f => `${f.name || f.key}：${f.msg}`), at: Date.now() };
         if (failed.length) {
           // 大部分都成功了，只是几条没过去：不当作整体失败，只排队重试那几条

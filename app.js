@@ -867,7 +867,8 @@ function autoPdf(f, force) {
         try {
           const r = await Extract.fromFile(pdf);
           // PDF 里提不出字（全是图）而原来有正文：留着原来的，别换成空的
-          if (empty || String(r.text || '').trim()) {
+          // （提取结果每页都带一个「[第N页]」记号，要去掉记号再看有没有真的字）
+          if (empty || (String(r.text || '').replace(/\[第\d+页\]/g, '').trim() && !r.scanned)) {
             Object.assign(upd, { text: r.text, pages: r.pages, status: r.scanned ? 'scanned' : 'ready', error: '' });
             repaged = !empty && pageMarks(r.text) !== pageMarks(oldText);
           }
