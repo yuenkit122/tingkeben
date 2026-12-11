@@ -86,6 +86,22 @@ async function blockIfUnread(list) {
   return false;
 }
 
+/* 一页太长（Word / TXT 没有分页标记，整份算一页）时再切小：先按空行分段，不行按行，再不行硬切。
+   每段不超过 max 个字，免得一次请求写不完被掐断 */
+function splitLong(text, max, seps = ['\n\n', '\n', '']) {
+  text = String(text || '');
+  if (text.length <= max) return [text];
+  const sep = seps[0], out = [];
+  if (!sep) { for (let i = 0; i < text.length; i += max) out.push(text.slice(i, i + max)); return out; }
+  let cur = '';
+  for (const part of text.split(sep)) {
+    if (part.length > max) { if (cur) { out.push(cur); cur = ''; } out.push(...splitLong(part, max, seps.slice(1))); continue; }
+    if (cur && cur.length + sep.length + part.length > max) { out.push(cur); cur = ''; }
+    cur = cur ? cur + sep + part : part;
+  }
+  if (cur) out.push(cur);
+  return out.filter(x => x.trim());
+}
 /* 把带 [第N页] 标记的文字拆成页 */
 function splitPages(text) {
   const out = []; const re = /\[第(\d+)页\]\n?/g; let m, last = null;
@@ -353,6 +369,7 @@ const Board = (() => {
         layout(w);
         shiftInk(w, oldY);
       }
+      adopt(w);
       w.mdSig = mdSig(note.markdown);
       return w;
     }
@@ -370,6 +387,17 @@ const Board = (() => {
     b.world = { strokes, blocks, mdSig: mdSig(note.markdown) };
     delete b.pages;
     return b.world;
+  }
+  /* 正文重新切块后，块的编号会变：原来那块的编号没了，上面的手写 / 文本框就成了「没有归属」——
+     识别手写读不到、导出图片漏掉、多份课件时直接看不见。这里按它现在所在的位置，改挂到那个位置上的块。
+     （以前已经落单的旧手写，打开笔记时也会顺手挂回来；位置不动，只改归属） */
+  function adopt(w) {
+    if (!w.blocks.length || !(w.strokes.length || (w.texts || []).length)) return;
+    if (w.blocks.some(b => typeof b.y !== 'number')) return; // 位置还没排过，没法按位置认，等排好了再说
+    const ps = new Set(w.blocks.map(b => b.p));
+    const at = y => { let best = w.blocks[0]; for (const b of w.blocks) if (typeof b.y === 'number' && y >= b.y - 40) best = b; return best.p; };
+    w.strokes.forEach(s => { if (!ps.has(s.p) && s.pts && s.pts[0]) s.p = at(s.pts[0][1]); });
+    (w.texts || []).forEach(t => { if (!ps.has(t.p)) t.p = at(Number(t.y) || 0); });
   }
   /* 把正文切成一块块（按二级标题分，太长再按段落切开）
      多份课件的笔记里，每份课件以「## 📄 课件：文件名」开头：后面的块都记在那份课件名下（fn） */
@@ -523,7 +551,13 @@ const Board = (() => {
     const nb = blocksFromMd(add).map(b => { if (!b.p || taken.has(b.p)) b.p = ++next; else next = Math.max(next, b.p); taken.add(b.p); return { p: b.p, text: b.text }; });
     const last = wd.blocks[wd.blocks.length - 1];
     // 原来只有一块空白（还没写过正文）：直接换掉
-    if (wd.blocks.length === 1 && !String(last.text || '').trim()) wd.blocks = [];
+    // 空白块上写过的手写要跟到第一块新内容上（不然就没有归属了）；新内容从空白块原来的位置开始排，手写才不会和它错开
+    let blank = null;
+    if (wd.blocks.length === 1 && !String(last.text || '').trim()) { blank = last; wd.blocks = []; if (typeof last.y === 'number') wd.h = last.y; }
+    if (blank && nb.length) {
+      wd.strokes.forEach(s => { if (s.p === blank.p) s.p = nb[0].p; });
+      (wd.texts || []).forEach(t => { if (t.p === blank.p) t.p = nb[0].p; });
+    }
     if (wd.blocks.every(b => typeof b.y === 'number')) {
       const lb = wd.blocks[wd.blocks.length - 1];
       let y = Math.max(wd.h || 0, lb ? lb.y + blockH(lb.text) + GAP : 0);
@@ -1362,7 +1396,11 @@ const Board = (() => {
     $('[data-act=export]', host).onclick = () => exportImages(note, wd);
     $('[data-act=hw]', host).onclick = async () => {
       const b = $('[data-act=hw]', host); b.disabled = true; const old = b.textContent;
-      try { clearTimeout(save); pending = false; commit(); if (!await saveNow()) throw new Error('这份笔记已经被删掉了'); await Recap.handwritingMerge(note, course, t => { b.textContent = t; }); toast('手写已经整理进笔记'); }
+      try { clearTimeout(save); pending = false; commit(); if (!await saveNow()) throw new Error('这份笔记已经被删掉了'); await Recap.handwritingMerge(note, course, t => { b.textContent = t; }); toast('手写已经整理进笔记');
+        // 正文多了「我的手写笔记」一段：当场把画板重新挂一次，新内容马上看得到（以前要离开再进来才出现）。
+        // 多份课件分开显示时不在这里重挂（新内容分到哪份课件要由外面的页面来定），下次打开照常显示
+        if (wd === full && host.isConnected && !cleaned) { cleanup(); mount(host, note, { course, onPageJump, fileId }); return; }
+      }
       catch (e) { toast(e.message, 6000); }
       b.disabled = false; b.textContent = old;
     };
@@ -1525,9 +1563,22 @@ const Study = (() => {
   // 把新生成的几样合并进笔记，没重新生成的保留原样
   function merge(note, pack) {
     note.study = Object.assign({ points: [], quiz: [] }, note.study || {});
-    if (pack.points) { note.study.points = pack.points; note.mastered = {}; }
-    if (pack.quiz) { note.study.quiz = pack.quiz; note.quizLog = null; note.quizRun = null; }
+    const oldSig = `${note.study.at || 0}:${(note.study.quiz || []).length}`;
+    if (pack.points) {
+      note.study.points = pack.points; note.mastered = {};
+      // 只换了重点、题没换：旧题上挂的知识点编号指的是旧重点，新重点编号又是从 p1 重新排的，
+      // 不清掉的话「回到知识点」会跳到一个不相干的新重点上
+      if (!pack.quiz) (note.study.quiz || []).forEach(q => { if (q) q.point = ''; });
+    }
+    if (pack.quiz) {
+      note.study.quiz = pack.quiz; note.quizLog = null; note.quizRun = null;
+      // 题换了：错题本是按「第几题 + 题干」记的，对不上的旧记录清掉（碰巧同一位置还是同一道题的留着），
+      // 不然错题数虚高，复盘还会把没做过的新题当成错题
+      if (Array.isArray(note.wrong)) note.wrong = note.wrong.filter(w => w && pack.quiz[w.qi] && pack.quiz[w.qi].q === w.q);
+    }
     note.study.at = pack.at;
+    // 只换重点时题目没变：测验做到一半的进度接着用（进度是按「生成时间 + 题数」认的，这里跟着改成新的）
+    if (!pack.quiz && note.quizRun && note.quizRun.sig === oldSig) note.quizRun.sig = `${note.study.at || 0}:${(note.study.quiz || []).length}`;
   }
   // 结果说实话：哪样出来了、哪样没出来、为什么
   const doneMsg = ({ made, failed }) => [
@@ -2096,7 +2147,15 @@ const Chat = (() => {
                     上课时选了「重点看最近 N」，就在最后把最近 N 的原话再单独列一遍让 AI 重点看，前面的照样都读。
        以前选过一次「老师讲的 1 分」，之后每个问题都只读最近 1 分钟，前面录的 AI 全看不到。
        read: true = 这个问题必须看资料才能答（快捷问题都是），即使选了「直接聊」也读 */
-    async function send(text, { recentOnly, label, read } = {}) {
+    // 连点两下快捷问题：busy 要等材料读完才立起来，中间有零点几秒的空档，两次都会发出去（同一个问题问两遍、花两份钱）。
+    // 所以进门先立一个「正在准备」的牌子，一直到这次问答整个结束才放下
+    let preparing = false;
+    async function send(text, o) {
+      if (busy || preparing) return;
+      preparing = true;
+      try { await sendNow(text, o); } finally { preparing = false; }
+    }
+    async function sendNow(text, { recentOnly, label, read } = {}) {
       if (busy) return;
       if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
       const wantRead = !!(read || recentOnly || opt.src !== 'none');
@@ -2191,7 +2250,7 @@ const Chat = (() => {
       busy = null; paint();
       await saveChat();
     }
-    $('#chat-send', host).onclick = () => { if (busy) { busy.ctl.abort(); return; } const t = input.value.trim(); if (!t) { toast('先在框里输入问题，或者点上面的快捷问题'); input.focus(); return; } input.value = ''; send(t); };
+    $('#chat-send', host).onclick = () => { if (busy) { busy.ctl.abort(); return; } if (preparing) return; /* 上一个问题还在准备 / 收尾：先别清空输入框，免得这句话丢了 */ const t = input.value.trim(); if (!t) { toast('先在框里输入问题，或者点上面的快捷问题'); input.focus(); return; } input.value = ''; send(t); };
     input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (busy) { toast('上一个问题还在回答，等它写完，或者点「停止」'); return; } $('#chat-send', host).click(); } };
     confirmClick($('#chat-clear', host), '确认清空', async () => { if (busy) busy.ctl.abort(); store.chat = []; await saveChat(); paint(); });
     $$('[data-s]', host).forEach(b => b.onclick = () => send(b.dataset.s, { read: true }));
@@ -2385,6 +2444,13 @@ const DocTr = (() => {
     const chunks = []; let cur = '', first = 0;
     for (const pg of splitPages(f.text || '')) {
       const block = `[第${pg.n}页]\n${pg.text}\n\n`;
+      // 单独一页就超过 6000 字（Word / TXT 整份只有「一页」）：这一页自己再切成几段，每段都带同一个页码。
+      // 以前整份只发一次请求，译到一半被掐断还标成翻完了
+      if (block.length > 6000) {
+        if (cur) { chunks.push({ text: cur, first }); cur = ''; }
+        splitLong(pg.text, 5800).forEach(t => chunks.push({ text: `[第${pg.n}页]\n${t}\n\n`, first: pg.n }));
+        continue;
+      }
       if (cur && cur.length + block.length > 6000) { chunks.push({ text: cur, first }); cur = ''; }
       if (!cur) first = pg.n;
       cur += block;
@@ -2397,7 +2463,8 @@ const DocTr = (() => {
   function progress(f) {
     const chunks = chunksOf(f), total = chunks.length;
     if (!f.translation) return { done: 0, total };
-    if (f.translationDone) return { done: total, total };
+    // 新版每存一段就记一次「翻到第几段」：一页被切成好几段时，光看页码分不出翻到哪一段
+    if (typeof f.translationParts === 'number') return { done: Math.max(0, Math.min(total, f.translationParts)), total };
     // 译文里每页是「## 第N页」这样的小标题（AI.DOC_TR_SYSTEM 要求的）；[第N页] 的写法也认
     const ns = [...String(f.translation).matchAll(/(?:^#{1,3}\s*|\[)第\s*(\d+)\s*页/gm)].map(m => Number(m[1]));
     if (!ns.length) return { done: total, total };
@@ -2416,15 +2483,17 @@ const DocTr = (() => {
       const start = progress(f).done;
       let done = start ? String(f.translation || '').trimEnd() + '\n\n' : '';
       // 只写翻译这一个字段：翻译要跑几分钟，这期间课件上可能写了手写、别的设备同步来了改动，不能整条盖回去
+      let parts = start;
       const save = async fin => {
-        const cur = await DB.patch('files', f.id, x => { x.translation = done; if (fin) x.translationDone = true; });
+        const cur = await DB.patch('files', f.id, x => { x.translation = done; x.translationParts = parts; if (fin) x.translationDone = true; });
         if (!cur) throw new Error('这份课件已经被删掉了，翻译停了');
-        f.translation = done; if (fin) f.translationDone = true; f.updatedAt = cur.updatedAt;
+        f.translation = done; f.translationParts = parts; if (fin) f.translationDone = true; f.updatedAt = cur.updatedAt;
       };
       for (let i = start; i < chunks.length; i++) {
         job.phase(`正在翻译 第 ${i + 1} / ${chunks.length} 段`, i / chunks.length, (i + 1) / chunks.length, { expectLen: chunks[i].length * .8 });
         const piece = await AI.deepseekStream({ system: AI.DOC_TR_SYSTEM, user: AI.docTranslatePrompt(chunks[i]), thinking: false, maxTokens: 8000, purpose: 'doctr', onText: t => { job.len(t.length); onProgress && onProgress(done + t, i + 1, chunks.length); } });
         done += piece.trim() + '\n\n';
+        parts = i + 1;
         await save(false);
       }
       await save(true);
@@ -2448,7 +2517,20 @@ const DocEx = (() => {
       const have = trByPage(f.explain || '');
       const todo = pages.filter(pg => !have[pg.n]);
       const chunks = []; let cur = '';
-      for (const pg of todo) { const block = `[第${pg.n}页]\n${pg.text}\n\n`; if (cur && cur.length + block.length > 6000) { chunks.push(cur); cur = ''; } cur += block; }
+      // hold：一页太长被切成几段时，前几段先不存库 —— 续做是按「哪些页已经有解析」判断的，
+      // 存了半页就会被当成这页已经解析完，后半页再也不补
+      const hold = new Set();
+      for (const pg of todo) {
+        const block = `[第${pg.n}页]\n${pg.text}\n\n`;
+        if (block.length > 6000) {
+          if (cur) { chunks.push(cur); cur = ''; }
+          const ps = splitLong(pg.text, 5800);
+          ps.forEach((t, k) => { if (k < ps.length - 1) hold.add(chunks.length); chunks.push(`[第${pg.n}页]\n${t}\n\n`); });
+          continue;
+        }
+        if (cur && cur.length + block.length > 6000) { chunks.push(cur); cur = ''; }
+        cur += block;
+      }
       if (cur) chunks.push(cur);
       let done = String(f.explain || '').trim();
       for (let i = 0; i < chunks.length; i++) {
@@ -2456,6 +2538,7 @@ const DocEx = (() => {
         const piece = await AI.deepseekStream({ system: AI.DOC_EX_SYSTEM, user: AI.docExplainPrompt(chunks[i], course && course.name), thinking: false, maxTokens: 8000, purpose: 'docex',
           onText: t => { job.len(t.length); onProgress && onProgress((done ? done + '\n\n' : '') + t); } });
         done = (done ? done + '\n\n' : '') + piece.trim();
+        if (hold.has(i)) continue;
         const full = await DB.get('files', f.id) || f; full.explain = done; await DB.put('files', full); f.explain = done;
       }
       const full = await DB.get('files', f.id) || f; full.explain = done; full.explainDone = true; await DB.put('files', full);
@@ -2509,8 +2592,10 @@ function tidyEx(t) {
 }
 function trByPage(tr) {
   const out = {}; const re = /^#{1,3}\s*第\s*(\d+)\s*页\s*$/gm; let m, last = null;
-  while ((m = re.exec(tr || ''))) { if (last) out[last.n] = tr.slice(last.end, m.index).trim(); last = { n: Number(m[1]), end: re.lastIndex }; }
-  if (last) out[last.n] = tr.slice(last.end).trim();
+  // 同一页的标题出现好几次（长页是分几段翻译 / 解析的）：接在一起，不要后一段盖掉前一段
+  const put = (n, t) => { out[n] = out[n] ? out[n] + '\n\n' + t : t; };
+  while ((m = re.exec(tr || ''))) { if (last) put(last.n, tr.slice(last.end, m.index).trim()); last = { n: Number(m[1]), end: re.lastIndex }; }
+  if (last) put(last.n, tr.slice(last.end).trim());
   return out;
 }
 /* 笔记里引用了第 N 页的段落 */
@@ -3757,6 +3842,9 @@ const Learn = (() => {
         };
         return;
       }
+      // 这一轮走完了：重新取一次到期的词（没有到期的就显示「今天的词都背完了」）。
+      // 以前会卡在最后一个词上，再点「认识」就把它一路推到几十天以后
+      if (idx >= now.length) { order = []; idx = 0; show = false; return paint(); }
       idx = Math.max(0, Math.min(idx, now.length - 1));
       const w = now[idx];
       el.innerHTML = screenBar + head + `

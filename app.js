@@ -373,9 +373,14 @@ function setupGuide(step) {
 }
 
 /* 主页：今天的三个动作（背生词 / 清待办 / 刷错题），有东西才显示 */
+/* 错题本里还对得上题目的那些：重新出题后，旧错题记的是老卷子的题号，题干对不上就不算（和错题本列表 Learn.wrongList 一个规矩） */
+function wrongLive(note) {
+  const quiz = (note.study && note.study.quiz) || [];
+  return (note.wrong || []).filter(w => { const q = quiz[w.qi]; return q && q.q === w.q; });
+}
 function learnStrip(notes) {
   const todo = notes.reduce((a, n) => a + (n.todo || []).filter(x => !x.done).length, 0);
-  const wrong = notes.reduce((a, n) => a + (n.wrong || []).length, 0);
+  const wrong = notes.reduce((a, n) => a + wrongLive(n).length, 0);   // 只数还对得上的：以前换过题的旧记录也算，点进错题本却是空的
   const host = document.createElement('div');
   host.id = 'learn-strip';
   if (!todo && !wrong) { host.hidden = true; }
@@ -850,16 +855,39 @@ function autoPdf(f, force) {
       if (!blob) { why = '这台 Mac 上没有原文件，云端也没拿到'; return; }
       const pdf = await swapToPdf(cur, blob, true);
       if (pdf === blob) { why = swapToPdf.why || '转换没成功'; return; }
-      if (!String(cur.text || '').trim() || cur.status === 'scanned' || cur.status === 'error') {
-        try { const r = await Extract.fromFile(pdf); Object.assign(cur, { text: r.text, pages: r.pages, status: r.scanned ? 'scanned' : 'ready', error: '' }); } catch (e) {}
+      // 只记下这次转换要改的几项，最后写到库里最新那条上（见下面 DB.patch）
+      const upd = { name: cur.name, origName: cur.origName, type: cur.type, size: cur.size, blobAt: cur.blobAt };
+      const oldText = String(cur.text || ''), pageMarks = t => (String(t || '').match(/\[第\d+页\]/g) || []).length || 1;
+      const empty = !oldText.trim() || cur.status === 'scanned' || cur.status === 'error';
+      // Word（还有别的没分页的文字）是在 iPad / 网页版导入的：文字只有一整「页」，转成 PDF 后有很多页，
+      // 不重新按 PDF 提取的话，解析、问 AI、页码引用全都挂在第 1 页上，和画出来的页对不上
+      const loose = /\.docx?$/i.test(cur.origName || '') || !/\[第\d+页\]/.test(oldText);   // 已经按页分好的 PPT 不动，讲者备注还在
+      let repaged = false;
+      if (empty || loose) {
+        try {
+          const r = await Extract.fromFile(pdf);
+          // PDF 里提不出字（全是图）而原来有正文：留着原来的，别换成空的
+          if (empty || String(r.text || '').trim()) {
+            Object.assign(upd, { text: r.text, pages: r.pages, status: r.scanned ? 'scanned' : 'ready', error: '' });
+            repaged = !empty && pageMarks(r.text) !== pageMarks(oldText);
+          }
+        } catch (e) {}
       }
-      delete cur.pdfError;
-      await DB.put('files', cur);   // blobAt 变了，云同步会把 PDF 传上去，iPad 就能看到原样
+      // 转换要十几秒到几十秒，这期间用户可能已经在这份课件上写了标注、后台也可能刚判好难度：
+      // 只把上面这几项改到库里最新的那条上，不拿转换前读到的旧记录整条盖回去
+      const saved = await DB.patch('files', cur.id, x => {
+        Object.assign(x, upd); delete x.pdfError;
+        // 分页变了：按旧页码存的中文翻译、逐页解析对不上新页了，清掉让用户重新生成（标注不动）
+        if (repaged) { delete x.translation; delete x.translationParts; delete x.translationDone; delete x.explain; delete x.explainDone; }
+      });   // blobAt 变了，云同步会把 PDF 传上去，iPad 就能看到原样
+      if (!saved) { await DB.delBlob(cur.id).catch(() => {}); cur = null; success = true; return; }   // 转换期间课件被删了：刚存的 PDF 也一起清掉
+      cur = saved;
       success = true;
       autoOcr(cur);
     } finally {
       // 没转成：把原因记在课件上，课件列表里一直看得到，可以点重试
-      if (!success && cur && why) { cur.pdfError = why.replace(/^没找到 Microsoft Word \/ Pages$/, '这台 Mac 没装 Word 或 Pages').replace(/^没找到 Microsoft PowerPoint \/ Keynote$/, '这台 Mac 没装 PowerPoint 或 Keynote'); await DB.put('files', cur).catch(() => {}); }
+      // 同样只改「没转成的原因」这一项，不整条盖回去
+      if (!success && cur && why) { const msg = why.replace(/^没找到 Microsoft Word \/ Pages$/, '这台 Mac 没装 Word 或 Pages').replace(/^没找到 Microsoft PowerPoint \/ Keynote$/, '这台 Mac 没装 PowerPoint 或 Keynote'); await DB.patch('files', cur.id, x => { x.pdfError = msg; }).catch(() => {}); }
       pdfBusy.delete(f.id);
       pdfRefresh(f.courseId);
       PdfJob.finish(success, name);
@@ -884,6 +912,8 @@ async function ingest(course, items) {
     const rec = Object.assign({ id: DB.uid('f_'), courseId: course.id, name: file.name, folder, size: file.size, type: file.type || Extract.MIME[Extract.ext(file.name)] || '', hasBlob: true, text: '', pages: null, status: 'extracting', addedAt: Date.now() }, meta || {});
     await DB.putBlob(rec.id, file); // 原文件单独存，列课件时不会被读进内存
     srcs.set(rec.id, file);
+    // 这份文件下面自己会转 PDF；先记上，免得课件列表一重画又把它排进去再转一遍（以前每份 PPT 都被转两次）
+    pdfTried.add(rec.id);
     await DB.put('files', rec); recs.push(rec);
   }
   refreshIfOn(course.id);
@@ -895,6 +925,8 @@ async function ingest(course, items) {
       rec.kind = Extract.classify(rec.name, rec.folder, r.text);
     } catch (e) { Object.assign(rec, { status: 'error', error: e.message }); }
     await DB.put('files', rec);
+    // 这次没转成 PDF（名字还是 PPT / Word）：放开，让列表像以前一样自动补转一次，转不成会把原因写在课件上
+    if (NEEDS_PDF.test(rec.name)) pdfTried.delete(rec.id);
     refreshIfOn(course.id);
     autoOcr(rec);
   }
@@ -926,15 +958,21 @@ const ExtPush = (() => {
   }
   // 文件解析排队做，一次一个（几十个 PDF 同时解析 iPad / 小内存 Mac 会卡死）
   let extractQ = Promise.resolve();
-  const queueExtract = (rec, file, courseId) => {
+  const queueExtract = (rec, file, courseId, replaced) => {
     extractQ = extractQ.then(async () => {
       try {
+        const before = String(rec.text || '');
         file = await swapToPdf(rec, file);
         const r = await Extract.fromFile(file);
+        // 老师在 Moodle 换了新版本、正文确实变了：旧版的中文翻译和逐页解析是按旧内容、旧页码做的，
+        // 留着会错位还标着「已完成」没法重做，所以清掉让用户重新生成（标注、预习、难度标记都不动）。
+        // 正文一个字没变（同一份文件又发来一次）就什么都不清
+        if (replaced && before.trim() && before !== r.text) { delete rec.translation; delete rec.translationParts; delete rec.translationDone; delete rec.explain; delete rec.explainDone; }
         Object.assign(rec, { text: r.text, pages: r.pages, status: r.scanned ? 'scanned' : 'ready' });
         rec.kind = (rec.module && KIND_BY_MODULE[rec.module]) || Extract.classify(rec.name, rec.folder, r.text);
       } catch (e) { Object.assign(rec, { status: 'error', error: e.message }); }
       await DB.put('files', rec);
+      if (NEEDS_PDF.test(rec.name)) pdfTried.delete(rec.id);   // 这次没转成 PDF：放开，让列表自动补转一次
       refreshIfOn(courseId);
       autoOcr(rec);
       Learn.diffAuto([rec]);
@@ -967,12 +1005,15 @@ const ExtPush = (() => {
     if (!Extract.isSupported(it.name)) return 'same';
     // Moodle 上换了新版本：原地替换文件，笔记、标注、难度标记都还挂在这条上
     const id = old ? old.id : DB.uid('f_');
+    pdfTried.add(id);   // 下面排队提取时自己会转 PDF，别让课件列表再排一次（不然每份转两遍）
     await DB.putBlob(id, file);
+    // 原文件换了：看图那边要是还留着旧版的 PDF，让它丢掉（那边有这个功能才调）
+    if (old && typeof Pdf !== 'undefined' && Pdf.forget) Pdf.forget(id);
     const rec = Object.assign(old || { id, courseId, addedAt: Date.now() }, { name: it.name, origName: undefined, blobAt: Date.now(), folder: it.folder || (old && old.folder) || '', size: file.size, type: it.mime || '', hasBlob: true,
       status: 'extracting', moodleCmid: it.cmid || null, moodleRevision: it.revision || '', moodleTitle: it.moodleTitle || '', module: it.module || '' });
     if (old) rec.updatedFromMoodle = Date.now();
     await DB.put('files', rec);
-    queueExtract(rec, file, courseId);
+    queueExtract(rec, file, courseId, !!old);
     return old ? 'updated' : 'added';
   }
   /* 本机已有：{ moodle 课程 id: ['cmid|文件名|版本', …] }，扩展据此跳过不用再下的文件 */
@@ -1443,6 +1484,9 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   if (await blockIfUnread(fileIds)) return null;
   const files = await Promise.all(fileIds.map(id => DB.get('files', id)));
   const sessions = (await Promise.all((sessionIds || (sessionId ? [sessionId] : [])).map(id => DB.get('sessions', id)))).filter(x => x && (x.segments || []).length);
+  // 一个字的材料都没有（课件没读出字 / 录音没有转写 / 手写没识别出来）就不发给 AI：不然它只能照标题编一份，重新生成时还会把原来的笔记整份换掉
+  const hasText = files.some(f => f && String(f.text || '').trim()) || sessions.length > 0 || !!String(addendum || '').trim();
+  if (!hasText) { toast('选的材料里没有能用的文字（课件没读出字 / 录音没有转写 / 手写没识别出来），没有开始生成' + (noteId ? '，原来的笔记没动' : ''), 6000); return null; }
   const p = AI.notesProvider();
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
   if (!note) { toast('这份笔记已经被删掉了'); return null; }
@@ -1868,6 +1912,18 @@ async function renderNote(id, tab = 'note', opt = {}) {
     renderTodo($('#note-todo'), note, course, () => renderTodo($('#note-todo'), note, course));
     $('#note-acts').innerHTML = noteActsHTML(note, 'board');
     bindNoteActs(note, course, id, 'board');
+    // 正在生成时（从课程页点「生成」就是落到这个标签）：这里也给进度和「停止生成」，写完自动刷新这一页。
+    // 以前只有「复盘」标签管这些，这里写完了还是空白画板，页面手里的旧笔记还可能把新写的冲掉
+    if (gen) {
+      $('#note-acts').insertAdjacentHTML('afterbegin', '<button class="btn small" id="n-stop">停止生成</button>');
+      $('#note-acts').insertAdjacentHTML('afterend', '<div class="noprint">' + Jobs.slot('note:' + id) + '</div>');
+      $('#n-stop').onclick = () => gen.ctl.abort();
+      const genFn = () => {
+        if (!pane.isConnected || !$('#nb-split')) { gen.listeners.delete(genFn); return; }   // 已经离开这页 / 切到别的标签
+        if (!State.gens.has(id)) { gen.listeners.delete(genFn); renderNote(id); }
+      };
+      gen.listeners.add(genFn);
+    }
     // 左右不再自动联动（用户要求：标着页数自己滑）。只有点笔记里的页码小标签时，左边才跳到那一页。
     // 好几份课件时：左边选哪份课件，右边就只显示那份课件的笔记，页码也是那份课件的页码
     let docPaneRef = null;
@@ -1950,7 +2006,8 @@ const RECAP_SYSTEM = `你是耐心的商科助教，帮一个英语不好的中�
 function recapInput(note, course, session) {
   const todo = (note.todo || []).filter(x => !x.done).map(x => `- ${x.t}${x.detail ? '：' + x.detail : ''}`).join('\n');
   const quiz = (note.study && note.study.quiz) || [];
-  const wrong = (note.wrong || []).map(w => quiz[w.qi]).filter(Boolean).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
+  // 按题干核对：重新出题后旧错题的题号对应的是新卷子上没做过的题，不能当错题发给 AI
+  const wrong = wrongLive(note).map(w => quiz[w.qi]).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
   // 好几段录音的都带上（以前只看第一段）
   const list = (Array.isArray(session) ? session : session ? [session] : []).filter(x => x && (x.segments || []).length);
   const tr = list.length ? Chat.fitTranscripts(list, 200000).text : '';
@@ -2038,7 +2095,17 @@ function bindNoteActs(note, course, id, view) {
   const copy = $('#n-copy'); if (copy) copy.onclick = async () => { try { await navigator.clipboard.writeText(note.markdown); toast('已复制 Markdown，可以粘贴到 Goodnotes / Notion'); } catch (e) { toast('复制失败，长按文字手动复制'); } };
   const ai = $('#n-ai'); if (ai) ai.onclick = () => aiPackModal(note, course);
   const xp = $('#n-export'); if (xp) xp.onclick = async () => { xp.closest('details')?.removeAttribute('open'); ExportPack.open({ course: course || await DB.get('courses', note.courseId), noteIds: [note.id] }); };
-  const pdf = $('#n-pdf'); if (pdf) pdf.onclick = () => { toast('在打印窗口选「存储为 PDF」'); setTimeout(() => window.print(), 300); };
+  // 「笔记 + 手写」视图里正文在画板上，直接打印只能印出画布当前那一屏：先切到「原始笔记」的文章视图再打印，才是整份笔记
+  const pdf = $('#n-pdf'); if (pdf) pdf.onclick = async () => {
+    if (view === 'board') {
+      if (!String(note.markdown || '').trim()) { toast('这份笔记还没有文字正文，导不出 PDF（画板上的手写目前不能导出）', 5000); return; }
+      if (Board.current && Board.current.note && Board.current.note.id === id) await Board.current.flush();   // 画板上刚写的先存好再离开
+      Nav.setTab('note-' + id + '~text');
+      await renderNote(id, 'text', { raw: true });
+      if (!$('#note-body')) return;
+    }
+    toast('在打印窗口选「存储为 PDF」'); setTimeout(() => window.print(), 300);
+  };
   const nf = $('#n-files'); if (nf) nf.onclick = () => noteFilesModal(note, course, () => renderNote(id, view === 'board' ? 'note' : 'text'));
   const lk = $('#n-link'); if (lk) lk.onclick = () => linkSessionModal(note, () => renderNote(id));
   const del = $('#n-del'); if (del) confirmClick(del, '确认删除', async () => { await DB.del('notes', id); toast('笔记已删除'); Nav.back('course-' + note.courseId + '~notes'); });
@@ -2119,7 +2186,12 @@ async function linkSessionModal(note, after) {
       const ids = $$('#ls-list input:checked', box).map(i => i.value);
       // 清单里没列出来的已关联录音（还没同步到这台设备的、被移到别的课程的）原样留着，只按清单里的勾选增减
       const shown = new Set(sessions.map(x => x.id));
-      await setNoteSessions(note, ids.concat(noteSessionIds(note).filter(x => !shown.has(x)))); close(); after && after();
+      // 先读库里最新的那份再改：页面手里的 note 可能是生成之前读的，整条写回会把刚生成的正文冲掉、状态卡回「生成中」
+      const fresh = await DB.get('notes', note.id);
+      if (!fresh) { close(); toast('这份笔记已经被删掉了'); return; }
+      await setNoteSessions(fresh, ids.concat(noteSessionIds(fresh).filter(x => !shown.has(x))));
+      Object.assign(note, { sessionIds: fresh.sessionIds, sessionId: fresh.sessionId });   // 页面手里的这份也跟上，后面的窗口读得到新关联
+      close(); after && after();
     };
   });
 }
@@ -2470,6 +2542,8 @@ function renderLiveRunning() {
 /* ---------- 录音回看 ---------- */
 async function renderSession(id) {
   if (location.hash.slice(1) !== 'session-' + id) return; // 已经离开这页了
+  // 这一页会被原地重画（改名、分段、补翻、同步拉到改动）：先把上一次画的那个播放器停掉，不然旧的还在后台响，再点播放就两个声音叠在一起
+  if (renderSession._stop) { const stop = renderSession._stop; renderSession._stop = null; stop(); }
   const s = await DB.get('sessions', id);
   if (!s) { Nav.replace('home'); return; }
   const course = s.courseId ? await DB.get('courses', s.courseId) : null;
@@ -2611,11 +2685,15 @@ async function renderSession(id) {
     const ensure = async () => {
       if (audio) return audio;
       const w = await sessionWav(s.id); if (!w) { toast('这段没有保存录音'); return null; }
+      if (!caps.isConnected) return null;   // 读录音的这会儿页面已经重画过了：这个旧播放器不要再出声
       url = URL.createObjectURL(w); audio = new Audio(url); audio.preload = 'auto';
       // 离开这一页就停掉并释放（以前暂停着离开的话，整段录音一直占着内存）
       const at = location.hash, a0 = audio, u0 = url;
-      const bye = () => { if (location.hash === at) return; removeEventListener('hashchange', bye); try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
+      const bye = () => { if (location.hash === at) return; removeEventListener('hashchange', bye); if (renderSession._stop === stopNow) renderSession._stop = null; try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
       addEventListener('hashchange', bye);
+      // 页面原地重画时由 renderSession 开头调用：记下听到哪了，再停掉并释放（地址没变，上面的 bye 管不到这种情况）
+      const stopNow = () => { removeEventListener('hashchange', bye); a0.ontimeupdate = a0.onplay = a0.onpause = null; try { if (a0.currentTime > 0) localStorage.setItem(POS_KEY, String(Math.floor(a0.currentTime))); } catch (e) {} try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
+      renderSession._stop = stopNow;
       // 断点续听：上次听到哪，下次从哪接着听（借鉴 Otter；只存本机，不参与同步）
       const resumeAt = Number(localStorage.getItem(POS_KEY) || 0);
       if (resumeAt > 5 && (!s.duration || resumeAt < s.duration - 10)) {
@@ -3211,7 +3289,7 @@ function settingsCategories(cat) {
       schedule: Schedule.load().length ? `${Schedule.load().length} 节课${Schedule.remindOn() ? ' · 会提醒' : ''}` : '还没填',
       ai: s.geminiKey && s.deepseekKey ? '✓ 两个 key 都填了' : `还没填：${[!s.geminiKey && 'Gemini', !s.deepseekKey && 'DeepSeek'].filter(Boolean).join('、')}`,
       translate: { pool: '免费模型池', deepseek: 'DeepSeek', gemini: 'Gemini' }[s.translateProvider] || s.translateProvider || '',
-      sync: !st.ready ? '还没登录' : st.counts && (st.counts.up + st.counts.down + st.counts.del) ? `${st.counts.up + st.counts.down + st.counts.del} 个没同步` : '✓ 已登录',
+      sync: st.expired ? '登录过期了，同步已停' : !st.ready ? '还没登录' : st.counts && (st.counts.up + st.counts.down + st.counts.del) ? `${st.counts.up + st.counts.down + st.counts.del} 个没同步` : '✓ 已登录',
       usage: '', data: '',
     };
     const warn = { ai: !(s.geminiKey && s.deepseekKey), sync: !st.ready };
@@ -3302,13 +3380,23 @@ async function renderReview(courseId) {
         <span class="rv-course">${esc(cname(n.courseId))}</span>
         <b>${esc(n.title)}</b>
         <span class="rv-meta">${fmtDate(n.createdAt)}${n.markdown ? '' : ' · 还没有正文'}</span>
-        ${pg.total ? `<span class="rv-prog"><span class="sb-bar green"><i style="width:${pct}%"></i></span><small>掌握 ${pct}%（${pg.done}/${pg.total}）${quiz ? ` · 测验 ${quiz} 题` : ''}${(n.wrong || []).length ? ` · 错题 ${n.wrong.length}` : ''}</small></span>` : '<span class="rv-prog"><small>还没生成重点和卡片</small></span>'}
+        ${pg.total ? `<span class="rv-prog"><span class="sb-bar green"><i style="width:${pct}%"></i></span><small>掌握 ${pct}%（${pg.done}/${pg.total}）${quiz ? ` · 测验 ${quiz} 题` : ''}${wrongLive(n).length ? ` · 错题 ${wrongLive(n).length}` : ''}</small></span>` : '<span class="rv-prog"><small>还没生成重点和卡片</small></span>'}
       </a>`; }).join('')}</div>`
     : `<div class="empty"><strong>还没有笔记</strong>先在课程里生成笔记，再来复习。</div>`}`;
 
   // 生词本角标（异步，不挡页面）
-  if (courseId || courses[0]) {
-    Learn.vocab(courseId || courses[0].id).then(v => { const el = $('#hub-vocab'); if (el) el.textContent = `今天 ${Learn.vstats(v).due} 个`; }).catch(() => {});
+  if (courseId) {
+    Learn.vocab(courseId).then(v => { const el = $('#hub-vocab'); if (el) el.textContent = `今天 ${Learn.vstats(v).due} 个`; }).catch(() => {});
+  } else if (courses[0]) {
+    // 「全部」：把每门课到期的词加起来（和首页、侧栏的数一样）。以前只算第一门课，别的课到期的词会被漏掉
+    (async () => {
+      let due = 0, top = null, topN = 0;
+      for (const c of courses) { try { const n = Learn.vstats(await Learn.vocab(c.id)).due; due += n; if (n > topN) { topN = n; top = c; } } catch (e) {} }
+      const el = $('#hub-vocab'); if (!el) return;
+      el.textContent = `今天 ${due} 个`;
+      // 点进去直接到到期最多的那门课，不然进去是第一门课的空页面
+      const a = el.closest('a'); if (a && top && a.getAttribute('href') === '#vocab') a.setAttribute('href', '#vocab~' + top.id);
+    })();
   }
   const mk = $('[data-mock]'); if (mk) mk.onclick = e => { e.preventDefault(); const c = courses.find(x => x.id === courseId) || courses[0]; if (c) mockExamModal(c); };
 }
@@ -3493,6 +3581,8 @@ const SyncUI = (() => {
   function state(st) {
     const M = State.sync, c = st.counts;
     if (M && !M.finished) return { k: 'run', title: `正在导入 Moodle ${M.done} / ${M.total || '…'}`, sub: M.current || '', p: M.total ? Math.round(M.done / M.total * 100) : 4 };
+    // 登录过期（满 180 天或改过密码）和「从没开过」不是一回事：同步已经停了，要明说，不然两台设备各改各的
+    if (st.expired) return { k: 'bad', title: '云端登录过期了', sub: '点这里重新输入密码，不然两台设备不会同步' };
     if (!st.ready) return { k: 'off', title: '云同步没开', sub: '点这里登录，Mac 和 iPad 才会同步' };
     if (st.running) { const p = st.prog; return { k: 'run', title: p && p.total ? `正在同步 ${p.done} / ${p.total}` : '正在检查云端…', sub: p ? p.label : '', p: pct(p) }; }
     const n = unsynced(c), ratio = c && c.total ? Math.round(c.synced / c.total * 100) : 100;
@@ -3556,7 +3646,7 @@ const SyncUI = (() => {
         <label class="switch"><input type="checkbox" id="sd-auto" ${st.auto ? 'checked' : ''}>自动同步${st.auto && st.nextAt && !st.running ? `<span class="hint">（${secs(st.nextAt)} 秒后）</span>` : ''}</label>
         <div class="hint">打开听课本时、每 30 秒、改完东西 2 秒后、切到后台时都会自动同步；断网恢复后马上补上，出错会自己重试；个别条目失败只跳过它，其余照常同步。</div>
         <div class="row" style="margin-top:4px"><button class="btn small primary" id="sd-now" ${st.running ? 'disabled' : ''}>${st.running ? '同步中…' : '立即同步'}</button><button class="btn small ghost" id="sd-set">云服务设置</button></div>`
-        : `<div class="hint">${esc(x.sub)}</div><div class="row"><button class="btn small primary" id="sd-login">登录云服务</button></div>`}
+        : `<div class="hint">${esc(x.sub)}</div><div class="row"><button class="btn small primary" id="sd-login">${st.expired ? '重新登录' : '登录云服务'}</button></div>`}
       </section>
       <section class="sd-card">
         <div class="row" style="justify-content:space-between"><b>Moodle 课件导入</b>${M && !M.finished ? '<span class="pill">导入中</span>' : ''}</div>
@@ -3588,6 +3678,20 @@ const SyncUI = (() => {
 })();
 
 /* ---------- 启动 ---------- */
+// 拖文件时松手落在导入框外面：浏览器默认会直接打开那份文件，把整个听课本页面换掉（正在导入 / 生成 / 录音的全断）。这里全局兜住
+(() => {
+  const hasFiles = e => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');   // 只管拖文件；拖文字进输入框不受影响
+  window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('drop', e => {
+    if (!hasFiles(e) || e.defaultPrevented) return;   // 导入框自己已经接住的不重复处理
+    e.preventDefault();
+    const m = location.hash.match(/^#course-([^~]+)/);
+    const c = m && State.courses.find(x => x.id === m[1]);
+    const list = [...e.dataTransfer.files];
+    if (c && list.length) importFiles(c, list);   // 正在某门课的页面上：就当是拖进了导入框
+    else toast('要导入课件：先打开那门课，再把文件拖进去', 4000);
+  });
+})();
 window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefault(); e.returnValue = '正在录音，离开会停止录音'; } });
 (async () => {
   if (!window.indexedDB) { view.innerHTML = '<div class="empty"><strong>这个浏览器不能保存数据</strong>请用 Safari 或 Chrome 打开，不要用无痕模式。</div>'; return; }

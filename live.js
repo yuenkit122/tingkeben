@@ -475,7 +475,11 @@ class LiveSession {
     // 切走再回来：屏幕常亮会被系统收回，音频也可能被暂停，回来时都补上（iPad 上最常见）
     // 切到后台 / 页面要关掉时：还有没存的转写（等着 1.5 秒后存的那次）就马上存，免得被系统挂起或关窗时丢掉最后几句
     this._flush = () => {
-      if (this.stopped || this.closed || !this.saveTimer) return;
+      if (this.stopped || this.closed) return;
+      // 音频平时攒够 60 秒才存一次；切后台 / 关页面时把还没存的这一小段也马上存掉（不管有没有待存的文字），
+      // 不然页面被系统回收或刷新后最后不到一分钟的声音就丢了，之后「接着录」回放位置也会整体对不上
+      this.flushAudio();   // 里面自己接住了出错，不会抛出来
+      if (!this.saveTimer) return;
       clearTimeout(this.saveTimer); this.saveTimer = null;
       this.save().catch(() => {});   // 尽力而为；真存不进去，下一次定时存盘会照常提示
     };

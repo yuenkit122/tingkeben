@@ -99,11 +99,15 @@ self.addEventListener('fetch', e => {
     return;
   }
 
+  // 别的网站的请求只接管上面 CDN 列表里那几个库，其余（云同步、AI 接口等）一律不碰、让浏览器直接联网。
+  // 以前所有跨站 GET 都会被存进缓存并且先返回旧的：云同步第二次下载同一条笔记拿到的是上一次的旧内容。
+  const same = u.origin === self.location.origin;
+  if (!same && !CDN.includes(u.href)) return;
+
   // 其它资源：同源的先联网（保证代码永远是新的），断网才用缓存；
   // 外部 CDN 的版本号是写死的，直接用缓存，省流量也快。
   e.respondWith((async () => {
     const c = await caches.open(CACHE);
-    const same = u.origin === self.location.origin;
     // 脚本 / 样式拿不到时回一个错误，别把「现在没有网络」那页 HTML 当成 JS 交出去
     const miss = () => (req.destination === 'script' || req.destination === 'style') ? new Response('', { status: 504, statusText: 'offline' }) : offlinePage();
     if (same) {

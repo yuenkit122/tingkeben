@@ -10,6 +10,11 @@ const Sync = (() => {
   // 同步进行中还在打字，传上去的版本时间会晚于 syncAt；下一轮看到云端时间 > syncAt，
   // 不能就当成「另一台设备改过」，否则每次边写边同步都会冒出一份假的冲突副本。
   const SEEN = 'tingkeben.syncSeen';
+  // 云端登录过期（满 180 天，或主人改了密码）时记一笔：登录信息被清掉后，界面单看「没登录」分不出
+  // 「从来没开过云同步」和「本来开着、过期后悄悄停了」。重新登录成功或主动退出时清掉
+  const EXPIRED = 'tingkeben.cloudExpired';
+  const expired = () => { try { return localStorage.getItem(EXPIRED) === '1'; } catch (e) { return false; } };
+  const EXPIRED_MSG = '云端登录过期了，到「设置 → 云服务」重新输入密码';
   // 上一轮「该存冲突副本、却没存成」（下载云端那份或存副本时失败）的记录 → 当时云端的版本时间。
   // 这一轮结束 syncAt 就变成本轮开始时间，那边的版本时间早于它，下一轮按时间已经认不出是冲突，
   // 会直接上传把那边的改动盖掉；所以单独记下，云端还是那个版本就继续按冲突处理，直到副本存下来
@@ -76,16 +81,23 @@ const Sync = (() => {
       let r;
       const headers = { Authorization: 'Bearer ' + c.token };
       const ct = opts.headers && (opts.headers['content-type'] || opts.headers['Content-Type']); if (ct) headers['Content-Type'] = ct;
-      try { r = await fetch(c.url + '/r2/' + key.split('/').map(encodeURIComponent).join('/'), { method, headers, body: opts.body == null ? undefined : opts.body, signal }); }
+      try { r = await fetch(c.url + '/r2/' + key.split('/').map(encodeURIComponent).join('/'), { method, headers, body: opts.body == null ? undefined : opts.body, signal, cache: 'no-store' }); }   // no-store：同步的内容每次都要拿云端最新的，不许用浏览器 / 离线缓存里的旧的
       catch (e) { if (e && e.name === 'AbortError') throw e; throw new Error('连不上听课本云服务，检查网络。'); }
       if (r.status === 404 && opts.allow404) return null;
-      if (r.status === 401) { Settings.save({ cloudToken: '' }); emit(); throw new Error('云端登录过期了，到「设置 → 云服务」重新输入密码'); }
+      if (r.status === 401) {
+        // 记下「登录过期」并马上提醒一次：自动同步平时不弹提示，不说的话用户会以为两台设备还在同步
+        const first = !expired();
+        try { localStorage.setItem(EXPIRED, '1'); } catch (e) {}
+        Settings.save({ cloudToken: '' }); lastErr = EXPIRED_MSG; emit();
+        if (first && typeof toast === 'function') toast('云端登录过期了，两台设备暂时不会同步。到「设置 → 云服务」重新输入密码', 9000);
+        throw new Error(EXPIRED_MSG);
+      }
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error('云服务出错：' + (j.error || r.status)); }
       return r;
     }
     const s = await signed(method, key, opts);
     let r;
-    try { r = await fetch(s.url, { method, headers: s.headers, body: opts.body == null ? undefined : opts.body, signal }); }
+    try { r = await fetch(s.url, { method, headers: s.headers, body: opts.body == null ? undefined : opts.body, signal, cache: 'no-store' }); }
     catch (e) { if (e && e.name === 'AbortError') throw e; throw new Error('连不上 R2。最常见的原因是存储桶的 CORS 没设好（看设置里的第 4 步），或者 Account ID 填错了。'); }
     if (r.status === 404 && opts.allow404) return null;
     if (!r.ok) {
@@ -105,8 +117,33 @@ const Sync = (() => {
      两边都在上次同步之后改过同一条记录时，原来的规则是「谁的 updatedAt 大谁活」——另一边的
      改动就无声无息地没了。用户会觉得「我的笔记在两台设备之间消失」。现在改成：照旧采用较新
      的那份，但把被顶掉的那份存成一条「（冲突副本）」，由用户自己决定要不要合并。
-     只对 课程/笔记/录音转写 做；课件是从 Moodle 重新导入的，复制一份反而添乱。 */
-  const CONFLICT_OK = ['courses', 'notes', 'sessions'];
+     只对 笔记/录音转写 做；课件是从 Moodle 重新导入的，复制一份反而添乱。
+     课程不存副本，改成合并生词（见下面 mergeCourseWords）：以前两台设备各背了几个词，
+     课程列表里就多出一门空的「XX（冲突副本）」，里面的生词进度也没办法合并回去。 */
+  const CONFLICT_OK = ['notes', 'sessions'];
+  /* 课程两边都改过时：整条照旧用较新的那份，但生词进度（vocab）和生词本（vocabExtra）按每个词合并——
+     只有一边有的词补进来，两边都有的取较新的那份（先比改动时间 at，再比背过的次数 seen、下次复习时间 due）。
+     直接改 base，有变化返回 true。 */
+  const wordNewer = (a, b) => {
+    if ((a.at || 0) !== (b.at || 0)) return (b.at || 0) > (a.at || 0);
+    if ((a.seen || 0) !== (b.seen || 0)) return (b.seen || 0) > (a.seen || 0);
+    return (b.due || 0) > (a.due || 0);
+  };
+  function mergeCourseWords(base, other) {
+    let changed = false;
+    for (const f of ['vocab', 'vocabExtra']) {
+      const o = other && other[f];
+      if (!o || typeof o !== 'object') continue;
+      const m = Object.assign({}, base[f] || {});
+      let ch = false;
+      for (const [k, v] of Object.entries(o)) {
+        if (!v || typeof v !== 'object') continue;
+        if (!m[k] || wordNewer(m[k], v)) { m[k] = v; ch = true; }
+      }
+      if (ch) { base[f] = m; changed = true; }
+    }
+    return changed;
+  }
   const stable = v => Array.isArray(v) ? '[' + v.map(stable).join(',') + ']'
     : v && typeof v === 'object' ? '{' + Object.keys(v).sort().filter(k => k !== 'updatedAt' && k !== 'playAt').map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}'
     : JSON.stringify(v);
@@ -167,7 +204,7 @@ const Sync = (() => {
   const AUTO = 'tingkeben.autoSync';
   const auto = () => localStorage.getItem(AUTO) !== '0';
   function setAuto(on) { try { localStorage.setItem(AUTO, on ? '1' : '0'); } catch (e) {} if (on) schedule(1000); else { clearTimeout(timer); nextAt = 0; } emit(); }
-  const status = () => ({ ready: ready(), mode: mode(), running: !!running, at: Number(localStorage.getItem(LAST) || 0), err: lastErr, auto: auto(), nextAt, pending, counts, prog, lastResult, online: navigator.onLine !== false });
+  const status = () => ({ ready: ready(), mode: mode(), running: !!running, at: Number(localStorage.getItem(LAST) || 0), err: lastErr, expired: !ready() && expired(), auto: auto(), nextAt, pending, counts, prog, lastResult, online: navigator.onLine !== false });
   const emit = () => listeners.forEach(fn => { try { fn(status()); } catch (e) {} });
 
   /* 每类数据：一共几条、已同步几条、没同步几条（要上传 / 要下载）
@@ -286,7 +323,7 @@ const Sync = (() => {
             // 已知漏判：拿「云端时间 > 本机上次同步开始时间」判断有个窗口——另一台设备在本机上一轮开始前改了、
             // 却在本机读完索引之后才写进索引；或者两台设备时钟差得多。这种情况仍会直接覆盖、不留副本。
             // 要彻底解决得按每条记住「本机上次确认过的云端版本」，改动大，先不做
-            const conflict = CONFLICT_OK.includes(store) && !!rm && !rm.d && ((rm.u > lastSync && stamp(r) > lastSync && seen[key] !== rm.u) || carry[key] === rm.u);
+            const conflict = (CONFLICT_OK.includes(store) || store === 'courses') && !!rm && !rm.d && ((rm.u > lastSync && stamp(r) > lastSync && seen[key] !== rm.u) || carry[key] === rm.u);
             ops.push({ kind: 'up', store, key, r, rm, conflict });
             if (needBlob) ops.push({ kind: 'blob', store, key, r, bytes: r.size || 0 });
           }
@@ -316,6 +353,12 @@ const Sync = (() => {
               // 先把另一台设备的那份拿下来存成冲突副本（和下载时的副本同一套写法），再覆盖云端。
               // 下载或存副本失败就直接抛错：这条这次不传（记进 failed，下次重试），不能白白把那边的改动盖掉
               const cur = await getJSON(`tingkeben/db/${o.key}.json`);
+              if (cur && o.store === 'courses') {
+                // 课程不存副本：把云端那份的生词合并进本机最新的这条（用 DB.patch 读最新的，同步期间背的词不会丢），再传合并后的
+                const got = await DB.patch('courses', o.r.id, loc => { if (!mergeCourseWords(loc, cur)) return false; loc.updatedAt = Date.now(); }, { fromSync: true });
+                if (!got) { tick(`跳过课程（本机刚删掉）· ${nameOf(o.store, o.r)}`); return; }
+                o.r = got;
+              } else
               if (cur) { const dup = conflictCopy(o.store, cur, o.r); if (dup) await DB.put(o.store, dup); }
               o.copied = true; // 副本已存（或云端那份不用存）：之后上传再失败，下一轮也不用再带着冲突标记
               see(o.key, o.rm.u); // 副本已经存了；就算下面上传失败，下一轮也别为同一个版本再存一份
@@ -363,6 +406,12 @@ const Sync = (() => {
                 r.hasBlob = true;   // 和 db.js 迁移时一样标上；这样下次同步还会把它补传到云端
               }
             }
+            // 课程：采用云端这份之前，先把本机的生词合并进去（不存冲突副本）。合并后和云端不一样了，
+            // 就记成刚改过，下一轮会把合并结果传上去，另一台设备也能拿到
+            if (o.store === 'courses' && o.loc) {
+              const mine = (await DB.get('courses', o.loc.id)) || o.loc;   // 读最新的：同步这几秒里可能又背了词
+              if (mergeCourseWords(r, mine)) { r.updatedAt = Date.now(); dirtyAt = Date.now(); }
+            }
             {
               // 两边都动过同一条：先把本机这份另存为冲突副本，再采用云端的
               // （本机这份正好是这台设备上一轮自己同步的版本 = 之后没改过，就不算冲突）
@@ -390,13 +439,25 @@ const Sync = (() => {
           }
         }
 
+        // 检查点：每传完 20 件、或者隔了 30 秒，就把云端索引先写一次（同一时间只写一份，不和结尾那次抢）。
+        // 以前索引只在整轮全部做完才写：第一次上传几百份课件，中途关掉或切后台，下次又从头全部重传
+        let ckN = 0, ckAt = Date.now(), ckBusy = null;
+        const checkpoint = () => {
+          if (ckBusy || !ckN || (ckN < 20 && Date.now() - ckAt < 30000)) return;
+          ckN = 0; ckAt = Date.now();
+          ckBusy = (async () => {
+            try { await putJSON('tingkeben/index.json', Object.assign({}, remote, { items: await mergeIndex(items), at: Date.now() })); }
+            catch (e) { /* 检查点没写成不要紧，结尾还会写 */ }
+            finally { ckBusy = null; }
+          })();
+        };
         const LIMIT = 6;
         const queue = ops.slice();
         let qi = 0;
         await Promise.all(Array.from({ length: Math.min(LIMIT, queue.length) }, async () => {
           while (qi < queue.length) {
             const o = queue[qi++];
-            try { await doOp(o); }
+            try { await doOp(o); if (o.kind !== 'down' && o.kind !== 'delLocal') ckN++; checkpoint(); }
             catch (e) {
               // 冲突副本还没存成就失败了：记下云端那个版本，下一轮继续按冲突处理，不能让它被直接覆盖
               if (o.kind === 'up' && o.conflict && !o.copied) carryNext[o.key] = o.rm.u;
@@ -417,6 +478,7 @@ const Sync = (() => {
 
         // 写索引前重新读一次云端再合并：两台设备同时同步时不互相覆盖
         let nextItems = items;
+        if (ckBusy) await ckBusy;   // 等还在写的检查点写完，再写最后这一次
         if (ops.length) {
           nextItems = await mergeIndex(items);
           for (const [k, v] of Object.entries(nextItems)) if (v.d && Date.now() - (v.u || 0) > TOMB_TTL) delete nextItems[k];
@@ -447,7 +509,7 @@ const Sync = (() => {
         return { up, down, del, failed: failed.length };
       } catch (e) {
         lastErr = e.message;
-        if (!silent) toast(e.message, 7000);
+        if (!silent && !/登录过期/.test(e.message)) toast(e.message, 7000);   // 登录过期的提示在收到 401 的地方已经弹过了，不重复弹
         // 出错自动重试：30 秒、1 分钟、2 分钟、5 分钟…
         if (auto() && !/登录过期/.test(e.message)) { const wait = [30, 60, 120, 300, 600][Math.min(retryN++, 4)] * 1000; clearTimeout(timer); nextAt = Date.now() + wait; timer = setTimeout(() => { nextAt = 0; syncNow({ silent: true, auto: true }); }, wait); }
         throw e;
@@ -518,6 +580,7 @@ const Sync = (() => {
     const old = Settings.load();
     if (old.cloudUrl && (old.cloudUrl !== url || (old.cloudUser || '') !== (j.name || ''))) { localStorage.removeItem(LAST); remoteItems = null; }   // 上一个账号的云端索引也不能拿来数
     Settings.save({ cloudUrl: url, cloudToken: j.token, cloudUser: j.name || '', cloudRole: j.role || '' });
+    try { localStorage.removeItem(EXPIRED); } catch (e) {} if (/登录过期/.test(lastErr)) lastErr = '';   // 重新登录成功：「登录过期」的记号清掉
     // 云端有保管的 key 就拿下来；没有就把本机的存上去
     const v = await getJSON('tingkeben/vault.json');
     if (v && v.settings) { const patch = {}; VAULT_KEYS.forEach(k => { if (v.settings[k] !== undefined && v.settings[k] !== '') patch[k] = v.settings[k]; }); vaultMute = true; Settings.save(patch); vaultMute = false; }
@@ -529,7 +592,7 @@ const Sync = (() => {
   async function api(path, method = 'GET', body) {
     const c = cloud(); if (!c) throw new Error('还没登录云服务');
     let r;
-    try { r = await fetch(c.url + path, { method, headers: Object.assign({ Authorization: 'Bearer ' + c.token }, body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined }); }
+    try { r = await fetch(c.url + path, { method, headers: Object.assign({ Authorization: 'Bearer ' + c.token }, body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined, cache: 'no-store' }); }   // no-store：用量、账号这些也要最新的
     catch (e) { throw new Error('连不上听课本云服务，检查网络。'); }
     const j = await r.json().catch(() => ({}));
     if (r.status === 404) throw new Error('这个云服务还是旧版，没有这个功能（按「云服务说明」升级 Worker 就有了）');
@@ -542,6 +605,7 @@ const Sync = (() => {
   function logout(clearKeys) {
     const patch = { cloudToken: '', cloudRole: '' };
     if (clearKeys) VAULT_KEYS.forEach(k => { if (/Key$/.test(k)) patch[k] = ''; });
+    try { localStorage.removeItem(EXPIRED); } catch (e) {} if (/登录过期/.test(lastErr)) lastErr = '';   // 自己点的退出，不算「过期」
     Settings.save(patch); started = false; remoteItems = null; emit();   // 退出后云端索引作废，下次登录（可能换了账号）重新拿
   }
   let vaultMute = false, vaultTimer = null;
