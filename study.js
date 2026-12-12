@@ -3487,7 +3487,7 @@ async function mockExamModal(course) {
   const wOf = id => (cfg.weights || {})[id] ?? 1;
   const minW = Math.min(...notes.map(n => weeks[n.id] || 99)), maxW = Math.max(...notes.map(n => weeks[n.id] || 0));
   const draftKey = 'paper:exam:' + course.id, draft = await Learn.paperDraft(draftKey);
-  const examOpts = meta => ({ title: '模拟考试', meta, draftKey, onWrong: q => Learn.wrongHit(q.noteId, q.qi, false), onRight: q => Learn.wrongHit(q.noteId, q.qi, true) });
+  const examOpts = meta => ({ title: '模拟考试', meta, draftKey });
   modal(`<h2>模拟考试 · 按权重组卷</h2>
     ${draft ? `<div class="card pad row" style="margin-bottom:10px"><span class="grow">上次的卷子做到一半：已答 ${draft.ans.filter(a => a !== null).length} / ${draft.qs.length}${draft.left != null ? `，还剩 ${fmtTime(draft.left / 1000)}` : ''}</span><button class="btn primary" id="me-resume">接着做</button></div>` : ''}
     <p class="hint" style="margin:0">真考试里各 topic 占分不一样。给每份笔记填一个权重（1 = 正常，2 = 考得多，0 = 不考），题目按权重分，不是平均抽。</p>
@@ -3534,7 +3534,7 @@ async function noteSessions(note) {
 }
 /* 笔记和录音的关联只从这两个函数写：sessionIds 是全部，sessionId（老字段）= 时间最晚的一段。
    以前有 5 处各写各的，有的只写 sessionId：再挂下一段时，前一段就从笔记上掉了。 */
-async function setNoteSessions(note, ids) {
+async function setNoteSessions(note, ids, { creating = false, generating = false, append = false } = {}) {
   const uniq = [...new Set(ids.filter(Boolean))];
   const found = await Promise.all(uniq.map(id => DB.get('sessions', id).catch(() => null)));
   const list = found.filter(Boolean).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
@@ -3542,10 +3542,23 @@ async function setNoteSessions(note, ids) {
   const pending = uniq.filter((id, i) => !found[i]);
   note.sessionIds = pending.concat(list.map(x => x.id));
   note.sessionId = list.length ? list[list.length - 1].id : pending[pending.length - 1] || '';
-  await DB.put('notes', note);
+  if (creating) await DB.put('notes', note);
+  else {
+    const saved = await DB.patch('notes',note.id,cur => {
+      if (generating) {
+        if (cur.markdown) pinAiFiles(cur);
+        for (const key of ['title','sourceFileIds','style','extra','status','error']) cur[key] = note[key];
+      }
+      // 录音在后台结束时，别用之前打开的整份笔记覆盖后来写的内容。
+      cur.sessionIds = append ? [...new Set([...noteSessionIds(cur), ...note.sessionIds])] : note.sessionIds;
+      cur.sessionId = note.sessionId;
+    });
+    if (!saved) throw Error('笔记已移除，无法关联录音');
+    note.sessionIds = saved.sessionIds;
+  }
   return note;
 }
-async function linkSession(note, sid) { return setNoteSessions(note, noteSessionIds(note).concat(sid)); }
+async function linkSession(note, sid) { return setNoteSessions(note, noteSessionIds(note).concat(sid), { append:true }); }
 /* 删一段录音：音频、转写一起删，并从挂着它的笔记上摘掉（以前不摘，笔记一直以为自己「含课堂录音」） */
 async function deleteSession(id) {
   if (State.live?.record?.id === id) { toast('正在录音，请先停止录音'); return false; }
@@ -4006,8 +4019,8 @@ const Learn = (() => {
       const tps = (j.topics || []).map(x => ({ t: Math.max(0, Number(x.t) || 0), title: String(x.title || '').trim() }))
         .filter(x => x.title).sort((a, b) => a.t - b.t).slice(0, maxN);
       if (tps.length < 2) throw new Error('没能切出话题，再点一次');
+      if (!await DB.patch('sessions', session.id, cur => { cur.topics = tps; })) throw new Error('录音已移除');
       session.topics = tps;
-      await DB.put('sessions', session);
       return tps;
     } finally { job.done(); }
   }
@@ -4064,21 +4077,33 @@ const Learn = (() => {
     }
     return out.sort((a, b) => b.n2 - a.n2);
   }
-  /* 答完一题就写库：答对累计两次自动出本，答错就进本 */
-  async function wrongHit(noteId, qi, good) {
-    const note = await DB.get('notes', noteId); if (!note) return;
-    if (good) {
-      const w = (note.wrong || []).find(x => x.qi === qi);
-      if (w) { w.ok = (w.ok || 0) + 1; if (w.ok >= 2) note.wrong = note.wrong.filter(x => x !== w); }
-    } else wrongAdd(note, qi);
-    await DB.put('notes', note);
-  }
-  async function wrongResolve(noteId, qi, good) {
-    const note = await DB.get('notes', noteId); if (!note) return;
-    const w = (note.wrong || []).find(x => x.qi === qi); if (!w) return;
-    if (good) w.ok = (w.ok || 0) + 1; else w.ok = 0;
-    if (w.ok >= 2) note.wrong = note.wrong.filter(x => x.qi !== qi); // 连对两次就出本
-    await DB.put('notes', note);
+  // 一份笔记只开一次读写事务。旧试卷可能来自重新出题前，题干和答案要能对上。
+  function savePaper(qs, ans, reviewOnly) {
+    const groups = new Map();
+    qs.forEach((q, i) => {
+      if (!q.noteId || q.qi == null) return;
+      if (!groups.has(q.noteId)) groups.set(q.noteId, []);
+      groups.get(q.noteId).push(i);
+    });
+    return Promise.all([...groups].map(([id, indices]) => DB.patch('notes', id, note => {
+      let changed = false;
+      for (const i of indices) {
+        const q = qs[i], current = note.study?.quiz?.[q.qi];
+        if (!current || current.q !== q.q || current.answer !== q.answer ||
+            JSON.stringify(current.options) !== JSON.stringify(q.options)) continue;
+        const hit = (note.wrong || []).find(w => w.qi === q.qi && w.q === q.q);
+        if (ans[i] === q.answer) {
+          if (!hit) continue;
+          hit.ok = (hit.ok || 0) + 1;
+          if (hit.ok >= 2) note.wrong = note.wrong.filter(w => w !== hit);
+        } else if (reviewOnly) {
+          if (!hit) continue;
+          hit.ok = 0;
+        } else wrongAdd(note, q.qi);
+        changed = true;
+      }
+      return changed;
+    })));
   }
 
   /* ==================== 8. 加权模考 ==================== */
@@ -4134,49 +4159,103 @@ const Learn = (() => {
     const key = opts.draftKey, was = opts.resume;
     const ans = was ? was.ans.slice() : new Array(qs.length).fill(null), L = 'ABCDEF';
     const end = minutes ? Date.now() + (was && was.left != null ? was.left : minutes * 60e3) : 0;
-    let savedAt = 0;
+    let savedAt = 0, warned = false;
     const keep = () => {
       if (!key || ans.every(a => a === null)) return;
       savedAt = Date.now();
-      DB.putBlob(key, { qs, ans, minutes, left: end ? Math.max(0, end - Date.now()) : null, at: savedAt }).catch(() => {});
+      DB.putBlob(key, { qs, ans, minutes, left: end ? Math.max(0, end - Date.now()) : null, at: savedAt }).catch(() => {
+        if (!warned) toast('试卷进度没能保存，请先完成这次作答并检查设备空间', 6000);
+        warned = true;
+      });
     };
     if (key && !was) DB.delBlob(key).catch(() => {});
     const title = opts.title || '模拟考试';
-    const onWrong = opts.onWrong || (() => {});
-    const onRight = opts.onRight || (() => {});
-    view.innerHTML = `<div class="head"><div><h1>${esc(title)}${course ? ' · ' + esc(course.name) : ''}</h1><div class="meta">${qs.length} 题${minutes ? ` · 限时 ${minutes} 分钟` : ' · 不限时'}${opts.meta ? ' · ' + esc(opts.meta) : ''}</div></div>
-      <div class="row">${minutes ? '<span class="clock" id="ex-clock"></span>' : ''}<button class="btn primary" id="ex-submit">交卷</button></div></div>
-      <div class="exam">${qs.map((q, i) => `<div class="card pad quiz" data-i="${i}"><div class="qq">${i + 1}. ${esc(q.q)} ${q.noteTitle ? `<span class="hint">· ${esc(q.noteTitle)}</span>` : ''}</div><div class="opts">${q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${L[k]}</b><span>${esc(o)}</span></button>`).join('')}</div></div>`).join('')}</div>`;
-    $$('.exam .quiz').forEach(c => $$('.opt', c).forEach(b => {
-      if (ans[Number(c.dataset.i)] === Number(b.dataset.k)) b.classList.add('sel');
-      b.onclick = () => { ans[Number(c.dataset.i)] = Number(b.dataset.k); $$('.opt', c).forEach(x => x.classList.toggle('sel', x === b)); keep(); };
-    }));
+    view.innerHTML = `<div class="head"><div><h1>${esc(title)}${course ? ' · ' + esc(course.name) : ''}</h1><div class="meta">${qs.length} 题${minutes ? ` · 限时 ${minutes} 分钟` : ' · 不限时'}${opts.meta ? ' · ' + esc(opts.meta) : ''}</div></div></div>
+      <div class="card row paper-bar"><span class="grow hint" id="ex-progress" role="status"></span>
+        ${minutes ? `<span class="clock" id="ex-clock">${fmtTime((end - Date.now()) / 1000)}</span>` : ''}
+        <button class="btn small" id="ex-gap">找未答</button><button class="btn primary small" id="ex-submit">交卷</button></div>
+      <div class="exam">${qs.map((q, i) => `<div class="card pad quiz" data-i="${i}" role="group" aria-labelledby="ex-q-${i}"><div class="qq" id="ex-q-${i}">${i + 1}. ${esc(q.q)} ${q.noteTitle ? `<span class="hint">· ${esc(q.noteTitle)}</span>` : ''}</div><div class="opts">${q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${L[k]}</b><span>${esc(o)}</span></button>`).join('')}</div></div>`).join('')}</div>`;
+    const send = $('#ex-submit'), gap = $('#ex-gap'), progress = $('#ex-progress'), clock = $('#ex-clock');
+    const cards = $$('.exam .quiz', view);
+    let armed = false, lastGap = -1;
+    const update = () => {
+      armed = false;
+      send.textContent = '交卷';
+      const filled = ans.filter(a => a !== null).length;
+      progress.textContent = `已答 ${filled} / ${qs.length}`;
+      gap.hidden = filled === qs.length;
+    };
+    const jump = i => {
+      lastGap = i;
+      $('.opt', cards[i]).focus({ preventScroll: true });
+      cards[i].scrollIntoView({ block: 'start' });
+    };
+    gap.onclick = () => {
+      if (!ans.includes(null)) return;
+      const i = ans.findIndex((a, k) => a === null && k > lastGap);
+      jump(i < 0 ? ans.indexOf(null) : i);
+    };
+    cards.forEach((c, i) => {
+      const options = $$('.opt', c);
+      const select = () => options.forEach((b, k) => {
+        b.classList.toggle('sel', ans[i] === k);
+        b.setAttribute('aria-pressed', ans[i] === k);
+      });
+      select();
+      options.forEach((b, k) => b.onclick = () => {
+        if (ans[i] === k && !armed) return;
+        ans[i] = k;
+        select(); update(); keep();
+      });
+    });
+    update();
+    if (was && ans.includes(null)) jump(ans.indexOf(null));
+    else window.scrollTo(0, 0);
     let tick = null;
     const submit = () => {
       if (tick) clearInterval(tick);
+      if (!send.isConnected || send.disabled) return;
+      send.disabled = true;
+      const missed = qs.filter((q, i) => ans[i] !== q.answer);
+      savePaper(qs, ans, opts.reviewOnly).catch(() => toast('错题本没能完整保存，请检查设备空间', 6000));
       if (key) DB.delBlob(key).catch(() => {});
-      const score = qs.filter((q, i) => ans[i] === q.answer).length;
+      const score = qs.length - missed.length;
       const byNote = new Map();
       qs.forEach((q, i) => {
         const k = q.noteTitle || '其他';
         const b = byNote.get(k) || { n: 0, ok: 0 };
         b.n++; if (ans[i] === q.answer) b.ok++;
         byNote.set(k, b);
-        if (q.noteId && q.qi != null) (ans[i] === q.answer ? onRight : onWrong)(q);
       });
-      view.innerHTML = `<div class="head"><div><h1>成绩：${score} / ${qs.length}</h1><div class="meta">${Math.round(score / qs.length * 100)} 分 · 错题下面有解析${opts.back ? '' : ''}</div></div><div class="row">${Nav.crumb('review', '复习', 'btn')}</div></div>
+      view.innerHTML = `<div class="head"><div><h1>成绩：${score} / ${qs.length}</h1><div class="meta">${Math.round(score / qs.length * 100)} 分 · ${missed.length ? '错题和未答题可单独重练' : '全部答对'}</div></div><div class="row">${missed.length ? `<button class="btn primary" id="ex-retry">只练错题（${missed.length}）</button>` : ''}${Nav.crumb('review', '复习', 'btn')}</div></div>
         ${byNote.size > 1 ? `<div class="card pad"><b>按 topic 看</b><div class="mk-rows">${[...byNote.entries()].map(([k, b]) => `<div class="mk-row"><span class="grow">${esc(k)}</span><span class="sb-bar green mk-bar"><i style="width:${Math.round(b.ok / b.n * 100)}%"></i></span><span class="hint">${b.ok}/${b.n}</span></div>`).join('')}</div></div>` : ''}
         <div class="exam">${qs.map((q, i) => `<div class="card pad quiz"><div class="qq">${i + 1}. ${esc(q.q)}</div><div class="opts">${q.options.map((o, k) => `<div class="opt ${k === q.answer ? 'right' : k === ans[i] ? 'wrong' : ''}"><b>${L[k]}</b><span>${esc(o)}</span></div>`).join('')}</div>
           <div class="explain ${ans[i] === q.answer ? 'ok' : 'bad'}"><b>${ans[i] === q.answer ? '对' : ans[i] === null ? '没答' : '错'}</b> · ${esc(q.explain || '')} ${q.noteId ? `<a href="#note-${q.noteId}~points">（${esc(q.noteTitle)}）</a>` : ''}</div></div>`).join('')}</div>`;
+      // 只练本轮未答和答错的题，独立计分，不占用原模拟卷的续做草稿。
+      if (missed.length) $('#ex-retry').onclick = () => runPaper(course, missed, 0, { title: '错题重练', reviewOnly: true });
       window.scrollTo(0, 0);
     };
-    if (minutes) tick = setInterval(() => { const c = $('#ex-clock'); if (!c) { clearInterval(tick); return; } const left = Math.max(0, end - Date.now()); c.textContent = fmtTime(left / 1000); if (!left) submit(); else if (Date.now() - savedAt > 10000) keep(); }, 500);
-    $('#ex-submit').onclick = () => { const blank = ans.filter(a => a === null).length; if (blank && !$('#ex-submit').dataset.armed) { $('#ex-submit').dataset.armed = 1; $('#ex-submit').textContent = `还有 ${blank} 题没答，再点交卷`; return; } submit(); };
+    if (minutes) tick = setInterval(() => {
+      if (!clock.isConnected) { clearInterval(tick); return; }
+      const left = Math.max(0, end - Date.now());
+      clock.textContent = fmtTime(left / 1000);
+      if (!left) submit(); else if (Date.now() - savedAt > 10000) keep();
+    }, 500);
+    send.onclick = () => {
+      const blank = ans.filter(a => a === null).length;
+      if (blank && !armed) {
+        armed = true;
+        send.textContent = `剩 ${blank} 题未答，确认交卷`;
+        return;
+      }
+      submit();
+    };
   }
 
   const paperDraft = async key => {
     const d = await DB.getBlob(key).catch(() => null);
-    return d && Array.isArray(d.qs) && d.ans.some(a => a !== null) ? d : null;
+    return d && Array.isArray(d.qs) && Array.isArray(d.ans) && d.qs.length === d.ans.length &&
+      d.qs.every(q => q && Array.isArray(q.options) && q.options.length) && d.ans.some(a => a !== null) ? d : null;
   };
 
   return {
@@ -4186,7 +4265,7 @@ const Learn = (() => {
     gatherMarks, buildMarks,
     buildTopics,
     priority, week,
-    wrongAdd, wrongList, wrongResolve, wrongHit,
+    wrongAdd, wrongList,
     paperFor, pickWeighted, runPaper, paperDraft,
     packPrompt, DAY, weekStart,
   };

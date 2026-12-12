@@ -1,5 +1,42 @@
 /* 课程主页。仅从本机数据计算，不为首页发起 AI 请求。 */
 const DeskHome = (() => {
+  // 首页、开机修复和全局搜索共用内存摘要。不要缓存课件原文、画板、音频或整条笔记。
+  const cache = new Map();
+  const normalize = s => String(s || '').normalize('NFKC').toLowerCase();
+  const wordsOf = s => normalize(s).split(/\s+/).filter(Boolean);
+  const transcript = g => normalize([g.en, g.zh].filter(Boolean).join('\n'));
+  const summaries = {
+    files: ({id,courseId,status,name,moodleTitle,folder,phase,addedAt,prep,hasBlob,blob}) =>
+      ({id,courseId,status,name,moodleTitle,folder,phase,addedAt,prep:prep && {terms:prep.terms},hasBlob:!!(hasBlob || blob)}),
+    notes: ({id,courseId,title,createdAt,updatedAt,status,study,mastered,wrong,todo,sessionId,sessionIds,markdown,prevMarkdown}) =>
+      ({id,courseId,title,createdAt,updatedAt,status,mastered,wrong,todo,sessionId,sessionIds,markdown,prevMarkdown:!!prevMarkdown,
+        study:study && {points:(study.points || []).map(p => ({id:p.id})),quiz:(study.quiz || []).map(q => q && ({q:q.q}))}}),
+    sessions: ({id,courseId,title,startedAt,segments}) => ({id,courseId,title,startedAt,
+      lines:(segments || []).map(g => ({t:g.t,text:transcript(g)}))})
+  };
+  DB.onChange(store => store ? cache.delete(store) : cache.clear());
+  let expire;
+  function list(store) {
+    clearTimeout(expire);
+    expire = setTimeout(() => cache.clear(), 5 * 60 * 1000);
+    if (!cache.has(store)) {
+      const read = DB.all(store).then(rows => rows.map(summaries[store]));
+      cache.set(store, read);
+      read.catch(() => { if (cache.get(store) === read) cache.delete(store); });
+    }
+    return cache.get(store);
+  }
+
+  // 只记当前标签页最近打开的几项，不在云端保存浏览记录和搜索词。
+  const historyKey = 'tingkeben.recent';
+  function recentIds() {
+    try { const ids = JSON.parse(sessionStorage.getItem(historyKey) || '[]'); return Array.isArray(ids) ? ids : []; }
+    catch (e) { return []; }
+  }
+  function opened(type, id) {
+    const key = type + ':' + id;
+    try { sessionStorage.setItem(historyKey, JSON.stringify([key,...recentIds().filter(x => x !== key)].slice(0,8))); } catch (e) {}
+  }
   const paths = {
     search: '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>',
     plus: '<path d="M5 12h14M12 5v14"/>',
@@ -165,7 +202,7 @@ const DeskHome = (() => {
     const id = ++renderId, hash = location.hash, courses = State.courses;
     const date = new Date().toLocaleDateString('zh-CN', {month:'long',day:'numeric',weekday:'long'});
     const has = courses.length > 0;
-    const [files, notes, sessions] = has ? await Promise.all([DB.all('files'), DB.all('notes'),
+    const [files, notes, sessions] = has ? await Promise.all([list('files'), list('notes'),
       Promise.all(courses.map(c => DB.count('sessions', 'courseId', c.id)))]) : [[], [], []];
     if (id !== renderId || hash !== location.hash) return;
     const byCourse = new Map(courses.map(c => [c.id, []])), counts = new Map();
@@ -247,39 +284,79 @@ const DeskHome = (() => {
     }
   }
 
-  // 只有打开搜索时才读取录音标题；不将转写、文件、笔记内容发送出去。
+  // 只有打开搜索时才读取录音转写。按录音分组，每段给出匹配的句子和时间。
   function find(filter = '') {
     modal(`<header class="find-top"><h2>搜索学习资料</h2><button class="btn small ghost" data-close>关闭</button></header>
-      <label class="find-input">${icon('search')}<input type="search" aria-label="搜索关键词" placeholder="课程、课件名、笔记正文或录音标题" autocomplete="off" id="find-q"></label>
+      <label class="find-input">${icon('search')}<input type="search" aria-label="搜索关键词" placeholder="课程、课件名、笔记或课堂原话" autocomplete="off" id="find-q"></label>
       <div class="find-filters">${['','课程','课件','笔记','录音','待办'].map(t => `<button data-type="${t}">${t || '全部'}</button>`).join('')}</div>
-      <div class="hint" role="status" id="find-total">正在读取本机资料…</div><div id="find-results"></div>`, (box, close) => {
+      <div class="find-summary"><span class="hint" role="status" id="find-total">正在读取本机资料…</span><button type="button" id="find-clear" hidden>清除最近记录</button></div><div id="find-results"></div>`, (box, close) => {
       box.classList.add('finder');
       const q = $('#find-q',box), results = $('#find-results',box), count = $('#find-total',box);
       q.focus();
       const names = new Map(State.courses.map(c => [c.id, c.name]));
       let entries, limit = 40, timer, pendingKey;
-      const normalize = s => String(s || '').normalize('NFKC').toLowerCase();
+      const clear = $('#find-clear',box);
+      clear.onclick = () => { try { sessionStorage.removeItem(historyKey); } catch (e) {} paint(); q.focus(); };
       const entry = (type, name, item, url, body = '') => ({
         type, name, id: item.id, url, course: names.get(item.courseId) || '',
-        terms: normalize([name, names.get(item.courseId), body].join(' '))
+        title: normalize(name), terms: normalize([name, names.get(item.courseId)].join(' ')), body: type === '笔记' ? body : normalize(body),
+        lines: item.lines
       });
       function paint() {
-        const words = normalize(q.value).split(/\s+/).filter(Boolean);
+        const words = wordsOf(q.value);
         $$('[data-type]',box).forEach(b => b.setAttribute('aria-pressed', String(filter === b.dataset.type)));
         if (!entries || !q.isConnected) return;
-        const matches = entries.filter(x => (!filter || x.type === filter) && words.every(w => x.terms.includes(w)));
-        count.textContent = matches.length ? `找到 ${matches.length} 项` : '没有匹配的资料，试试其他关键词或分类。';
-        results.innerHTML = matches.slice(0,limit).map((x,i) => `<button class="found" data-result="${i}"><small>${x.type}</small>
-          <span><b>${esc(x.name)}</b>${x.course ? `<small>${esc(x.course)}</small>` : ''}</span>${icon('arrow')}</button>`).join('') +
-          (matches.length > limit ? '<button class="btn small" id="more-found">显示更多</button>' : '');
+        const recent = words.length ? [] : recentIds();
+        const matches = [];
+        for (const x of entries) {
+          if (filter && x.type !== filter) continue;
+          const order = recent.indexOf(x.type + ':' + x.id);
+          const rest = words.filter(w => !x.terms.includes(w));
+          if (!rest.length) {
+            const score = order >= 0 ? order - 10 : words.every(w => x.title.includes(w)) ? 0 : 1;
+            const line = words.length && x.lines?.find(g => words.every(w => g.text.includes(w)));
+            matches.push({x, score, line, query:line ? words.join(' ') : ''});
+          } else if (x.lines) {
+            const line = x.lines.find(g => rest.every(w => g.text.includes(w)));
+            if (line) matches.push({x, score:2, line, query:rest.join(' ')});
+          } else if (x.body) {
+            if (rest.every(w => x.body.includes(w))) matches.push({x, score:2, line:{text:x.body}, query:rest.join(' ')});
+          }
+        }
+        matches.sort((a,b) => a.score - b.score);
+        const recentCount = matches.filter(m => m.score < 0).length;
+        clear.hidden = !recentCount;
+        count.textContent = matches.length ? (recentCount ? '最近打开 · 当前标签页' : '找到 ' + matches.length + ' 项') : '没有匹配的资料，试试其他关键词或分类。';
+        results.innerHTML = matches.slice(0,limit).map(({x,line,query},i) => {
+          let excerpt = '';
+          if (line) {
+            const key = query.split(' ')[0], pos = line.text.indexOf(key);
+            const end = line.text.indexOf('\n',pos);
+            const a = Math.max(0,pos-25,line.text.lastIndexOf('\n',pos)+1);
+            const b = Math.min(pos+key.length+62,end < 0 ? line.text.length : end);
+            const snippet = (a && line.text[a-1] !== '\n' ? '…' : '') + esc(line.text.slice(a,pos)) + '<mark>' + esc(key) + '</mark>' +
+              esc(line.text.slice(pos+key.length,b)) + (b < line.text.length && line.text[b] !== '\n' ? '…' : '');
+            excerpt = '<small class="find-snippet">' + (line.t != null ? '<time>' + fmtTime(line.t) + '</time>' : '') + snippet + '</small>';
+          }
+          return (recentCount && i === recentCount ? '<div class="find-rest">其他资料</div>' : '') +
+            `<button class="found" data-result="${i}"><small>${x.type}</small>
+            <span><b>${esc(x.name)}</b>${x.course ? `<small>${esc(x.course)}</small>` : ''}${excerpt}</span>${icon('arrow')}</button>`;
+        }).join('') + (matches.length > limit ? '<button class="btn small" id="more-found">显示更多</button>' : '');
         results.onclick = async e => {
           if (e.target.closest('#more-found')) { limit += 40; paint(); return; }
           const b = e.target.closest('[data-result]');
           if (!b) return;
-          const x = matches[b.dataset.result];
+          const {x,query} = matches[b.dataset.result];
           if (x.url) {
             close();
-            if (x.type === '待办') {
+            if (x.type === '录音' && query) {
+              if (location.hash !== '#' + x.url) { Nav.setTab(x.url); await route(); }
+              const field = $('#s-search');
+              if (field && location.hash === '#' + x.url) {
+                field.value = query;
+                field.dispatchEvent(new Event('input'));
+              }
+            } else if (x.type === '待办') {
               const openTodo = () => { const section = $('.todo-card'); if (section) { section.open = true; section.scrollIntoView({block:'nearest'}); } };
               if (location.hash === '#' + x.url) openTodo();
               else { Nav.setTab(x.url); await route(); openTodo(); }
@@ -295,6 +372,13 @@ const DeskHome = (() => {
           else Nav.go('course-' + f.courseId);
         };
       }
+      results.onkeydown = e => {
+        if (e.isComposing || !['ArrowUp','ArrowDown'].includes(e.key)) return;
+        const rows = $$('button',results), i = rows.indexOf(e.target);
+        if (i < 0) return;
+        e.preventDefault();
+        (e.key === 'ArrowUp' ? rows[i-1] || q : rows[i+1] || rows[i]).focus();
+      };
       q.oninput = () => { results.scrollTop = 0; pendingKey = null; clearTimeout(timer); limit = 40; timer = setTimeout(paint, 80); };
       q.onkeydown = e => {
         if (e.isComposing) return;
@@ -308,12 +392,12 @@ const DeskHome = (() => {
       };
       $$('[data-type]',box).forEach(b => b.onclick = () => { pendingKey = null; filter = b.dataset.type; limit = 40; paint(); });
       paint();
-      Promise.all(['files','notes','sessions'].map(store => DB.all(store))).then(([files,notes,sessions]) => {
+      Promise.all(['files','notes','sessions'].map(list)).then(([files,notes,sessions]) => {
         if (!q.isConnected) return;
         entries = State.courses.map(c => entry('课程', c.name, c, 'course-' + c.id, c.code));
         const valid = x => names.has(x.courseId);
         for (const n of notes.filter(valid).sort((a,b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt))) {
-          entries.push(entry('笔记', n.title, n, 'note-' + n.id, n.markdown));
+          entries.push(entry('笔记', n.title, n, 'note-' + n.id, n.searchText ??= normalize(n.markdown)));
           for (const x of n.todo || []) if (!x.done) entries.push(entry('待办', x.t || n.title, n, 'note-' + n.id, n.title));
         }
         for (const f of files.filter(valid)) entries.push(entry('课件', f.name, f, '', f.moodleTitle));
@@ -331,5 +415,5 @@ const DeskHome = (() => {
     if (!$('#modal').hidden || !State.courses.length || e.target.closest('input,textarea,select,[contenteditable]')) return;
     e.preventDefault(); find();
   });
-  return { render, find, vocabulary, icon, book, title, color };
+  return { render, find, list, opened, wordsOf, transcript, vocabulary, icon, book, title, color };
 })();

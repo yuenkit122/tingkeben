@@ -224,6 +224,7 @@ document.addEventListener('click', e => {
 });
 
 async function route() {
+  SessionPlayer.close();
   const r = location.hash.slice(1) || 'home';
   Nav.track(r);
   view.dataset.page = r.split(/[-~]/)[0];
@@ -415,6 +416,7 @@ function diffModal(f, course) {
 async function openDocModal(fileId, mode) {
   const full = await DB.get('files', fileId); if (!full) return;
   const course = await DB.get('courses', full.courseId);
+  DeskHome.opened('课件', full.id);
   modal(`<div class="row"><h2 class="grow">${esc(full.name)}</h2><button class="btn small" data-close>关闭</button></div><div class="doc-modal" id="dv-host"></div>`, box => { box.classList.add('wide'); const h = $('#dv-host', box); h._mode = mode || 'orig'; mountDocViewer(h, full, { course }); });
 }
 function examCountdown(d) {
@@ -475,6 +477,7 @@ async function renderCourse(id, tab) {
       ? DB.byIndex(store, 'courseId', id) : DB.count(store, 'courseId', id).then(length => ({ length })))]);
   if (here !== location.hash || here.slice(1).split('~')[0] !== 'course-' + id) return;
   if (!course) { Nav.replace('home'); return; }
+  DeskHome.opened('课程',id);
   if (State.selectedCourse !== id) { State.selected = []; State.selectedCourse = id; }
   view.innerHTML = `
     <div>
@@ -1435,7 +1438,9 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId: sessionId || note.sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
   markLocalGen(note.id, true);   // 先记下来再写库：万一写完就崩，开机也知道这条是本机发起的
   // 这次用到的录音都记到笔记上（以前只记最后一段，问 AI 时前面几段读不到）；setNoteSessions 里会写库
-  await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)));
+  try {
+    await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)), { creating: !noteId, generating:true, append:true });
+  } catch (e) { markLocalGen(note.id,false); toast('未能开始生成。' + e.message,6000); return null; }
   const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
   // 进度条：连接 → 读课件思考 → 写笔记（按已写字数估算）
@@ -1825,6 +1830,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
   const course = await DB.get('courses', note.courseId);
   const files = (await Promise.all((note.sourceFileIds || []).map(f => DB.get('files', f)))).filter(Boolean);
   if (location.hash.slice(1).split('~')[0] !== 'note-' + id) return;
+  DeskHome.opened('笔记',id);
   const gen = State.gens.get(id);
   view.innerHTML = `
     <div class="noprint">
@@ -2461,6 +2467,8 @@ async function renderSession(id) {
   if (!s) { Nav.replace('home'); return; }
   const course = s.courseId ? await DB.get('courses', s.courseId) : null;
   if (location.hash.slice(1) !== 'session-' + id) return;
+  SessionPlayer.close();
+  DeskHome.opened('录音',id);
   s.segments = s.segments || []; s.highlights = s.highlights || [];
   const failed = s.segments.filter(g => g.status !== 'done').length;
   const view_ = Settings.load().captionView;
@@ -2469,31 +2477,40 @@ async function renderSession(id) {
       ${Nav.crumb(course ? 'course-' + course.id + '~sessions' : 'home', course ? course.name : '课程主页')}
       <div class="head" style="margin-top:6px">
         <div class="grow"><h1 id="s-title">${esc(s.title)}</h1><div class="meta">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${s.segments.length} 句${s.highlights.length ? ' · ' + s.highlights.length + ' 个标记' : ''}</div></div>
-        <div class="row">
-          ${course ? `<button class="btn primary" id="s-enhance" title="把这段录音和你画板上的手写一起整理进笔记">${ICON.spark}手写笔记 + 课堂录音优化笔记</button><button class="btn" id="s-merge" title="选一份已有笔记，把这节课老师讲的整理进去">并入已有笔记</button><button class="btn small" id="s-gen">整理成新笔记</button>` : ''}
-          <button class="btn small" id="s-rename">改名</button>
-          <button class="btn small" id="s-copy">复制全文</button>
-          ${s.hasAudio ? '<button class="btn small" id="s-audio">下载录音</button>' : ''}
+        <div class="row session-actions">
+          ${course ? `<button class="btn primary" id="s-enhance" title="把这段录音和手写内容一起整理进笔记">${ICON.spark}优化笔记</button>
+            <button class="btn" id="s-gen">整理成新笔记</button>` : ''}
           ${failed ? `<button class="btn small" id="s-fix">补翻 ${failed} 句</button>` : ''}
-          <button class="btn small ghost" id="s-del">删除</button>
+          <details class="more" id="s-more"><summary class="btn" aria-label="更多录音操作">更多</summary>
+            <div class="more-menu">
+              ${course ? '<button id="s-merge">并入已有笔记</button>' : ''}
+              <button id="s-rename">重命名录音</button>
+              <button id="s-copy">复制全文</button>
+              ${s.hasAudio ? '<button id="s-audio">下载录音</button>' : ''}
+              <hr><button class="danger-text" data-keep id="s-del">删除录音</button>
+            </div>
+          </details>
         </div>
       </div>
     </div>
     ${!course ? '<div class="banner"><div class="grow">这段录音没有归到课程里。要整理成笔记，先把它放进一门课。</div><select id="s-move" style="width:auto"><option value="">选择课程</option>' + State.courses.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('') + '</select></div>' : ''}
     ${(s.segments || []).length >= 12 ? `<div class="topics noprint">${(s.topics || []).length
       ? s.topics.map((t, i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('')
-      : `<button class="btn small" id="s-topics" title="按老师换话题的位置切段，每段一个标题">${ICON.spark}按话题分段（1 小时也能跳着听）</button>`}</div>` : ''}
+      : `<button class="btn small" id="s-topics" title="按老师换话题的位置切段，每段一个标题">${ICON.spark}按话题分段</button>`}</div>` : ''}
     ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
     ${(s.highlights || []).length ? `<div class="card pad marks-card">
       <div class="row" style="justify-content:space-between"><b>${ICON.star}标记重点 · ${s.highlights.length}</b><span class="hint">只回看你按过标记的时间点，不用从头听</span></div>
       <div class="mark-list">${s.highlights.map((h, i) => `<div class="mark-item"><button class="mark-time" data-hl="${i}" title="跳到这一句">${fmtTime(h.t)}</button><span class="grow mark-near">${esc((h.near || '').slice(0, 90) || '（这里没识别到文字）')}</span><button class="btn small ghost" data-hl-play="${i}">听 30 秒</button></div>`).join('')}</div>
     </div>` : ''}
     ${Object.keys(s.glossary || {}).length ? `<div class="card pad"><div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:8px">本节课术语</div><div class="chips">${Object.entries(s.glossary).map(([en, zh]) => `<button class="chip" data-q="${esc(en)}">${esc(en)} <span>${esc(zh)}</span></button>`).join('')}</div></div>` : ''}
-    <div class="row noprint">
-      <input type="text" id="s-search" class="grow" placeholder="搜索转写内容（英文或中文）" style="max-width:420px">
-      <span class="hint" id="s-found"></span>
-      <span class="grow"></span>
-      <select id="s-view" style="width:auto;min-height:40px"><option value="both">中英</option><option value="zh">只看中文</option><option value="en">只看英文</option></select>
+    <div class="session-filter noprint">
+      <div class="transcript-search">
+        <input type="search" id="s-search" aria-label="搜索转写内容" placeholder="搜索这节课的中英文转写">
+        <span class="hint" id="s-found" role="status"></span>
+        <button class="btn small" id="s-prev" aria-label="上一个结果" title="上一个结果 · Shift + Enter" hidden>↑</button>
+        <button class="btn small" id="s-next" aria-label="下一个结果" title="下一个结果 · Enter" hidden>↓</button>
+      </div>
+      <select id="s-view" aria-label="转写显示语言" style="width:auto;min-height:40px"><option value="both">中英</option><option value="zh">只看中文</option><option value="en">只看英文</option></select>
       <button class="btn small" id="s-editmode">修改转写</button>
     </div>
     <div class="card seg-list"><div class="captions" id="s-caps" style="max-height:none">${s.segments.map((g, i) => {
@@ -2505,9 +2522,10 @@ async function renderSession(id) {
       <button class="btn small primary" id="p-play" aria-label="播放">▶</button>
       <button class="btn small ghost" id="p-fwd" aria-label="前进 5 秒">5 ↻</button>
       <span class="clock" id="p-time" style="font-size:13px">0:00</span>
-      <input type="range" id="p-seek" min="0" max="${s.duration}" step="1" value="0" class="grow">
+      <input type="range" id="p-seek" aria-label="播放进度" min="0" max="${s.duration}" step="1" value="0" class="grow">
       <span class="clock" style="font-size:13px">${fmtTime(s.duration)}</span>
-      <button class="btn small" id="p-rate">1x</button>
+      <button class="btn small" id="p-rate" title="播放速度">1×</button>
+      <button class="btn small" id="p-follow" title="自动滚动到当前句">跟随中</button>
     </div>` : ''}`;
   const gen = $('#s-gen'); if (gen) gen.onclick = () => generateModal({ course, sessionId: s.id });
   // 按话题分段：有就跳转，没有就生成
@@ -2517,7 +2535,17 @@ async function renderSession(id) {
     jumpTo(t.t);
   });
   const tp = $('#s-topics');
-  if (tp) tp.onclick = async () => { try { await Learn.buildTopics(s, course); toast('分好段了'); renderSession(s.id); } catch (e) { toast(e.message, 6000); } };
+  if (tp) tp.onclick = async () => {
+    tp.disabled = true;
+    try {
+      const topics = await Learn.buildTopics(s,course);
+      if (!tp.isConnected) return;
+      const host = tp.parentElement;
+      host.innerHTML = topics.map((t,i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('');
+      $$('[data-topic]',host).forEach(b => b.onclick = () => jumpTo(topics[b.dataset.topic].t));
+      toast('分好段了');
+    } catch (e) { tp.disabled = false; toast(e.message,6000); }
+  };
   const todoBtn = $('#s-todo');
   if (todoBtn) todoBtn.onclick = async () => {
     todoBtn.disabled = true;
@@ -2556,7 +2584,11 @@ async function renderSession(id) {
       const around = s.segments.filter(g => g.t >= c.t - 60 && g.t <= c.t + 20).map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n') || c.near;
       try {
         c.explain = await AI.deepseekStream({ system: '你是耐心的商科助教，学生是英语不好的中国留学生。', user: AI.confusedPrompt({ courseName: course && course.name, around }), thinking: false, maxTokens: 1500, purpose: 'chat', onText: t => { ex.innerHTML = md(t); } });
-        await DB.put('sessions', s);
+        await DB.patch('sessions', id, cur => {
+          const item = cur.confused?.[Number(row.dataset.cf)];
+          if (!item || item.t !== c.t || item.near !== c.near) return false;
+          item.explain = c.explain;
+        });
       } catch (e) { ex.textContent = e.message; }
     };
   });
@@ -2566,113 +2598,157 @@ async function renderSession(id) {
   $('#s-view').value = view_; applyView(view_);
   $('#s-view').onchange = e => { Settings.save({ captionView: e.target.value }); applyView(e.target.value); };
 
-  // 搜索：高亮命中句子
-  const doSearch = q => {
-    q = q.trim().toLowerCase(); let n = 0, first = null;
-    $$('.cap', caps).forEach(el => {
-      const g = s.segments[el.dataset.i]; const hit = q && ((g.en || '').toLowerCase().includes(q) || (g.zh || '').includes(q));
-      el.classList.toggle('hit', !!hit); if (hit) { n++; first = first || el; }
-    });
-    $('#s-found').textContent = q ? `找到 ${n} 句` : '';
-    if (first) first.scrollIntoView({ block: 'center' });
+  const search = $('#s-search'), found = $('#s-found'), prev = $('#s-prev'), next = $('#s-next');
+  const rows = $$('.cap', caps), edit = $('#s-editmode');
+  let hits = [], cursor = -1, text = null;
+  const listen = document.createElement('button');
+  listen.id = 's-listen';
+  listen.textContent = '▶ 回听';
+  listen.setAttribute('aria-label','从命中句开始回听');
+  function focusHit(i) {
+    if (!hits.length) return;
+    hits[cursor]?.classList.remove('current-hit');
+    cursor = (i + hits.length) % hits.length;
+    const row = hits[cursor];
+    row.classList.add('current-hit');
+    if (s.hasAudio) $('.ts',row).append(listen);
+    found.textContent = (cursor + 1) + ' / ' + hits.length;
+    const rect = row.getBoundingClientRect();
+    const footer = $('#player') || $('#tabbar');
+    if (rect.top < 120 || rect.bottom > (footer?.getBoundingClientRect().top || innerHeight) - 12) {
+      row.scrollIntoView({ block:'center' });
+    }
+  }
+  function doSearch() {
+    const words = DeskHome.wordsOf(search.value);
+    for (const row of hits) row.classList.remove('hit','current-hit');
+    listen.remove(); hits = []; cursor = -1;
+    if (words.length) {
+      text ||= s.segments.map(DeskHome.transcript);
+      let useBoth = false;
+      const lang = $('#s-view').value;
+      text.forEach((line, i) => {
+        if (!words.every(w => line.includes(w))) return;
+        if (lang !== 'both' && !useBoth) {
+          const visible = DeskHome.transcript({[lang]:s.segments[i][lang]});
+          useBoth = !words.every(w => visible.includes(w));
+        }
+        rows[i].classList.add('hit'); hits.push(rows[i]);
+      });
+      // 搜英文、只看中文时仍能看到命中的内容，本次临时切换，不改全局偏好。
+      if (useBoth) { $('#s-view').value = 'both'; applyView('both'); }
+    }
+    prev.hidden = next.hidden = hits.length < 2;
+    found.textContent = words.length ? '无匹配' : '';
+    focusHit(0);
+  }
+  prev.onclick = () => focusHit(cursor - 1);
+  next.onclick = () => focusHit(cursor + 1);
+  search.addEventListener('input', doSearch);
+  search.onkeydown = e => {
+    if (e.isComposing || e.key !== 'Enter') return;
+    e.preventDefault(); focusHit(cursor + (e.shiftKey ? -1 : 1));
   };
-  $('#s-search').addEventListener('input', e => doSearch(e.target.value));
-  $$('.chip').forEach(c => c.onclick = () => { $('#s-search').value = c.dataset.q; doSearch(c.dataset.q); });
+  $$('.chip[data-q]').forEach(c => c.onclick = () => { search.value = c.dataset.q; search.dispatchEvent(new Event('input')); });
 
-  // 修改转写（像 Otter 的 Edit transcript）
+  // 只写用户改动过的句子。编辑过程中若其他设备改了同一句，保留输入供核对。
   let editing = false;
-  $('#s-editmode').onclick = async () => {
-    editing = !editing;
-    $$('.cap .zh, .cap .en', caps).forEach(el => { el.contentEditable = editing ? 'true' : 'false'; });
-    caps.classList.toggle('editing', editing);
-    $('#s-editmode').textContent = editing ? '保存修改' : '修改转写';
-    if (!editing) {
-      $$('.cap', caps).forEach(el => { const g = s.segments[el.dataset.i]; if (!g) return; const en = $('.en', el), zh = $('.zh', el); if (en) g.en = en.textContent.trim(); if (zh && g.status === 'done') g.zh = zh.textContent.trim(); });   // 只录英文时没有中文那一行：以前这里取不到就抛错，改的字根本没存上
-      await DB.put('sessions', s); toast('转写已保存');
-    } else toast('直接点文字修改，改完点「保存修改」');
+  const sameSegment = (a,b) => a && a.id === b.id && a.t === b.t && a.en === b.en;
+  function setEditing(on) {
+    editing = on;
+    $$('.cap .zh, .cap .en', caps).forEach(el => {
+      if (el.matches('.zh') && s.segments[el.closest('.cap').dataset.i].status !== 'done') return;
+      el.setAttribute('contenteditable', on ? 'plaintext-only' : 'false');
+      if (on && !el.isContentEditable) el.contentEditable = 'true';
+    });
+    caps.classList.toggle('editing',on);
+    edit.textContent = on ? '保存修改' : '修改转写';
+    for (const el of [$('#s-fix'),$('#s-topics'),$('#s-move')]) if (el) el.disabled = on;
+  }
+  edit.onclick = async () => {
+    if (!editing) { setEditing(true); toast('直接点文字修改，改完点「保存修改」'); return; }
+    const changes = [];
+    rows.forEach((row,i) => {
+      const g = s.segments[i], en = $('.en',row)?.textContent.trim() || '';
+      const zh = g.status === 'done' ? $('.zh',row)?.textContent.trim() : undefined;
+      const patch = {};
+      if (en !== (g.en || '')) patch.en = en;
+      if (zh != null && zh !== (g.zh || '')) patch.zh = zh;
+      if (Object.keys(patch).length) changes.push({i, g, patch});
+    });
+    if (!changes.length) { setEditing(false); return; }
+    edit.disabled = true;
+    try {
+      const saved = await DB.patch('sessions',id,cur => {
+        for (const {i,g,patch} of changes) {
+          const actual = cur.segments?.[i];
+          if (!sameSegment(actual,g) || ('zh' in patch && actual.zh !== g.zh)) throw Error('这句话刚在别处改过。请先复制你的修改，再重新打开核对');
+          Object.assign(actual,patch);
+        }
+      });
+      if (!saved) throw Error('录音已移除，请复制保存你的修改');
+      for (const {g,patch} of changes) Object.assign(g,patch);
+      setEditing(false); text = null;
+      if (caps.isConnected) { doSearch(); toast('转写已保存'); }
+    } catch (e) { toast('未能保存。' + e.message,7000); }
+    finally { edit.disabled = false; }
   };
 
   // 录音回放：点句子跳到那里，播放时高亮当前句（借鉴 Otter）
   const jumpTo = t => { let k = 0; s.segments.forEach((g, i) => { if (g.t <= t) k = i; }); const el = $(`.cap[data-i="${k}"]`, caps); if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash-hit'); setTimeout(() => el.classList.remove('flash-hit'), 1600); } return el; };
-  if (s.hasAudio) {
-    let audio = null, url = null, cur = -1, spanTimer = 0, savedAt = 0;
-    const POS_KEY = 'tingkeben.play.' + s.id;
-    const ensure = async () => {
-      if (audio) return audio;
-      const w = await sessionWav(s.id); if (!w) { toast('这段没有保存录音'); return null; }
-      url = URL.createObjectURL(w); audio = new Audio(url); audio.preload = 'auto';
-      // 离开这一页就停掉并释放（以前暂停着离开的话，整段录音一直占着内存）
-      const at = location.hash, a0 = audio, u0 = url;
-      const bye = () => { if (location.hash === at) return; removeEventListener('hashchange', bye); try { a0.pause(); a0.removeAttribute('src'); a0.load(); } catch (e) {} URL.revokeObjectURL(u0); };
-      addEventListener('hashchange', bye);
-      // 断点续听：上次听到哪，下次从哪接着听（借鉴 Otter；只存本机，不参与同步）
-      const resumeAt = Number(localStorage.getItem(POS_KEY) || 0);
-      if (resumeAt > 5 && (!s.duration || resumeAt < s.duration - 10)) {
-        audio.currentTime = resumeAt;
-        toast('从上次的 ' + fmtTime(resumeAt) + ' 接着听');
-      }
-      audio.ontimeupdate = () => {
-        if (!$('#p-time')) { audio.pause(); URL.revokeObjectURL(url); return; }
-        $('#p-time').textContent = fmtTime(audio.currentTime); $('#p-seek').value = Math.floor(audio.currentTime);
-        if (Date.now() - savedAt > 5000) { savedAt = Date.now(); try { localStorage.setItem(POS_KEY, String(Math.floor(audio.currentTime))); } catch (e) {} }
-        let i = -1; for (let k = 0; k < s.segments.length; k++) { if (s.segments[k].t - 1.5 <= audio.currentTime) i = k; else break; }
-        if (i !== cur) {
-          const old = $(`.cap[data-i="${cur}"]`, caps); old && old.classList.remove('playing');
-          const el = $(`.cap[data-i="${i}"]`, caps); if (el) { el.classList.add('playing'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
-          cur = i;
-        }
-      };
-      audio.onplay = () => { $('#p-play').textContent = '❚❚'; };
-      audio.onpause = () => { const b = $('#p-play'); if (b) b.textContent = '▶'; };
-      return audio;
-    };
-    // 标记回看：听那 30 秒就够，不拖着整段录音走
-    const playSpan = async (t, dur) => {
-      const a = await ensure(); if (!a) { jumpTo(t); return; }
-      a.currentTime = Math.max(0, t - 2); a.play();
-      clearTimeout(spanTimer);
-      spanTimer = setTimeout(() => { try { a.pause(); } catch (e) {} }, dur * 1000);
-    };
-    $$('[data-hl]').forEach(b => b.onclick = () => playSpan(s.highlights[Number(b.dataset.hl)].t, 8));
-    $$('[data-hl-play]').forEach(b => b.onclick = () => playSpan(s.highlights[Number(b.dataset.hlPlay)].t, 30));
-    $('#player').hidden = false;
-    $('#p-play').onclick = async () => { const a = await ensure(); if (a) a.paused ? a.play() : a.pause(); };
-    $('#p-back').onclick = async () => { const a = await ensure(); if (a) a.currentTime = Math.max(0, a.currentTime - 5); };
-    $('#p-fwd').onclick = async () => { const a = await ensure(); if (a) a.currentTime += 5; };
-    $('#p-seek').oninput = async e => { const a = await ensure(); if (a) a.currentTime = Number(e.target.value); };
-    const rates = [1, 1.25, 1.5, 2, 0.75];
-    $('#p-rate').onclick = async () => { const a = await ensure(); if (!a) return; const r = rates[(rates.indexOf(a.playbackRate) + 1) % rates.length]; a.playbackRate = r; $('#p-rate').textContent = r + 'x'; };
-    caps.addEventListener('click', async e => {
-      if (editing || e.target.closest('button')) return;
-      const el = e.target.closest('.cap'); if (!el) return;
-      const a = await ensure(); if (!a) return;
-      a.currentTime = Math.max(0, s.segments[el.dataset.i].t - 1.5); a.play();
-    });
-  }
+  if (s.hasAudio) SessionPlayer.bind(s, caps, jumpTo);
   // 这节没存录音时，标记也能跳：只跳文字，不给假播放器
   $$('[data-hl]').forEach(b => { if (!b.onclick) b.onclick = () => { jumpTo(s.highlights[Number(b.dataset.hl)].t); toast('这节没保存录音，已经跳到对应文字'); }; });
   $$('[data-hl-play]').forEach(b => { if (!b.onclick) b.onclick = () => { const t = s.highlights[Number(b.dataset.hlPlay)].t; jumpTo(t); toast('这节没保存录音，已经跳到 ' + fmtTime(t)); }; });
   $('#s-rename').onclick = () => modal(`<h2>改名</h2><input id="r-in" type="text" value="${esc(s.title)}"><div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="r-ok">保存</button></div>`, (box, close) => {
-    $('#r-ok', box).onclick = async () => { s.title = $('#r-in', box).value.trim() || s.title; await DB.put('sessions', s); close(); renderSession(id); };
+    $('#r-ok', box).onclick = async () => {
+      const title = $('#r-in', box).value.trim() || s.title;
+      if (!await DB.patch('sessions',id,cur => { cur.title = title; })) { toast('录音已移除'); return; }
+      s.title = title; close();
+      if (caps.isConnected) $('#s-title').textContent = title;
+    };
   });
   $('#s-copy').onclick = async () => { try { await navigator.clipboard.writeText(sessionTranscript(s)); toast('已复制'); } catch (e) { toast('复制失败'); } };
   const au = $('#s-audio'); if (au) au.onclick = async () => { const w = await sessionWav(s.id); if (!w) { toast('没有保存录音'); return; } download(w, s.title.replace(/[\\/:*?"<>|]/g, '_') + '.wav'); };
   const fx = $('#s-fix'); if (fx) fx.onclick = async () => {
-    fx.disabled = true; fx.textContent = '补翻中…';
-    const todo = s.segments.filter(g => g.status !== 'done');
-    for (let i = 0; i < todo.length; i += 6) {
-      const batch = todo.slice(i, i + 6);
-      try {
-        const r = await AI.translateBatch({ items: batch.map((g, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: s.glossary || {}, courseName: course?.name, vocab: [] });
-        const by = {}; (r.items || []).forEach(it => { by[String(it.id).replace(/[<>]/g, '')] = it; });
-        batch.forEach((g, j) => { const it = by['s' + j]; if (it) { g.zh = it.zh; g.important = !!it.important; g.status = 'done'; } });
-      } catch (e) { toast(e.message, 5000); break; }
-      await new Promise(r => setTimeout(r, Settings.load().translateGap || 6000));
+    if (fx.disabled) return;
+    fx.disabled = edit.disabled = true; fx.textContent = '补翻中…';
+    const todo = s.segments.map((g,i) => ({g,i})).filter(x => x.g.status !== 'done');
+    try {
+      for (let i = 0; i < todo.length; i += 6) {
+        const batch = todo.slice(i, i + 6);
+        const r = await AI.translateBatch({ items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: s.glossary || {}, courseName: course?.name, vocab: [] });
+        const by = new Map((r.items || []).map(it => [String(it.id).replace(/[<>]/g, ''), it]));
+        const saved = await DB.patch('sessions', id, cur => {
+          let changed = false;
+          batch.forEach(({g,i:k}, j) => {
+            const it = by.get('s' + j), actual = cur.segments?.[k];
+            if (!it?.zh || !sameSegment(actual,g) || actual.status === 'done') return;
+            Object.assign(actual,{zh:it.zh, important:!!it.important, status:'done'});
+            changed = true;
+          });
+          return changed;
+        });
+        if (!saved) return;
+        for (const {g,i:k} of batch) {
+          const actual = saved.segments?.[k];
+          if (!sameSegment(actual,g) || actual.status !== 'done') continue;
+          Object.assign(g,actual);
+          if (caps.isConnected) rows[k].innerHTML = capHTML(g);
+        }
+        text = null;
+        if (i+6 < todo.length) await new Promise(r => setTimeout(r,Settings.load().translateGap || 6000));
+      }
+    } catch (e) { toast(e.message,5000); }
+    finally {
+      fx.disabled = edit.disabled = false;
+      const left = s.segments.filter(g => g.status !== 'done').length;
+      fx.hidden = !left; fx.textContent = '补翻 ' + left + ' 句';
+      if (caps.isConnected && search.value) doSearch();
     }
-    await DB.put('sessions', s); renderSession(id);
   };
   confirmClick($('#s-del'), '确认删除', async () => { if (await deleteSession(s.id)) Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
-  const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; s.courseId = mv.value; await DB.put('sessions', s); toast('已放进课程'); renderSession(id); };
+  const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; if (await DB.patch('sessions', id, cur => { cur.courseId = mv.value; })) { toast('已放进课程'); renderSession(id); } };
 }
 
 /* ---------- 设置 ---------- */
@@ -3410,7 +3486,7 @@ async function renderWrong(courseId = '') {
     </div>`).join('')}</div>`
     : `<div class="empty"><strong>错题本是空的 👍</strong>去做一次测验，答错的题会自动进来。</div>`}`;
   const go = $('#wb-go');
-  const wbOpts = { title: '错题重刷', meta: '连对两次自动出本', draftKey, onWrong: q => Learn.wrongResolve(q.noteId, q.qi, false), onRight: q => Learn.wrongResolve(q.noteId, q.qi, true) };
+  const wbOpts = { title: '错题重刷', meta: '连对两次自动出本', draftKey, reviewOnly: true };
   if (go) go.onclick = () => Learn.runPaper(null, items.map(it => Object.assign({}, it.q, { noteId: it.noteId, noteTitle: it.noteTitle, qi: it.qi })), 0, wbOpts);
   const wr = $('#wb-resume'); if (wr) wr.onclick = () => Learn.runPaper(null, draft.qs, 0, Object.assign({}, wbOpts, { resume: draft }));
   $$('[data-drop]').forEach(b => b.onclick = async () => {
@@ -3643,7 +3719,7 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
   // 老版本留下的、发起它的设备崩了没再打开，或者别处用旧对象整条写回把 generating 又写了回去。
   // 只在本机改个显示（fromSync：不改修改时间、不上传），别的设备上真有更新的版本照样按时间同步下来盖掉它，不会冲掉谁
   try {
-    for (const n of await DB.all('notes')) {
+    for (const n of await DeskHome.list('notes')) {
       if (!n.markdown && n.prevMarkdown && !State.gens.has(n.id)) { await DB.patch('notes', n.id, c => { if (c.markdown || !c.prevMarkdown) return false; c.markdown = c.prevMarkdown; delete c.prevMarkdown; if (c.status === 'generating') { c.status = 'done'; c.error = ''; } }, { fromSync: true }); continue; }
       if (n.status !== 'generating' || State.gens.has(n.id) || Date.now() - (n.updatedAt || n.createdAt || 0) < 6 * 3600e3) continue;
       await DB.patch('notes', n.id, c => {
@@ -3675,7 +3751,7 @@ async function splashChecks() {
   const MIN = 60;
   const steps = [];
   const s = Settings.load();
-  const files = await DB.all('files').catch(() => []);
+  const files = await DeskHome.list('files').catch(() => []);
 
   steps.push(['本地数据库', async () => {
     const [c, n, ss] = await Promise.all(['courses','notes','sessions'].map(st => DB.count(st)));
@@ -3709,7 +3785,7 @@ async function splashChecks() {
   }]);
   steps.push(['生词复习', async () => {
     let due = 0;
-    for (const c of State.courses || []) { try { due += Learn.dueItems(await Learn.vocab(c.id)).length; } catch (e) {} }
+    for (const c of State.courses || []) { try { due += Learn.dueItems(await Learn.vocab(c.id, files.filter(f => f.courseId === c.id))).length; } catch (e) {} }
     return { ok: true, text: due ? `今天要复习 ${due} 个词` : '今天没有要复习的词' };
   }]);
   steps.push(['截止日期', async () => {
