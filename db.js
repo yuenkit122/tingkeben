@@ -250,6 +250,7 @@ const Settings = (() => {
     cerebrasKey: '', cerebrasModel: 'llama-3.3-70b',
     mistralKey: '', mistralModel: 'mistral-small-latest',
     poolOff: {},
+    blockClassDeepSeek: false, // 本机课堂翻译保护，不跟随密钥同步，也不影响整理笔记和问 AI
     poolFallback: 'deepseek',
     draftMode: 'free',
     maxWaitSec: 6,
@@ -290,5 +291,14 @@ const Settings = (() => {
     if (typeof Sync !== 'undefined') Sync.onSettings(patch);
     return cache;
   }
+  // 其他标签页更改课堂费用限制时，当前页不能继续拿缓存里的旧值调用付费服务。
+  if (typeof window !== 'undefined') window.addEventListener('storage', e => {
+    if (e.key !== KEY || !cache || !e.newValue) return;
+    let next;
+    try { next = JSON.parse(e.newValue)?.blockClassDeepSeek; } catch { return; }
+    if (typeof next !== 'boolean' || next === cache.blockClassDeepSeek) return;
+    cache.blockClassDeepSeek = next;
+    window.dispatchEvent(new Event('class-policy-change'));
+  });
   return { load, save, defaults };
 })();

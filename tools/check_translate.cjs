@@ -120,4 +120,25 @@ function stream(text,size=7) {
     assert.equal(cancel.calls.length,1);
     console.log('OK 5 次模拟请求共用 20 秒预算，中途取消不换服务');
   }
+  {
+    const classroom = { ...opts(), classroom:true };
+    for (const local of [true,false]) {
+      const request = {...classroom, blockDeepSeek:!local};
+      const settings = {...ds, draftMode:'deepseek', blockClassDeepSeek:local, poolFallback:'deepseek'};
+      const f = fixture(settings,()=>stream(token('<s0> 正常译文')));
+      await assert.rejects(f.AI.translateBatch(request), e=>e.status===403 && /只用 DeepSeek/.test(e.message));
+      assert.equal(await f.AI.translateDraft({...request,text:'hi'}),'');
+      assert.equal(f.calls.length,0);
+      assert.equal((await f.AI.translateBatch(opts())).items[0].zh,'正常译文');
+      assert.equal(f.calls.length,1);
+      const g = fixture({...settings,translateProvider:'pool'},()=>new Response('limited',{status:429}));
+      await assert.rejects(g.AI.translateBatch(request),e=>e.status===429);
+      assert.ok(g.calls.length>0 && g.calls.every(c=>!c.url.includes('deepseek')));
+    }
+    const settings = {groqKey:'mock',deepseekKey:'mock',poolFallback:'deepseek'};
+    const h=fixture(settings,()=>{settings.blockClassDeepSeek=true;return new Response('limited',{status:429});});
+    await assert.rejects(h.AI.translateBatch(classroom),e=>e.status===429);
+    assert.ok(h.calls.length>0 && h.calls.every(c=>!c.url.includes('deepseek')));
+    console.log('OK 课堂本机限制和单次限制阻断 DeepSeek 正式翻译、草稿及中途回退，其他翻译不受影响');
+  }
 })().catch(e=>{console.error(e);process.exitCode=1;});

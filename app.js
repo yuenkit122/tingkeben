@@ -2276,10 +2276,25 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
 /* ---------- 实时转写翻译 ---------- */
 // 本次录音可单独选逐字或整理模式，不改变别的课堂的默认选项。
 // 「课堂录音」和笔记工作台共用，开录前说明翻译服务与额度，默认不发起翻译。
+function classTranslationGuard(prefix) {
+  return `<label class="class-guard"><input id="${prefix}-guard" type="checkbox" ${Settings.load().blockClassDeepSeek ? 'checked' : ''}>
+    <span>课堂翻译不用 DeepSeek</span></label>`;
+}
+function classTranslationHint(s) {
+  if (s.blockClassDeepSeek) {
+    if (s.translateProvider === 'deepseek') return '和「只用 DeepSeek」冲突，请先改用模型池或仅听写。';
+    return '已阻止同传、草稿和补翻使用 DeepSeek。其他服务按账号计费。';
+  }
+  if (s.translateProvider === 'deepseek') return s.deepseekKey?.trim() ? '正式翻译使用 DeepSeek，按用量计费。' : '缺少 DeepSeek 密钥，请先填写或选择仅听写。';
+  const draft = s.translatePace !== 'saver' && s.draftMode === 'deepseek';
+  const fallback = (s.poolFallback || 'deepseek') === 'deepseek' && !s.poolOff?.deepseek;
+  if (s.deepseekKey?.trim() && (draft || fallback)) {
+    return (draft ? '草稿使用 DeepSeek。' : '') + (fallback ? '限流、超时或报错时可能改用 DeepSeek。' : '') + '按用量计费。';
+  }
+  return '原文和相关术语会发给已配置的翻译服务，费用取决于账号。';
+}
 function interpretationSetup(prefix) {
   const s = Settings.load(), original = s.liveEnglishOnly !== false;
-  const service = s.translateProvider === 'deepseek' ? 'DeepSeek' :
-    s.deepseekKey && s.poolFallback === 'deepseek' && !s.poolOff?.deepseek ? '翻译模型池（含付费回退 DeepSeek）' : '已配置的翻译模型';
   return `<div class="interpret-setup">
     <div class="interpret-modes" role="group" aria-label="录音模式">
       <button class="btn" id="${prefix}-enonly" aria-pressed="${original}">仅听写</button>
@@ -2291,8 +2306,12 @@ function interpretationSetup(prefix) {
         <option value="balanced" ${s.translatePace === 'balanced' ? 'selected' : ''}>均衡 · 两句一译</option>
         <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 不译草稿</option>
       </select>
-      <div class="hint">同屏看原文和中文，可选耳机播报。原文和相关术语会发给${service}，可能计费。<span id="${prefix}-pace-note"></span></div>
-      ${s.translateProvider === 'deepseek' && !s.deepseekKey ? '<div class="hint" style="color:var(--danger)">只用 DeepSeek 需要填写密钥。<a href="#settings~ai">去设置</a></div>' : ''}`}
+      <span class="hint pace-note" id="${prefix}-pace-note"></span>
+      <div class="guard-row">
+        ${classTranslationGuard(prefix)}
+        <div class="hint" role="status" id="${prefix}-policy"></div>
+        <a href="#settings~translate">翻译设置</a>
+      </div>`}
   </div>`;
 }
 function bindInterpretation(root, prefix, redraw) {
@@ -2313,13 +2332,24 @@ function bindInterpretation(root, prefix, redraw) {
   const pace = el('pace');
   if (!pace) return;
   const explain = () => {
+    el('policy').textContent = classTranslationHint(Settings.load());
     el('pace-note').textContent = {
       fast:'成句即发送，请求较多。', balanced:'最多等约 4.5 秒凑一批。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
     }[pace.value];
   };
   explain();
+  el('guard').onchange = e => { Settings.save({blockClassDeepSeek:e.target.checked}); explain(); };
   pace.onchange = () => { Settings.save({translatePace:pace.value, paceChosen:true}); explain(); };
 }
+window.addEventListener('class-policy-change', () => {
+  const s = Settings.load();
+  for (const prefix of ['l','dk','set']) {
+    const check = $('#' + prefix + '-guard');
+    if (!check) continue;
+    check.checked = s.blockClassDeepSeek;
+    $('#' + prefix + '-policy').textContent = classTranslationHint(s);
+  }
+});
 function prepareInterpretation() {
   const s = Settings.load();
   if (!liveEnglishOnly() && ((s.translatePace !== 'saver' && (s.draftMode || 'free') === 'free') || s.poolFallback === 'local')) AI.prepareLocalTranslator();
@@ -2330,12 +2360,12 @@ function bindRecordingStart(btn, launch) {
     if (State.live || State.startingCapture) return;
     const s = Settings.load();
     if (!s.geminiKey?.trim()) { toast('请先到设置中填写 Gemini API key。',5000); return; }
-    if (!liveEnglishOnly() && s.translateProvider === 'deepseek' && !s.deepseekKey?.trim()) {
-      toast('请选择「仅听写」，或先在设置中填写 DeepSeek 密钥再开启同传。',6000);
+    if (!liveEnglishOnly() && s.translateProvider === 'deepseek' && (s.blockClassDeepSeek || !s.deepseekKey?.trim())) {
+      toast(classTranslationHint(s),6000);
       return;
     }
     State.startingCapture = true;
-    const controls = Array.from((btn.closest('.dk-rec')?.parentElement || btn.closest('.card') || btn).querySelectorAll('.interpret-setup button,.interpret-setup select,.speech-controls input,.speech-controls select,#l-course,#dk-asrc,#l-asrc')).filter(el => !el.disabled);
+    const controls = Array.from((btn.closest('.dk-rec')?.parentElement || btn.closest('.card') || btn).querySelectorAll('.interpret-setup button,.interpret-setup select,.interpret-setup input,.speech-controls input,.speech-controls select,#l-course,#dk-asrc,#l-asrc')).filter(el => !el.disabled);
     controls.push(btn);
     controls.forEach(el => el.disabled = true);
     const retry = () => { if (btn.isConnected) btn.click(); };
@@ -2562,7 +2592,7 @@ const liveUI = {
         const {pace,tq,inFlight,lastTranslationMs,rateLimited} = ui.sess;
         const count = (tq?.length || 0) + (inFlight || 0);
         const progress = rateLimited ? '限流中' : count ? '待译 ' + count + ' 句' :
-          lastTranslationMs != null ? '上次翻译 ' + (lastTranslationMs / 1000).toFixed(1) + ' 秒' :
+          lastTranslationMs != null ? (ui.sess.lastProvider?.startsWith('DeepSeek') ? 'DeepSeek · ' : '上次翻译 ') + (lastTranslationMs / 1000).toFixed(1) + ' 秒' :
           ({fast:'逐句快译',saver:'省额度',balanced:'均衡'})[pace] || '就绪';
         if (ui.progress.textContent !== progress) ui.progress.textContent = progress;
       }
@@ -2606,7 +2636,7 @@ const liveUI = {
   },
   status(st) {
     const el = $('#l-status'); if (!el) return;
-    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '免费额度紧张，翻译放慢'] };
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'] };
     const [cls, txt] = map[st] || ['mute', st];
     el.className = 'pill ' + cls; el.textContent = txt;
   },
@@ -2657,12 +2687,18 @@ function capHTML(g) {
   return `<div class="ts" title="${esc(g.by ? '翻译：' + g.by : '')}">${fmtTime(g.t)}</div><div><div class="zh">${zh}</div><div class="en">${esc(g.en)}</div></div>`;
 }
 
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && $('#modal').hidden) {
+    $('#l-focus[aria-pressed="true"]')?.click();
+  }
+});
 function renderLiveRunning() {
   const sess = State.live, s = Settings.load();
   view.innerHTML = `
     <div class="card live-top">
       <button class="recbtn on" id="l-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div><div class="clock" id="l-clock">0:00</div><div class="row" style="gap:8px"><span class="pill" id="l-status">连接中…</span><div class="level"><i id="l-level"></i></div></div></div>
+      <button class="btn small" id="l-focus" aria-pressed="false" title="隐藏导航，按 Esc 退出">专注字幕</button>
       <div class="grow live-course" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.vocab.length ? ` · ${sess.vocab.length} 个关键词` : ''}</div></div>
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
       <button class="btn" id="l-confused" title="课后会用中文重新讲这一段">❓ 没听懂</button>
@@ -2684,6 +2720,15 @@ function renderLiveRunning() {
   const box = $('#captions');
   const applyView = () => { box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); if (box._live) liveUI.queue(box); };
   applyView();
+  const focus = $('#l-focus');
+  focus.onclick = () => {
+    const on = focus.getAttribute('aria-pressed') !== 'true';
+    focus.setAttribute('aria-pressed', String(on));
+    focus.textContent = on ? '退出专注' : '专注字幕';
+    // 保持当前回看位置。原先跟随老师时才对齐到最新一句。
+    if (box._live?.follow) box.scrollTop = box.scrollHeight;
+    window.scrollTo({top:0,behavior:'instant'});
+  };
   $('#l-minus').onclick = () => { s.captionSize = Math.max(14, s.captionSize - 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-plus').onclick = () => { s.captionSize = Math.min(40, s.captionSize + 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-mark').onclick = () => { const t = sess.mark(); toast('已标记 ' + fmtTime(t)); };
@@ -2713,7 +2758,13 @@ function renderLiveRunning() {
     renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
     // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
-    if (sess.noteId) { const n = await DB.get('notes', sess.noteId); if (n) await linkSession(n, rec.id); }
+    if (sess.noteId) {
+      try {
+        const n = await DB.get('notes',sess.noteId);
+        if (n) await linkSession(n,rec.id);
+        else toast('原笔记已移除，录音可单独回看。');
+      } catch (e) { toast('暂时无法关联原笔记，录音可单独回看。',5000); }
+    }
     location.hash = 'session-' + rec.id;
   };
 }
@@ -2972,10 +3023,11 @@ async function renderSession(id) {
     if (fx.disabled) return;
     fx.disabled = edit.disabled = true; fx.textContent = '补翻中…';
     const todo = s.segments.map((g,i) => ({g,i})).filter(x => x.g.status !== 'done');
+    const blockDeepSeek = Settings.load().blockClassDeepSeek === true;
     try {
       for (let i = 0; i < todo.length; i += 6) {
         const batch = todo.slice(i, i + 6);
-        const r = await AI.translateBatch({ items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: s.glossary || {}, courseName: course?.name, vocab: [] });
+        const r = await AI.translateBatch({ classroom:true, blockDeepSeek, items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: s.glossary || {}, courseName: course?.name, vocab: [] });
         const by = new Map((r.items || []).map(it => [String(it.id).replace(/[<>]/g, ''), it]));
         const saved = await DB.patch('sessions', id, cur => {
           let changed = false;
@@ -3072,17 +3124,22 @@ function renderSettings(cat = '') {
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
       </section>
       <section class="card pad">
-        <h2>课堂正式翻译（免费模型池）</h2>
-        <p>按下面的顺序轮流用各家的免费额度：哪家慢（4 秒没出字）、出错或今天额度快用完，就自动换下一家。每家都是免费注册、不用绑卡；填了 key 的才会用。</p>
+        <h2>课堂翻译</h2>
+        <div class="guard-row">
+          ${classTranslationGuard('set')}
+          <div class="hint" id="set-policy" role="status"></div>
+        </div>
+        <p>这个开关仅保存在本机，不影响笔记和问 AI。模型池按下方顺序尝试已配置的服务，超时、限流或出错时会尝试下一家。已有请求无法撤回。</p>
+        <p><a href="#settings~ai">调整草稿、翻译节奏和听写语言</a></p>
         <div class="field" style="margin-bottom:12px"><label for="t-prov">翻译方式</label><select id="t-prov">
-          <option value="pool" ${s.translateProvider !== 'deepseek' ? 'selected' : ''}>免费模型池（推荐）</option>
+          <option value="pool" ${s.translateProvider !== 'deepseek' ? 'selected' : ''}>模型池（按顺序尝试）</option>
           <option value="deepseek" ${s.translateProvider === 'deepseek' ? 'selected' : ''}>只用 DeepSeek</option>
         </select></div>
         <div class="pool" id="pool"></div>
-        <div class="field" style="margin-top:12px"><label for="p-fb">免费额度都用完时</label><select id="p-fb">
-          <option value="deepseek" ${(s.poolFallback || 'deepseek') === 'deepseek' ? 'selected' : ''}>改用 DeepSeek（付费，只在用完时才花钱）</option>
+        <div class="field" style="margin-top:12px"><label for="p-fb">模型池服务不可用时</label><select id="p-fb">
+          <option value="deepseek" ${(s.poolFallback || 'deepseek') === 'deepseek' ? 'selected' : ''}>尝试 DeepSeek（付费，受上方开关限制）</option>
           <option value="local" ${s.poolFallback === 'local' ? 'selected' : ''}>改用 Chrome 内置翻译（免费，质量差一些，iPad 不能用）</option>
-          <option value="pause" ${s.poolFallback === 'pause' ? 'selected' : ''}>暂停翻译，只出英文</option>
+          <option value="pause" ${s.poolFallback === 'pause' ? 'selected' : ''}>暂停翻译，只保留原文</option>
         </select></div>
       </section>
       <section class="card pad">
@@ -3186,6 +3243,14 @@ function renderSettings(cat = '') {
     AI.prepareLocalTranslator(p => { dst.textContent = `下载中 ${Math.round(p * 100)}%`; }).then(t => { if (t) { toast('Chrome 内置翻译已就绪'); } else toast('下载失败，稍后再试'); showLocal(); });
   };
   bind('#p-fb', 'poolFallback');
+  bind('#set-guard','blockClassDeepSeek');
+  const refreshPolicy = () => {
+    $('#set-policy').textContent = classTranslationHint(Settings.load());
+    $('#p-fb').disabled = Settings.load().translateProvider === 'deepseek';
+  };
+  for (const id of ['#set-guard','#t-prov','#p-fb','#d-mode','#t-pace','#k-deepseek']) $(id)?.addEventListener('change', refreshPolicy);
+  $('#pool').addEventListener('change',refreshPolicy);
+  refreshPolicy();
   renderPool();
   renderCosts();
   bindR2();
@@ -3233,7 +3298,7 @@ function renderPool() {
   const box = $('#pool'); if (!box) return;
   const s = Settings.load();
   box.innerHTML = AI.poolStatus().map((p, i) => {
-    const shared = p.shareKey ? `用 ${p.shareKey} 的 key（这个模型有自己单独的免费额度）` : p.id === 'deepseek' ? '用下面填的 DeepSeek key；只在「免费额度都用完时」选了 DeepSeek 才会用' : '';
+    const shared = p.shareKey ? `用 ${p.shareKey} 的 key（这个模型有自己单独的免费额度）` : p.id === 'deepseek' ? '正式翻译可使用已配置的 DeepSeek 密钥，课堂限制优先。' : '';
     return `
     <div class="prow ${p.off ? 'off' : ''}" data-id="${p.id}">
       <div class="pnum">${i + 1}</div>
@@ -3436,16 +3501,17 @@ function renderCosts() {
   box.innerHTML = `
     <div class="row" style="justify-content:space-between"><h2>用量与费用</h2><select id="cs-m" style="width:auto;min-height:34px">${(months.length ? months : [m]).map(x => `<option ${x === m ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
     <div class="cost-tiles">
-      <div class="tile"><div class="tk">DeepSeek 本月花费</div><div class="tv">¥${yuan.toFixed(2)}</div><div class="hint">${ds.calls || 0} 次 · 输入 ${tk((ds.miss || 0) + (ds.hit || 0))}（缓存命中 ${tk(ds.hit)}）· 输出 ${tk(ds.out)}</div></div>
-      <div class="tile"><div class="tk">Gemini 实时转写</div><div class="tv">${Math.round((live.sec || 0) / 60)} 分钟</div><div class="hint">${live.sessions || 0} 节课 · 免费额度</div></div>
-      <div class="tile"><div class="tk">免费翻译调用</div><div class="tv">${poolRows.reduce((n, r) => n + r.n, 0)} 次</div><div class="hint">约 ${tk(pool.tokens)} tokens · ¥0</div></div>
-      <div class="tile"><div class="tk">Gemini 识别（扫描件 / 手写）</div><div class="tv">${gem.calls || 0} 次</div><div class="hint">免费额度</div></div>
+      <div class="tile"><div class="tk">DeepSeek 估算费用</div><div class="tv">¥${yuan.toFixed(2)}</div><div class="hint">${ds.calls || 0} 次 · 输入 ${tk((ds.miss || 0) + (ds.hit || 0))}（缓存命中 ${tk(ds.hit)}）· 输出 ${tk(ds.out)}</div></div>
+      <div class="tile"><div class="tk">Gemini 实时转写</div><div class="tv">${Math.round((live.sec || 0) / 60)} 分钟</div><div class="hint">${live.sessions || 0} 节课 · 按账号计费</div></div>
+      <div class="tile"><div class="tk">翻译模型池调用</div><div class="tv">${poolRows.reduce((n, r) => n + r.n, 0)} 次</div><div class="hint">约 ${tk(pool.tokens)} tokens · 不含 DeepSeek</div></div>
+      <div class="tile"><div class="tk">Gemini 识别（扫描件 / 手写）</div><div class="tv">${gem.calls || 0} 次</div><div class="hint">按账号计费</div></div>
     </div>
+    <p class="hint">仅统计本机记录的用量。DeepSeek 按下方固定单价估算，未区分时段。其他服务可能另行收费，实际金额以各家账单为准。</p>
     ${purposes.length ? `<div class="hint" style="margin:10px 0 4px">DeepSeek 花在哪</div><div class="bars">${purposes.map(x => { const y = AI.Costs.yuan(x.r); return `<div class="bar-row"><span>${PURPOSE[x.k]}</span><div class="bar-track"><i style="width:${Math.max(2, y / maxY * 100)}%"></i></div><b>¥${y.toFixed(2)}</b><span class="hint">${x.r.calls} 次</span></div>`; }).join('')}</div>` : '<p class="hint">这个月还没有用过 DeepSeek</p>'}
-    ${poolRows.length ? `<div class="hint" style="margin:10px 0 4px">免费翻译各家用了多少次</div><div class="chips">${poolRows.map(r => `<span class="chip">${esc(r.label)} <span>${r.n}</span></span>`).join('')}</div>` : ''}
+    ${poolRows.length ? `<div class="hint" style="margin:10px 0 4px">模型池调用明细</div><div class="chips">${poolRows.map(r => `<span class="chip">${esc(r.label)} <span>${r.n}</span></span>`).join('')}</div>` : ''}
     <details style="margin-top:10px"><summary class="hint">DeepSeek 价格（元 / 百万 tokens，官网调价了就改这里）</summary>
       <div class="row" style="margin-top:8px"><label class="field grow"><span class="hint">输入（没命中缓存）</span><input type="number" step="0.1" id="cs-in" value="${p.miss}"></label><label class="field grow"><span class="hint">输入（命中缓存）</span><input type="number" step="0.01" id="cs-hit" value="${p.hit}"></label><label class="field grow"><span class="hint">输出</span><input type="number" step="0.1" id="cs-out" value="${p.out}"></label></div>
-      <p class="hint">花费是按这里的价格估算的，以 DeepSeek 官网账单为准；缓存命中价（不确定）请对照官网。</p>
+      <p class="hint">可按你的模型和使用时段调整估算单价。</p>
     </details>`;
   $('#cs-m', box).onchange = e => { box.dataset.m = e.target.value; renderCosts(); };
   [['#cs-in', 'dsPriceIn'], ['#cs-hit', 'dsPriceHit'], ['#cs-out', 'dsPriceOut']].forEach(([id, k]) => $(id, box).onchange = e => { Settings.save({ [k]: Number(e.target.value) }); renderCosts(); });
@@ -3542,7 +3608,7 @@ const SET_CATS = [
   ['device', '外观和设备', '浅色 / 深色 · Mac 版 / iPad 版'],
   ['schedule', '课表与提醒', '每周上课时间、开课前提醒'],
   ['ai', 'AI 和 API key', 'Gemini、DeepSeek、生成笔记'],
-  ['translate', '课堂翻译', '免费模型池、翻译节奏'],
+  ['translate', '课堂翻译', '模型池、付费回退限制'],
   ['sync', '云同步', 'Mac 和 iPad 之间同步'],
   ['usage', '用量和费用', '这个月花了多少'],
   ['data', '数据和备份', '导出、导入备份'],
@@ -3560,7 +3626,7 @@ function settingsCategories(cat) {
       device: ({ auto: '跟随系统', light: '浅色', dark: '深色' }[s.theme || 'auto']) + ' · ' + { ipad: 'iPad 版', desktop: 'Mac 版', phone: '手机版' }[Device.kind],
       schedule: Schedule.load().length ? `${Schedule.load().length} 节课${Schedule.remindOn() ? ' · 会提醒' : ''}` : '还没填',
       ai: s.geminiKey && s.deepseekKey ? '✓ 两个 key 都填了' : `还没填：${[!s.geminiKey && 'Gemini', !s.deepseekKey && 'DeepSeek'].filter(Boolean).join('、')}`,
-      translate: { pool: '免费模型池', deepseek: 'DeepSeek', gemini: 'Gemini' }[s.translateProvider] || s.translateProvider || '',
+      translate: s.blockClassDeepSeek ? '已限制 DeepSeek' : { pool: '模型池', deepseek: 'DeepSeek', gemini: 'Gemini' }[s.translateProvider] || s.translateProvider || '',
       sync: !st.ready ? '还没登录' : st.counts && (st.counts.up + st.counts.down + st.counts.del) ? `${st.counts.up + st.counts.down + st.counts.del} 个没同步` : '✓ 已登录',
       usage: '', data: '',
     };

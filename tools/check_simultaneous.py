@@ -46,7 +46,8 @@ def check(browser, device, width, height, snapshot=None):
         '请记住，利润不等于现金流。','例如，赊销商品会立即增加收入。','等客户付款时，才有现金流入。'];
       window.say=i=>{const s=State.live;s.newSamples+=16000*9;
         s.transcriber.onInterim(source[i]);s.transcriber.onFinal(source[i]);};
-      AI.translateBatch=async({items,onPartial})=>{
+      AI.translateBatch=async({items,onPartial,classroom,blockDeepSeek})=>{
+        if (!classroom || !blockDeepSeek) throw Error('课堂限制未传递');
         calls.push(items.map(g=>g.en));
         const ret=items.map(({id,en})=>({id,zh:answers[source.indexOf(en)]||'客户付款后，现金才到账。'}));
         onPartial?.(Object.fromEntries(ret.map(g=>[g.id,g.zh.slice(0,4)])));
@@ -66,11 +67,16 @@ def check(browser, device, width, height, snapshot=None):
     assert p.input_value('#l-pace') == 'saver'
     assert p.input_value('#l-terms').endswith('IFRS')
     p.select_option('#l-pace', 'fast')
+    click('#l-guard')
+    assert run('Settings.load().blockClassDeepSeek') and '已阻止' in p.inner_text('#l-policy')
     shot('setup')
     run('''()=>{
       Settings.save({translateProvider:'deepseek',deepseekKey:''});
       $('#l-start').click();
       if (State.startingCapture || State.live) throw Error('未配置翻译仍开录');
+      Settings.save({deepseekKey:'simulated'});
+      $('#l-start').click();
+      if (State.startingCapture || State.live) throw Error('只用 DeepSeek 与本机限制冲突');
       Settings.save({translateProvider:'pool'});
       window.starts=0;
       AudioCapture.prototype.start=async function(){starts++;this.stop=()=>{}};
@@ -100,6 +106,13 @@ def check(browser, device, width, height, snapshot=None):
     assert p.locator('#captions .en').first.is_visible()
     run('document.querySelector("#l-clock")._syncClock()')
     shot('interpret')
+    click('#l-focus')
+    assert p.is_hidden('#side') and p.is_hidden('#tabbar') and p.is_visible('#l-stop')
+    assert run("$('#captions').getBoundingClientRect().bottom<=innerHeight")
+    shot('focus')
+    p.keyboard.press('Escape')
+    assert p.get_attribute('#l-focus','aria-pressed')=='false'
+    assert run('State.live===rec && starts===1')
     run("window.missing=true;rec.transcriber.onFinal('Cash is received after the customer pays.')")
     wait('#captions [data-retry]')
     assert run("rec.segments.at(-1).zh==='' && spoken.length===5")
@@ -137,6 +150,17 @@ def check(browser, device, width, height, snapshot=None):
       await Promise.race([b.stop(),new Promise((_,reject)=>setTimeout(()=>reject(Error('限流导致停止卡住')),1200))]);
       if(b.segments[0].status==='done')throw Error('限流句丢失');
     }''')
+    run("location.hash='settings~translate'")
+    wait('#set-guard')
+    assert p.is_checked('#set-guard')
+    p.select_option('#t-prov','deepseek')
+    assert '冲突' in p.inner_text('#set-policy')
+    p.select_option('#t-prov','pool')
+    click('#set-guard')
+    assert run('!Settings.load().blockClassDeepSeek')
+    run("location.hash='settings~usage'")
+    wait('#cs-m')
+    assert '估算' in p.inner_text('#costs') and '¥0</div>' not in p.inner_html('#costs')
     assert not errors, errors
     ctx.close()
     print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻')

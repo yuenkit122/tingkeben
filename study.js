@@ -3359,6 +3359,17 @@ async function resumable(list) {
   return Date.now() - end < RESUME_WITHIN ? r : null;
 }
 /* 工作台右栏：实时转写翻译（和「课堂录音」页共用 liveUI） */
+// 画板和撤销栈一直持有 note.board.world。绑定录音不能用读库快照替换画板、正文或问答。
+async function linkDeskRecording(note, sid, ownerId = note.id) {
+  const fresh = await DB.get('notes', ownerId);
+  if (!fresh) throw Error('笔记已移除，无法关联录音');
+  await linkSession(fresh, sid);
+  if (note.id === ownerId) {
+    note.sessionId = fresh.sessionId;
+    note.sessionIds = fresh.sessionIds;
+  }
+  return fresh;
+}
 function deskLive(note, course, el) {
   const s = Settings.load();
   const sess = State.live;
@@ -3406,7 +3417,7 @@ function deskLive(note, course, el) {
       State.live = live;
       // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
       // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
-      try { const fresh = await DB.get('notes', note.id) || note; await linkSession(fresh, live.record.id); Object.assign(note, fresh); } catch (e) {}
+      try { await linkDeskRecording(note, live.record.id); } catch (e) { toast('录音已开始，暂时未能关联笔记，停止时会重试'); }
       renderSide();
       if (btn.isConnected) deskLive(note,course,el);
       else toast('录音已开始，可从「课堂录音」查看和停止。');
@@ -3453,15 +3464,22 @@ function deskLive(note, course, el) {
     if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住录音挂到笔记上
     renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
-    // 挂到开录时那份笔记上（开始时已经挂过，这里兜底）；中途切到别的笔记再点停止，不会挂错地方
-    const owner = sess.noteId && sess.noteId !== note.id ? await DB.get('notes', sess.noteId) : null;
-    if (owner) await linkSession(owner, rec.id);
-    const fresh = await DB.get('notes', note.id) || note;
-    if (!owner) { await linkSession(fresh, rec.id); Object.assign(note, fresh); }
-    const total = (await noteSessions(owner || fresh)).length;
-    el.innerHTML = `<div class="empty"><strong>录好了 · ${fmtTime(rec.duration)} · ${rec.segments.length} 句</strong>${owner ? `这段录音记在「${esc(owner.title)}」上（开始录的时候在那份笔记里）。` : total > 1 ? `这份笔记现在有 ${total} 段录音，问 AI、整理笔记时会一起用上。` : '下一步：把老师讲的和你的手写一起整理进笔记。'}<div class="row" style="justify-content:center;margin-top:12px"><a class="btn" href="#session-${rec.id}">看转写回放</a><button class="btn" id="dk-again">继续录</button><button class="btn primary" id="dk-recap">${ICON.spark}手写笔记 + 课堂录音优化笔记</button></div></div>`;
+    // 停止时可能已切换笔记。原笔记已删或绑定失败，仍给出回放入口，不转挂当前笔记。
+    let owner;
+    try { owner = await linkDeskRecording(note, rec.id, sess.noteId || note.id); }
+    catch (e) { toast('录音已停止，没能确认原笔记的录音关联，可从课程录音里查看', 6000); }
+    if (!el.isConnected || State.live || !$('#dk-stop', el)) return; // 收尾期间已切到问 AI 等其他界面
+    const replay = `<a class="btn" href="#session-${esc(rec.id)}">看转写回放</a>`;
+    if (!owner) {
+      el.innerHTML = `<div class="empty"><strong>录音已停止</strong>原笔记已移除或关联失败，可直接查看这段录音。<div style="margin-top:12px">${replay}</div></div>`;
+      return;
+    }
+    const switched = owner.id !== note.id, total = noteSessionIds(owner).length;
+    const hint = switched ? `这段录音记在「${esc(owner.title)}」上（开始录的时候在那份笔记里）。` : total > 1 ? `这份笔记已关联 ${total} 段录音。` : '下一步：把老师讲的和你的手写一起整理进笔记。';
+    const action = switched ? `<a class="btn primary" href="#desk-${esc(owner.id)}">回到原笔记</a>` : `<button class="btn primary" id="dk-recap">${ICON.spark}手写笔记 + 课堂录音优化笔记</button>`;
+    el.innerHTML = `<div class="empty"><strong>录好了 · ${fmtTime(rec.duration)} · ${rec.segments.length} 句</strong>${hint}<div class="row" style="justify-content:center;margin-top:12px">${replay}<button class="btn" id="dk-again">${switched ? '录当前笔记' : '继续录'}</button>${action}</div></div>`;
     $('#dk-again', el).onclick = () => deskLive(note, course, el);
-    $('#dk-recap', el).onclick = () => enhanceNote(note, course, () => renderDesk(note.id));
+    if (!switched) $('#dk-recap', el).onclick = () => enhanceNote(note, course, () => renderDesk(note.id));
   };
 }
 

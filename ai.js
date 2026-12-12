@@ -42,7 +42,7 @@ const AI = (() => {
       try { localStorage.setItem(COST_KEY, JSON.stringify(all)); } catch (e) {}
     },
     // DeepSeek 价格（元 / 百万 tokens），可在设置里改
-    price() { const s = Settings.load(); return { miss: Number(s.dsPriceIn) || 2, hit: Number(s.dsPriceHit) || 0.2, out: Number(s.dsPriceOut) || 8 }; },
+    price() { const s = Settings.load(); return { miss: Number(s.dsPriceIn) || 2, hit: Number(s.dsPriceHit) || 0.04, out: Number(s.dsPriceOut) || 8 }; },
     yuan(ds) { const p = this.price(); return ((ds.miss || 0) * p.miss + (ds.hit || 0) * p.hit + (ds.out || 0) * p.out) / 1e6; },
   };
   function recordDs(u, purpose) {
@@ -289,18 +289,25 @@ const AI = (() => {
 
   /* 翻译模式：pool（免费模型池，默认）或 deepseek（只用 DeepSeek） */
   function translateProvider() { return Settings.load().translateProvider === 'deepseek' ? 'deepseek' : 'pool'; }
+  function blockClassDeepSeek(opts, settings) {
+    return opts.classroom === true && (opts.blockDeepSeek === true || settings.blockClassDeepSeek === true);
+  }
 
   async function translateBatch(opts) {
     const s = Settings.load();
     if (opts.signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
     const onlyDs = s.translateProvider === 'deepseek';
+    const blocked = blockClassDeepSeek(opts, s);
+    if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
-    const list = onlyDs ? POOL.filter(p => p.id === 'deepseek') : POOL;
+    const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
     let lastErr = null;
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
     const tokens = estTokens(prompt), until = Date.now() + 20000;
     for (const p of list) {
+      // 免费模型等待期间也可能刚开启限制，回退前再检查一次。
+      if (p.id === 'deepseek' && blockClassDeepSeek(opts, Settings.load())) continue;
       if (!onlyDs && !canUse(p, tokens, s)) continue;
       if (Date.now() >= until) break;
       try {
@@ -329,7 +336,7 @@ const AI = (() => {
     }
     if (lastErr && lastErr.status !== 429) throw lastErr;
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
-    throw new AIError('免费翻译额度暂时都用完了' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
+    throw new AIError('可用的翻译服务暂时受限' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
   }
 
   const OUT_FORMAT = `
@@ -502,7 +509,8 @@ const AI = (() => {
   /* 草稿翻译：句子还没说完就先翻已经说出来的部分（灰色字幕）
      免费模式用 Chrome 内置翻译；DeepSeek 模式更准 */
   async function translateDraft(opts) {
-    const mode = Settings.load().draftMode || 'free';
+    const s = Settings.load();
+    const mode = s.draftMode || 'free';
     if (mode === 'off') return '';
     if (mode === 'free') {
       if (!localT) return '';
@@ -510,7 +518,7 @@ const AI = (() => {
       opts.onPartial && opts.onPartial(zh);
       return zh;
     }
-    if (mode !== 'deepseek') return '';
+    if (mode !== 'deepseek' || blockClassDeepSeek(opts, s)) return '';
     const ctl = new AbortController(), cancel = () => ctl.abort();
     if (opts.signal?.aborted) cancel();
     opts.signal?.addEventListener('abort', cancel);

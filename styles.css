@@ -2949,3 +2949,51 @@ h1 .ren-x:hover { opacity: 1; }
   .live-top #l-mark { font-size:13px; }
   .live-top #l-plus,.live-top #l-minus { min-width:32px; padding:0 6px; }
 }
+
+/* 课堂翻译的本机限制。开录页与设置页使用相同的提示和触控尺寸。 */
+.guard-row {
+  display:flex; align-items:center; flex-wrap:wrap; gap:4px 14px; min-width:0;
+  background:var(--paper-2); border:1px solid var(--line); border-radius:10px;
+  padding:7px 13px; font-size:13px; width:100%;
+}
+.class-guard { display:flex; align-items:center; gap:8px; cursor:pointer; min-height:36px; font-weight:600; }
+.class-guard input[type="checkbox"] { width:18px; height:18px; flex:none; accent-color:var(--accent); margin:0; }
+.guard-row:has(input:checked) { border-color:color-mix(in srgb,var(--accent) 34%,var(--line)); background:var(--accent-soft); }
+.guard-row:has(input:checked) .class-guard { color:var(--accent); }
+.guard-row .hint { flex:1 1 255px; min-width:0; line-height:1.55; }
+.guard-row a { font-weight:550; text-underline-offset:3px; }
+.interpret-setup .pace-note { flex:1 1 150px; }
+#l-focus { order:1; color:var(--accent); min-height:36px; }
+#l-focus[aria-pressed="true"] { background:var(--accent-soft); border-color:transparent; }
+@media (max-width:680px) {
+  #l-focus { order:0; margin-left:auto; font-size:13px; }
+  .live-top { gap:7px; }
+  .live-top .level { width:44px; }
+  .guard-row { gap:3px; padding:6px 10px; }
+  .guard-row .hint { flex-basis:100%; }
+  .guard-row a { padding:3px 0; }
+  .interpret-setup .pace-note { flex-basis:100%; }
+}
+#dk-right .guard-row .hint { flex-basis:100%; }
+/* 只在录音页面生效。切换路由、停止录音后自然恢复导航，无需改全局设置。 */
+@media screen {
+  .app:has(#l-focus[aria-pressed="true"]) { grid-template-columns:minmax(0,1fr) !important; }
+  .app:has(#l-focus[aria-pressed="true"]) :is(#side,#tabbar,#syncdot,#gnav,.live-course) { display:none !important; }
+  .app main:has(#l-focus[aria-pressed="true"]) {
+    padding-block:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-bottom));
+    padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right));
+  }
+  #view:has(#l-focus[aria-pressed="true"]) {
+    height:calc(100dvh - max(10px,env(safe-area-inset-top)) - max(10px,env(safe-area-inset-bottom)));
+    gap:9px; max-width:1180px;
+  }
+  #view:has(#l-focus[aria-pressed="true"]) .live-top { padding:8px 10px; box-shadow:none; }
+  #view:has(#l-focus[aria-pressed="true"]) .live-sheet { min-height:135px; box-shadow:none; }
+  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .cap { padding-block:13px; }
+}
+@media screen and (min-width:761px) {
+  #view:has(#l-focus[aria-pressed="true"]) #l-mark { margin-left:auto; }
+  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .zh { font-size:calc(var(--cap) * 1.2); }
+  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .en { font-size:calc(var(--cap) * .9); }
+  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .only-en .en { font-size:calc(var(--cap) * 1.2); }
+}

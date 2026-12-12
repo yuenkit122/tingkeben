@@ -496,6 +496,8 @@ class LiveSession {
     Object.assign(this, { course, onUpdate, onInterim, onStatus, onError, onLevel, onQuiet, resume });
     this.segments = [];
     this.originalOnly = liveEnglishOnly();
+    // 录音开始时已开启的限制保持到本次结束。中途新开启的限制还会在发送前再次检查。
+    this.blockDeepSeek = Settings.load().blockClassDeepSeek === true;
     this.pace = Settings.load().translatePace || 'balanced';
     this.inFlight = 0;
     this.glossary = {};
@@ -889,7 +891,7 @@ class LiveSession {
     const s = Settings.load(), mode = s.draftMode || 'free';
     if (mode === 'off') return false;
     if (mode === 'free') return AI.localReady();
-    return !!s.deepseekKey;
+    return !this.blockDeepSeek && !s.blockClassDeepSeek && !!s.deepseekKey;
   }
   async kickDraft() {
     if (!this.draftOn() || this.draftBusy || this.stopped) return;
@@ -903,6 +905,7 @@ class LiveSession {
     try {
       const ctx = this.recent(2);
       const full = await AI.translateDraft({
+        classroom:true, blockDeepSeek:this.blockDeepSeek,
         text: en, context: ctx, glossary: this.glossary, courseName: this.course?.name,
         // 新草稿还没比旧的长时先不换，避免字幕“缩回去再长出来”地闪
         onPartial: zh => { if (ver === this.draftVer && zh.length >= (this.draftZh || '').length) { this.draftZh = zh; this.paintDraft(); } },
@@ -954,6 +957,7 @@ class LiveSession {
       let lastPaint = 0;
       try {
         const r = await AI.translateBatch({
+          classroom:true, blockDeepSeek:this.blockDeepSeek,
           items: batch.map((s, i) => ({ id: 's' + i, en: s.en })),
           context: done, glossary: this.glossary, courseName: this.course?.name, vocab: this.vocab, lean: P.lean,
           // 流式：中文一边出来一边显示
@@ -976,6 +980,7 @@ class LiveSession {
           }
           seg.important = seg.important || !!it.important;
           seg.by = r.provider;
+          this.lastProvider = r.provider;
           seg.status = 'done';
           this.lastTranslationMs = Date.now() - this.lastCall;
           // 草稿里的句子先出字幕，等转写定稿核对数字、术语后才播音。
@@ -997,7 +1002,7 @@ class LiveSession {
           if (this.gap >= 60000) {
             batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
             this.tq.splice(0, retry.length);
-            this.onError && this.onError('免费翻译额度暂时都用完了，翻译先暂停（英文转写还在继续）。可以去「设置」多加一家免费模型，或者把「额度用完时」改成 DeepSeek / Chrome 内置翻译。');
+            this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。');
           }
         } else {
           batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
