@@ -72,6 +72,19 @@ const DB = (() => {
     }
   }
 
+  // 列表只缓存摘要。事务提交后再通知，跨标签页只发送表名，不发送学习内容。
+  const changes = new EventTarget();
+  const notify = store => changes.dispatchEvent(new CustomEvent('change', { detail: store }));
+  let channel;
+  try {
+    channel = new BroadcastChannel('tingkeben.library');
+    channel.onmessage = e => { if (SYNCED.includes(e.data)) notify(e.data); };
+  } catch (e) {} // 旧浏览器恢复到前台时重新读取
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !channel) notify(null); });
+    window.addEventListener('pageshow', e => { if (e.persisted) notify(null); });
+  }
+
   async function txOnce(store, mode, fn) {
     const db = await open();
     return new Promise((resolve, reject) => {
@@ -82,7 +95,13 @@ const DB = (() => {
       let result;
       // 请求失败时必须显式 reject：原来只写了 .then，失败时会留下没人处理的 rejection
       Promise.resolve(fn(s)).then(r => { result = r; }, err => reject(err));
-      t.oncomplete = () => resolve(result);
+      t.oncomplete = () => {
+        if (mode === 'readwrite' && SYNCED.includes(store)) {
+          notify(store);
+          try { channel?.postMessage(store); } catch (e) {}
+        }
+        resolve(result);
+      };
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });
@@ -146,6 +165,7 @@ const DB = (() => {
 
   return {
     STORES,
+    onChange: fn => changes.addEventListener('change', e => fn(e.detail)),
     // 课程/课件/笔记/录音改动时记下时间，云同步按这个判断哪边新
     put(store, obj, opts) {
       if (SYNCED.includes(store) && !(opts && opts.fromSync)) { obj.updatedAt = Date.now(); typeof Sync !== 'undefined' && Sync.schedule(); }

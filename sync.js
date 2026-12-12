@@ -129,8 +129,8 @@ const Sync = (() => {
   /* 写云端索引前，重新读一次再合并。原来是把开始时读到的那份索引整份写回去，
      另一台设备在这期间上传的记录就会被覆盖掉（表现：某条笔记在两台设备上「消失」）。 */
   async function mergeIndex(mine) {
-    let fresh = null;
-    try { fresh = await getJSON('tingkeben/index.json'); } catch (e) { fresh = null; }
+    // 重读失败时保留云端现状，不能用旧快照覆盖另一台刚提交的索引。
+    const fresh = await getJSON('tingkeben/index.json');
     if (!fresh || !fresh.items) return mine;
     const out = Object.assign({}, fresh.items);
     for (const [k, v] of Object.entries(mine)) {
@@ -278,7 +278,11 @@ const Sync = (() => {
             // 原文件上次没传上去（超时等）：文字没变也要补传，以前会被一起跳过、永远传不上去
             // 原文件换过（Moodle 上更新了 / PPT 转成了 PDF）：blobAt 变了也要重传
             const needBlob = store === 'files' && r.hasBlob && haveBlobs.has(r.id) && (!(rm && rm.b) || (r.blobAt && rm.bAt !== r.blobAt));
-            if (rm && rm.u >= stamp(r)) { if (needBlob) ops.push({ kind: 'blob', store, key, r, bytes: r.size || 0 }); continue; }
+            // 远端更新或删除时只下载 / 删除。旧原文件不能和新版元数据同时反向上传。
+            if (rm && rm.u >= stamp(r)) {
+              if (rm.u === stamp(r) && !rm.d && needBlob && (!rm.bAt || rm.bAt < r.blobAt)) ops.push({ kind: 'blob', store, key, r, bytes: r.size || 0 });
+              continue;
+            }
             // 本机较新、但云端在上次同步之后也被另一台设备改过（首次同步时只要两边都有就算）：
             // 直接传会把那边的改动无声覆盖掉，所以标上 conflict，上传前先把云端那份存成冲突副本。
             // 云端是删除标记就没什么可存的；seen 里记着的是这台设备自己上一轮的版本，不算冲突。
@@ -287,13 +291,13 @@ const Sync = (() => {
             // 却在本机读完索引之后才写进索引；或者两台设备时钟差得多。这种情况仍会直接覆盖、不留副本。
             // 要彻底解决得按每条记住「本机上次确认过的云端版本」，改动大，先不做
             const conflict = CONFLICT_OK.includes(store) && !!rm && !rm.d && ((rm.u > lastSync && stamp(r) > lastSync && seen[key] !== rm.u) || carry[key] === rm.u);
-            ops.push({ kind: 'up', store, key, r, rm, conflict });
-            if (needBlob) ops.push({ kind: 'blob', store, key, r, bytes: r.size || 0 });
+            // 同一份课件先传文字再传原文件，避免文字上传失败却标记为已同步。
+            ops.push({ kind: 'up', store, key, r, rm, conflict, needBlob, bytes: needBlob ? r.size || 0 : 0 });
           }
           for (const [key, rm] of Object.entries(items)) {
             if (!key.startsWith(store + '/')) continue;
             const id = key.slice(store.length + 1), loc = byId.get(id);
-            if (rm.d) { if (loc && rm.u >= stamp(loc)) ops.push({ kind: 'delLocal', store, key, id }); continue; }
+            if (rm.d) { if (loc && rm.u >= stamp(loc)) ops.push({ kind: 'delLocal', store, key, id, loc }); continue; }
             if (tb[key] && tb[key] >= rm.u) continue;
             if (loc && stamp(loc) >= rm.u) continue;
             ops.push({ kind: 'down', store, key, loc, rm });
@@ -307,10 +311,33 @@ const Sync = (() => {
         // ② 同时做 6 条；任何一条失败都只影响它自己，不会拖垮整场同步
         const NAMES = { courses: '课程', files: '课件', notes: '笔记', sessions: '录音转写' };
         const nameOf = (store, r) => (r && (r.name || r.title)) || NAMES[store];
-        let up = 0, down = 0, del = 0;
+        let up = 0, down = 0, del = 0, indexChanged = false;
         const failed = [];
 
         const removedSessions = new Set();
+        // 网络请求可能比用户打字、删除或开始录音慢，落盘前重新核对。冲突交给下一轮处理。
+        function checkLocal(o, cur) {
+          const live = typeof State !== 'undefined' && State.live;
+          if (live && cur && ((o.store === 'sessions' && live.record?.id === cur.id) ||
+              (o.store === 'notes' && live.noteId === cur.id) ||
+              (o.store === 'courses' && live.course?.id === cur.id))) throw new Error('正在录音，稍后再同步');
+          if (tombs()[o.key] !== tb[o.key] || !!cur !== !!o.loc || (cur && stamp(cur) !== stamp(o.loc))) {
+            throw new Error('本机内容刚有变化，已保留本机改动');
+          }
+        }
+        async function applyDownload(o, r) {
+          if (!r.id || o.key !== o.store + '/' + r.id) throw new Error('云端记录编号不一致');
+          if (!o.loc) {
+            checkLocal(o, await DB.get(o.store, r.id));
+            return DB.put(o.store, r, { fromSync: true });
+          }
+          const saved = await DB.patch(o.store, r.id, cur => {
+            checkLocal(o, cur);
+            for (const k of Object.keys(cur)) delete cur[k];
+            Object.assign(cur, r);
+          }, { fromSync: true });
+          if (!saved) throw new Error('本机已删除，跳过下载');
+        }
         async function doOp(o) {
           if (o.kind === 'up') {
             if (o.conflict) {
@@ -323,15 +350,21 @@ const Sync = (() => {
             }
             await putJSON(`tingkeben/db/${o.key}.json`, pack(o.store, o.r));
             see(o.key, stamp(o.r));
-            // 合并而不是整条换掉：并行时「上传原文件」可能先跑完，它记下的 b / bAt 不能被冲掉
+            // 保留之前传成功的原文件版本，等新版上传成功后再更新。
             items[o.key] = Object.assign({}, items[o.key] || {}, { u: stamp(o.r) }); delete items[o.key].d;
-            up++; tick(`上传${NAMES[o.store]} · ${nameOf(o.store, o.r)}`);
-          } else if (o.kind === 'blob') {
+            indexChanged = true;
+            up++;
+            if (!o.needBlob) { tick(`上传${NAMES[o.store]} · ${nameOf(o.store, o.r)}`); return; }
+          }
+          if (o.kind === 'blob' || o.needBlob) {
             const blob = await DB.getBlob(o.r.id);
-            if (!blob) return; // 这台设备只同步过文字，原文件在另一台设备上，等它传
+            const cur = await DB.get('files', o.r.id);
+            if (!blob || !cur || (cur.blobAt || 0) !== (o.r.blobAt || 0)) throw new Error('课件刚有变化，稍后再上传');
             await req('PUT', `tingkeben/blob/${o.r.id}`, { body: blob, headers: { 'content-type': o.r.type || 'application/octet-stream' } });
-            // 并行时「上传课件」这条可能还没跑完，索引条目要自己兜底
-            items[o.key] = Object.assign({ u: stamp(o.r) }, items[o.key] || {}, { b: true }, o.r.blobAt ? { bAt: o.r.blobAt } : {});
+            items[o.key].b = true;
+            if (o.r.blobAt) items[o.key].bAt = o.r.blobAt;
+            else delete items[o.key].bAt;
+            indexChanged = true;
             tick(`上传课件原文件 · ${o.r.name}`, o.bytes);
           } else if (o.kind === 'down') {
             const r = await getJSON(`tingkeben/db/${o.key}.json`);
@@ -339,13 +372,14 @@ const Sync = (() => {
               // 索引里有、云端文件却没有（以前上传一半失败留下的）：以前每次都去下载、永远「没同步」。
               // 本机有这条就重新传上去；本机也没有就把这条索引作废
               if (o.loc) {
-                o.loc.updatedAt = o.rm.u;   // 和索引对齐，两边一致后就不会再来回
-                await putJSON(`tingkeben/db/${o.key}.json`, pack(o.store, o.loc));
-                await DB.put(o.store, o.loc, { fromSync: true });
+                checkLocal(o, await DB.get(o.store, o.loc.id));
+                const repair = { ...o.loc, updatedAt: o.rm.u };
+                await putJSON(`tingkeben/db/${o.key}.json`, pack(o.store, repair));
+                await applyDownload(o, repair);
                 items[o.key] = Object.assign({}, o.rm, { u: o.rm.u });
                 see(o.key, o.rm.u);
                 up++;
-              } else items[o.key] = { u: o.rm.u, d: 1 };
+              } else { items[o.key] = { u: o.rm.u, d: 1 }; indexChanged = true; }
               tick(`修复云端索引 · ${nameOf(o.store, o.loc)}`);
               return;
             }
@@ -353,10 +387,11 @@ const Sync = (() => {
             if (o.rm && o.rm.u > stamp(r)) r.updatedAt = o.rm.u;
             // 另一台设备换了原文件（比如 PPT 转成了 PDF）：本机旧的那份删掉，打开时再从云端拿新的
             const swapped = o.store === 'files' && o.loc && r.hasBlob && (r.blobAt || 0) !== (o.loc.blobAt || 0);
-            if (swapped) await DB.delBlob(o.loc.id).catch(() => {});
+            // 新版本原文件尚未上传成功时保留本机可用的旧版本。
+            if (swapped && (!o.rm.b || (o.rm.bAt || 0) !== (r.blobAt || 0))) throw new Error('新课件还在上传，暂时保留本机版本');
             // 老数据（v1）的原文件还挂在 files 记录的 blob 字段上、没搬进 blobs 表：下面整条换成云端那份
             // （云端那份不带 blob）原文件就跟着没了，所以先存进 blobs 表。存失败就抛错，这条先不换，下次再来。
-            // 云端换过原文件的（上一行已经删了本机旧的）不用留；blobs 表里已经有了（后台搬过了）也别拿旧的去盖
+            // 云端换过原文件的不用留；blobs 表里已经有了（后台搬过了）也别拿旧的去盖
             if (o.store === 'files' && o.loc && o.loc.blob && !swapped) {
               const cur = await DB.get('files', o.loc.id);   // 读最新的：后台可能刚搬完
               if (cur && cur.blob) {
@@ -367,16 +402,20 @@ const Sync = (() => {
             {
               // 两边都动过同一条：先把本机这份另存为冲突副本，再采用云端的
               // （本机这份正好是这台设备上一轮自己同步的版本 = 之后没改过，就不算冲突）
-              if (o.loc && lastSync && stamp(o.loc) > lastSync && stamp(r) > lastSync && seen[o.key] !== stamp(o.loc)) {
-                try {
-                  const dup = conflictCopy(o.store, o.loc, r);
-                  if (dup) { await DB.put(o.store, dup); up++; }
-                } catch (e) { /* 副本没存下来不影响主流程 */ }
+              if (o.loc && ((stamp(o.loc) > lastSync && stamp(r) > lastSync && seen[o.key] !== stamp(o.loc)) || carry[o.key] === o.rm.u)) {
+                const dup = conflictCopy(o.store, o.loc, r);
+                if (dup) {
+                  checkLocal(o, await DB.get(o.store, o.loc.id));
+                  await DB.put(o.store, dup);
+                }
               }
-              await DB.put(o.store, r, { fromSync: true }); see(o.key, stamp(r)); down++;
+              await applyDownload(o, r);
+              if (swapped) await DB.delBlob(o.loc.id);
+              see(o.key, stamp(r)); down++;
             }
             tick(`下载${NAMES[o.store]} · ${nameOf(o.store, r)}`);
           } else if (o.kind === 'delLocal') {
+            checkLocal(o, await DB.get(o.store, o.id));
             if (o.store === 'sessions') await DB.delByIndex('audio', 'sessionId', o.id);
             await DB.del(o.store, o.id, { fromSync: true });
             if (o.store === 'sessions') removedSessions.add(o.id);
@@ -389,6 +428,7 @@ const Sync = (() => {
               if (o.rm.b) await req('DELETE', `tingkeben/blob/${o.key.split('/')[1]}`).catch(() => {});
             }
             items[o.key] = { u: o.t, d: 1 };
+            indexChanged = true;
             del++;
             tick('删除云端的旧数据');
           }
@@ -404,6 +444,7 @@ const Sync = (() => {
             catch (e) {
               // 冲突副本还没存成就失败了：记下云端那个版本，下一轮继续按冲突处理，不能让它被直接覆盖
               if (o.kind === 'up' && o.conflict && !o.copied) carryNext[o.key] = o.rm.u;
+              if (o.kind === 'down' && o.loc && CONFLICT_OK.includes(o.store)) carryNext[o.key] = o.rm.u;
               failed.push({ kind: o.kind, key: o.key, name: nameOf(o.store, o.r || o.loc), msg: (e && e.message) || String(e) });
               tick('跳过 ' + (nameOf(o.store, o.r || o.loc) || o.key), 0);
             }
@@ -412,6 +453,19 @@ const Sync = (() => {
 
         // 等本轮笔记也下载完再清理引用，保留云端时间，避免把清理当成一次本机编辑。
         await unlinkSessions(removedSessions, null, true);
+
+        // 纯下载不必重读和重写索引。只有索引成功提交后才能清理本机删除记录；
+        // 否则断网重试时，旧索引中的已删内容会被再次下载。
+        let nextItems = items;
+        if (indexChanged) {
+          const commit = async () => {
+            nextItems = await mergeIndex(items);
+            for (const [k, v] of Object.entries(nextItems)) if (v.d && Date.now() - (v.u || 0) > TOMB_TTL) delete nextItems[k];
+            await putJSON('tingkeben/index.json', { ...remote, items: nextItems, at: Date.now() });
+          };
+          try { await commit(); }
+          catch (e) { await new Promise(r => setTimeout(r, 800)); await commit(); }
+        }
 
         // 只清掉本轮开始时就有、而且已经处理完的墓碑；失败的下次接着删。
         // 一定要重新读当前的墓碑再删：同步这几秒里用户新删的东西也写进了墓碑，
@@ -422,15 +476,6 @@ const Sync = (() => {
         for (const [k, t] of Object.entries(tb)) if (!failedDel.has(k) && tbNow[k] === t) delete tbNow[k];
         try { localStorage.setItem(TOMB, JSON.stringify(tbNow)); } catch (e) {}
 
-        // 写索引前重新读一次云端再合并：两台设备同时同步时不互相覆盖
-        let nextItems = items;
-        if (ops.length) {
-          nextItems = await mergeIndex(items);
-          for (const [k, v] of Object.entries(nextItems)) if (v.d && Date.now() - (v.u || 0) > TOMB_TTL) delete nextItems[k];
-          remote.items = nextItems; remote.at = Date.now();
-          try { await putJSON('tingkeben/index.json', remote); }
-          catch (e) { await new Promise(r => setTimeout(r, 800)); await putJSON('tingkeben/index.json', remote); }
-        }
         remoteItems = nextItems;
         try { localStorage.setItem(LAST, String(t0)); localStorage.setItem(SEEN, JSON.stringify(seenNext)); localStorage.setItem(CARRY, JSON.stringify(carryNext)); } catch (e) {}
         retryN = 0; lastResult = { up, down, del, failed: failed.length, failedList: failed.slice(0, 20).map(f => `${f.name || f.key}：${f.msg}`), at: Date.now() };
@@ -448,7 +493,15 @@ const Sync = (() => {
           try {
             await loadCourses();
             const h = location.hash.slice(1);
-            if (!h.startsWith('desk-') && !State.live && !/~board/.test(h)) route();
+            // 同步不能中断答题、回听、手写或正在输入的内容。保留当前页，离开再进时读取新版。
+            const busy = /^(desk|session|note|review|ask|vocab|wrong|marks|live)([-~]|$)/.test(h) ||
+              document.querySelector('#ex-submit, #modal:not([hidden]), #view :is(input,textarea,select,[contenteditable]):focus') ||
+              document.querySelector('#filter-files')?.value;
+            if (!busy && !State.live) {
+              const top = window.scrollY;
+              await route();
+              if (location.hash.slice(1) === h) window.scrollTo(0,top);
+            }
           } catch (e) { console.warn('[sync] 界面刷新失败，不影响数据', e); }
         }
         return { up, down, del, failed: failed.length };
@@ -478,8 +531,18 @@ const Sync = (() => {
     if (!f.hasBlob || !ready()) return f;
     if (!fetching.has(f.id)) fetching.set(f.id, (async () => {
       toast('正在从云端下载 ' + f.name + ' …');
-      const r = await req('GET', `tingkeben/blob/${f.id}`);
+      // 文字和原文件分开上传。两者的版本还没对上时，不要把旧 PPT 缓存成新版 PDF。
+      const key = 'files/' + f.id;
+      const matches = rm => rm?.b && !rm.d && (rm.bAt || 0) === (f.blobAt || 0);
+      if (!matches(remoteItems?.[key])) {
+        const idx = await getJSON('tingkeben/index.json');
+        if (!matches(idx?.items?.[key])) throw new Error('课件原文件尚未同步完成，请先在原设备同步后重试');
+      }
+      const r = await req('GET', `tingkeben/blob/${f.id}`, { allow404: true, timeout: TIMEOUT_BIG });
+      if (!r) throw new Error('云端还没有原文件，请先在原设备同步');
       const blob = await r.blob();
+      const cur = await DB.get('files', f.id);
+      if (!cur || (cur.blobAt || 0) !== (f.blobAt || 0)) throw new Error('下载期间课件已变化，请重新打开');
       await DB.putBlob(f.id, new Blob([blob], { type: f.type || blob.type }));
       return f;
     })().finally(() => fetching.delete(f.id)));
@@ -526,7 +589,7 @@ const Sync = (() => {
     if (old.cloudUrl && (old.cloudUrl !== url || (old.cloudUser || '') !== (j.name || ''))) { localStorage.removeItem(LAST); remoteItems = null; }   // 上一个账号的云端索引也不能拿来数
     disableVault();
     Settings.save({ cloudUrl: url, cloudToken: j.token, cloudUser: j.name || '', cloudRole: j.role || '' });
-    emit(); started = false; start(); syncNow({ silent: true });
+    emit(); start(); syncNow({ silent: true });
     return { pulled: false };
   }
   /* 云服务的其他接口：/me（用量）、/password、/admin/…（主人发邀请码、管账号） */
@@ -547,7 +610,7 @@ const Sync = (() => {
     disableVault();
     const patch = { cloudToken: '', cloudRole: '' };
     if (clearKeys) VAULT_KEYS.forEach(k => { if (/Key$/.test(k)) patch[k] = ''; });
-    Settings.save(patch); started = false; remoteItems = null; emit();   // 退出后云端索引作废，下次登录（可能换了账号）重新拿
+    Settings.save(patch); remoteItems = null; emit();   // 退出后云端索引作废，下次登录（可能换了账号）重新拿
   }
   // 课程和 AI 密钥分开授权。默认关闭，登录、退出和换账号均重置。
   // 开关独立于可复制的设置，每次检查都重新读取，另一标签页关闭后也能拦住延迟上传。
