@@ -152,14 +152,29 @@ const DB = (() => {
       return tx(store, 'readwrite', s => req2p(s.put(obj)));
     },
     get: (store, id) => tx(store, 'readonly', s => req2p(s.get(id))),
-    // 只改自己负责的字段：先读库里最新那条交给 fn 改，再写回；记录已被删就不写，返回 null。fn 返回 false 表示不用写
+    // 在同一个读写事务内读取、修改、写回。回调只做同步修改，避免两个保存任务同时拿到旧版本。
     async patch(store, id, fn, opts) {
-      const cur = await this.get(store, id);
-      if (!cur) return null;
-      if (fn(cur) === false) return cur;
-      await this.put(store, cur, opts);
-      return cur;
+      const local = SYNCED.includes(store) && !(opts && opts.fromSync);
+      let changed = false;
+      const current = await tx(store, 'readwrite', s => new Promise((resolve, reject) => {
+        const read = s.get(id);
+        read.onerror = () => reject(read.error);
+        read.onsuccess = () => {
+          try {
+            const cur = read.result;
+            if (!cur || fn(cur) === false) return resolve(cur || null);
+            if (local) cur.updatedAt = Date.now();
+            const write = s.put(cur);
+            write.onerror = () => reject(write.error);
+            write.onsuccess = () => { changed = true; resolve(cur); };
+          } catch (e) { reject(e); }
+        };
+      }));
+      if (changed && local && typeof Sync !== 'undefined') Sync.schedule();
+      return current;
     },
+    // 首页统计不需要反序列化每节课的完整转写，删除音频也只要主键。
+    count: (store, index, value) => tx(store, 'readonly', s => req2p(index ? s.index(index).count(value) : s.count())),
     del(store, id, opts) {
       if (SYNCED.includes(store) && !(opts && opts.fromSync) && typeof Sync !== 'undefined') Sync.tomb(store, id);
       const p = tx(store, 'readwrite', s => req2p(s.delete(id)));
@@ -168,11 +183,14 @@ const DB = (() => {
     all: (store) => tx(store, 'readonly', s => req2p(s.getAll())),
     byIndex: (store, index, value) => tx(store, 'readonly', s => req2p(s.index(index).getAll(value))),
     async delByIndex(store, index, value) {
-      const items = await this.byIndex(store, index, value);
-      if (SYNCED.includes(store) && typeof Sync !== 'undefined') items.forEach(i => Sync.tomb(store, i.id));
-      await tx(store, 'readwrite', s => { items.forEach(i => s.delete(i.id)); });
-      if (store === 'files') for (const i of items) await this.delBlob(i.id).catch(() => {});
-      return items.length;
+      const ids = await tx(store, 'readwrite', s => new Promise((resolve, reject) => {
+        const r = s.index(index).getAllKeys(value);
+        r.onerror = () => reject(r.error);
+        r.onsuccess = () => { r.result.forEach(id => s.delete(id)); resolve(r.result); };
+      }));
+      if (SYNCED.includes(store) && typeof Sync !== 'undefined') ids.forEach(id => Sync.tomb(store, id));
+      if (store === 'files') for (const id of ids) await this.delBlob(id).catch(() => {});
+      return ids.length;
     },
     /* ---- 课件原文件（单独一张表，列课件时不会把它们读进内存） ---- */
     getBlob: id => tx('blobs', 'readonly', s => req2p(s.get(id)))

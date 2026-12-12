@@ -310,6 +310,7 @@ const Sync = (() => {
         let up = 0, down = 0, del = 0;
         const failed = [];
 
+        const removedSessions = new Set();
         async function doOp(o) {
           if (o.kind === 'up') {
             if (o.conflict) {
@@ -376,7 +377,10 @@ const Sync = (() => {
             }
             tick(`下载${NAMES[o.store]} · ${nameOf(o.store, r)}`);
           } else if (o.kind === 'delLocal') {
-            await DB.del(o.store, o.id, { fromSync: true }); if (o.store === 'sessions') await DB.delByIndex('audio', 'sessionId', o.id); del++;
+            if (o.store === 'sessions') await DB.delByIndex('audio', 'sessionId', o.id);
+            await DB.del(o.store, o.id, { fromSync: true });
+            if (o.store === 'sessions') removedSessions.add(o.id);
+            del++;
             tick(`删除${NAMES[o.store]}（另一台设备删的）`);
           } else if (o.kind === 'delRemote') {
             // 不再吞错误：删不掉的墓碑要留着，否则下次会「删掉的笔记又回来了」
@@ -405,6 +409,9 @@ const Sync = (() => {
             }
           }
         }));
+
+        // 等本轮笔记也下载完再清理引用，保留云端时间，避免把清理当成一次本机编辑。
+        await unlinkSessions(removedSessions, null, true);
 
         // 只清掉本轮开始时就有、而且已经处理完的墓碑；失败的下次接着删。
         // 一定要重新读当前的墓碑再删：同步这几秒里用户新删的东西也写进了墓碑，

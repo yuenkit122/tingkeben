@@ -3008,19 +3008,23 @@ const Deadlines = (() => {
   function left(t) {
     const h = (t - Date.now()) / 3600e3;
     if (h < 0) return '已过';
-    if (h < 24) return `还剩 ${Math.max(1, Math.round(h))} 小时`;
+    if (h < 1) return `还剩 ${Math.max(1, Math.ceil(h * 60))} 分钟`;
+    if (h < 24) return `还剩 ${Math.floor(h)} 小时`;
     return `还剩 ${Math.round(h / 24)} 天`;
   }
   function addModal(after) {
     modal(`<h2>添加截止日期</h2>
       <div class="field"><label for="dl-n">内容</label><input id="dl-n" type="text" placeholder="例如 Assignment 1 提交"></div>
-      <div class="field"><label for="dl-c">课程</label><select id="dl-c"><option value="">不选</option>${State.courses.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="dl-c">课程</label><select id="dl-c"><option value="">不选</option>${State.courses.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></div>
       <div class="field"><label for="dl-t">截止时间</label><input id="dl-t" type="datetime-local"></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="dl-go">添加</button></div>`, (box, close) => {
       $('#dl-go', box).onclick = () => {
         const name = $('#dl-n', box).value.trim(), t = new Date($('#dl-t', box).value).getTime();
         if (!name || !t) { toast('内容和时间都要填'); return; }
-        const d = load(); d.items.push({ id: DB.uid('d_'), name, course: $('#dl-c', box).value, due: t, manual: true }); save(d);
+        if (t <= Date.now()) { toast('请选择将来的截止时间'); return; }
+        const courseId = $('#dl-c', box).value;
+        const course = State.courses.find(c => c.id === courseId);
+        const d = load(); d.items.push({ id: DB.uid('d_'), name, courseId, course: course ? course.name : '', due: t, manual: true }); save(d);
         close(); after && after();
       };
     });
@@ -3523,8 +3527,23 @@ async function deleteSession(id) {
   const s = await DB.get('sessions', id);
   await DB.delByIndex('audio', 'sessionId', id);
   await DB.del('sessions', id);
-  const notes = s && s.courseId ? await DB.byIndex('notes', 'courseId', s.courseId) : await DB.all('notes');
-  for (const n of notes) if (noteSessionIds(n).includes(id)) await setNoteSessions(n, noteSessionIds(n).filter(x => x !== id));
+  await unlinkSessions(new Set([id]), s && s.courseId);
+}
+
+// 只移除明确删掉的录音。保留还在同步中的其他 id，以及用户刚写下的内容。
+async function unlinkSessions(removed, courseId, fromSync = false) {
+  if (!removed.size) return;
+  const notes = courseId ? await DB.byIndex('notes', 'courseId', courseId) : await DB.all('notes');
+  for (const n of notes) {
+    if (!noteSessionIds(n).some(id => removed.has(id))) continue;
+    await DB.patch('notes', n.id, cur => {
+      const ids = noteSessionIds(cur);
+      const keep = ids.filter(id => !removed.has(id));
+      if (keep.length === ids.length) return false;
+      cur.sessionIds = keep;
+      if (!keep.includes(cur.sessionId)) cur.sessionId = keep[keep.length - 1] || '';
+    }, { fromSync });
+  }
 }
 
 /* ======================================================================
@@ -3554,15 +3573,14 @@ const Learn = (() => {
     flushT = setTimeout(async () => {
       const ids = [...dirty]; dirty.clear();
       for (const id of ids) {
-        const c = await DB.get('courses', id);
         const hit = vocCache.get(id);
-        if (c && hit && hit.course) { c.vocab = hit.course.vocab || {}; await DB.put('courses', c); }
+        if (hit && hit.course) await DB.patch('courses', id, c => { c.vocab = hit.course.vocab || {}; });
       }
     }, 1200);
   }
-  async function vocab(courseId) {
+  async function vocab(courseId, knownFiles) {
     if (vocCache.has(courseId)) return vocCache.get(courseId);
-    const [files, course] = await Promise.all([DB.byIndex('files', 'courseId', courseId), DB.get('courses', courseId)]);
+    const [files, course] = await Promise.all([knownFiles || DB.byIndex('files', 'courseId', courseId), DB.get('courses', courseId)]);
     const map = new Map();
     for (const f of files) for (const t of ((f.prep && f.prep.terms) || [])) {
       const k = String(t.en || '').toLowerCase().trim();
@@ -3969,7 +3987,7 @@ const Learn = (() => {
   }
 
   /* ==================== 6. 复习优先级（不花钱） ==================== */
-  function priority(notes, courses) {
+  function priority(notes, courses, courseId) {
     const out = [];
     const now = Date.now();
     for (const d of Deadlines.upcoming(10)) {
@@ -3978,6 +3996,8 @@ const Learn = (() => {
       const key = String(d.course || '');
       const course = d.courseId ? courses.find(c => c.id === d.courseId)
         : courses.find(c => key && (key.includes(c.code || '\u0000') || c.name.includes(key) || key.includes(shortName(c.name))));
+      if (courseId && (!course || course.id !== courseId)) continue;
+      if (!course && (key || d.courseId)) continue;
       const pool = notes.filter(n => (!course || n.courseId === course.id) && n.status !== 'generating');
       const picks = pool.map(n => {
         const p = Study.progress(n);
