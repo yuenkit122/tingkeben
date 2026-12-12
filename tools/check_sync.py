@@ -22,6 +22,7 @@ def check(browser, name, script):
         window.index = {items:{}};
         window.objects = {};
         window.fetch = async (url, opts) => {
+            if(url.endsWith('/login'))return Response.json({token:'mock', name:'tester'});
             const key = url.split('/r2/tingkeben/')[1], method = opts.method;
             calls.push(method + ' ' + key);
             const override = await window.intercept?.(key, method);
@@ -48,6 +49,39 @@ def check(browser, name, script):
         print('OK', name)
     finally:
         page.close()
+
+
+# 使用虚拟时钟驱动自动同步；数据库读写、事务通知和同步逻辑均用项目原实现。
+CLOCK = """
+    const nativeWait = window.setTimeout.bind(window);
+    let now=Date.now(), serial=0, hidden=false, online=true;
+    Date.now=()=>now;
+    const queue=new Map();
+    const set=(fn,delay,repeat=0)=>{queue.set(++serial,{fn,at:now+delay,repeat});return serial};
+    window.setTimeout=(fn,d)=>set(fn,d);
+    window.setInterval=(fn,d)=>set(fn,d,d);
+    window.clearInterval=window.clearTimeout=id=>queue.delete(id);
+    const advance=async ms=>{
+        const until=now+ms;
+        for (;;) {
+            const next=[...queue].sort((a,b)=>a[1].at-b[1].at)[0];
+            if (!next || next[1].at > until) break;
+            const [id,job]=next;
+            now=job.at;
+            if (job.repeat) job.at+=job.repeat;
+            else queue.delete(id);
+            await job.fn();
+            while(Sync.status().running) await new Promise(r=>nativeWait(r,1));
+        }
+        now=until;
+    };
+    Object.defineProperty(document,'hidden',{get:()=>hidden});
+    Object.defineProperty(document,'visibilityState',{get:()=>hidden?'hidden':'visible'});
+    Object.defineProperty(navigator,'onLine',{get:()=>online});
+    const reads=[], original=DB.all;
+    DB.all=st=>{reads.push(st); return original(st)};
+    const polls=()=>calls.filter(s=>s==='GET index.json').length;
+"""
 
 
 def run(browser):
@@ -129,6 +163,106 @@ def run(browser):
         index.items['sessions/s']={u:2,d:1};
         await Sync.syncNow();
         assert(await DB.get('sessions','s') && await DB.count('audio')===1, '正在录音时删除了音频');
+    """)
+
+
+    check(browser, "录音转写连续保存 40 次，关闭自动同步时仅首次统计读取四张表", CLOCK + """
+        State.live={record:{id:'lecture'}};
+        for (let i=0;i<40;i++) {
+            await DB.put('sessions',{id:'lecture',text:'sample '+i});
+            await advance(1500);
+        }
+        assert(reads.length===4 && Sync.status().pending===1 && !calls.length, '录音保存重复加载 '+reads.length);
+        State.live=null;
+        Sync.schedule(2000);
+        await advance(1000);
+        assert(reads.length===5 && reads.at(-1)==='sessions', '停止录音后没有按需刷新统计');
+    """)
+    check(browser, "录音时一分钟上传最新内容一次，结束后两秒补传", CLOCK + """
+        Sync.setAuto(true); Sync.start(); await advance(3000);
+        reads.length=0; calls.length=0;
+        State.live={record:{id:'lecture'}};
+        for(let i=0;i<40;i++) {
+            await DB.put('sessions',{id:'lecture',text:'sample '+i});
+            await advance(1500);
+        }
+        await advance(1000);
+        const uploads=()=>calls.filter(x=>x==='PUT db/sessions/lecture.json').length;
+        const latest=()=>JSON.parse(objects['db/sessions/lecture.json']).text;
+        assert(uploads()===1 && latest()==='sample 39' && reads.length<=6,'录音同步不符合预期');
+        await DB.put('sessions',{id:'lecture',text:'final'});
+        State.live=null; Sync.schedule(2000);
+        await advance(2200);
+        assert(uploads()===2 && latest()==='final','停止后未及时补传');
+    """)
+    check(browser, "请求等待时退出再登录，不会复用旧索引或漏掉新账号的首次核对", """
+        let first=true;
+        window.intercept=async (key,method)=>{
+            if (!first || key!=='index.json') return;
+            first=false;
+            Sync.logout(false);
+            await Sync.login('https://offline.invalid','mock','tester');
+            return Response.json({items:{'notes/stale':{u:10}}});
+        };
+        await Sync.syncNow();
+        await Sync.syncNow();
+        assert(calls.filter(x=>x==='GET index.json').length===2 && !calls.some(x=>x.includes('stale')), '复用了旧账号的任务');
+    """)
+    check(browser, "空闲每轮仍看云端索引，手动同步、超时、原文件与数据写入触发重新核对", CLOCK + """
+        Sync.setAuto(true); Sync.start();
+        await advance(2000);
+        const first=polls(); reads.length=0;
+        await advance(90000);
+        assert(first===1 && polls()===4 && reads.length===0, '空闲三轮仍重复取正文 '+reads.length);
+        await advance(30000);
+        assert(reads.length===4, '未按期完整复查');
+        reads.length=0;
+        await Sync.syncNow();
+        assert(reads.length===4,'手动同步没有完整检查');
+        await DB.putBlob('new-file',new Blob(['test']));
+        reads.length=0;
+        await advance(30000);
+        assert(reads.length===4,'本机原件变化被忽略');
+        await DB.put('notes',{id:'n',title:'local',updatedAt:2},{fromSync:true});
+        await advance(30000);
+        assert(index.items['notes/n']?.u===2, '本机写入未同步');
+        await advance(30000);
+        index.items['notes/n2']={u:5};
+        objects['db/notes/n2.json']=JSON.stringify({id:'n2',title:'new',updatedAt:5});
+        await advance(30000);
+        assert((await DB.get('notes','n2'))?.title==='new', '云端变化未下载');
+        await advance(30000);
+        Sync.tomb('notes','gone');
+        await advance(2000);
+        assert(index.items['notes/gone']?.d===1,'删除未同步');
+    """)
+    check(browser, "断网、后台、重新登录和关闭自动同步，不重复轮询且恢复后同步本机改动", CLOCK + """
+        Sync.setAuto(true); Sync.start(); Sync.start();
+        await advance(2000);
+        online=false; window.dispatchEvent(new Event('offline'));
+        await DB.put('notes',{id:'n1',title:'offline'});
+        const before=polls();
+        await advance(90000);
+        assert(polls()===before && !queue.size, '离线仍有轮询任务');
+        online=true; window.dispatchEvent(new Event('online'));
+        await advance(2000);
+        assert(index.items['notes/n1'],'联网未补传');
+        hidden=true; document.dispatchEvent(new Event('visibilitychange'));
+        await advance(90000);
+        assert(!queue.size,'后台仍有空转定时器');
+        hidden=false; document.dispatchEvent(new Event('visibilitychange'));
+        await advance(2500);
+        Sync.logout(false);
+        await advance(90000);
+        assert(!queue.size,'退出后还有轮询');
+        await Sync.login('https://offline.invalid','mock','tester');
+        await advance(2000);
+        const logged=polls();
+        await advance(60000);
+        assert(polls()===logged+2,'重登漏同步或重复同步');
+        Sync.setAuto(false);
+        await advance(90000);
+        assert(!queue.size && polls()===logged+2,'自动同步关闭后还在轮询');
     """)
 
 
