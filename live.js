@@ -253,13 +253,14 @@ class LiveTranscriber {
   open(isRotation) {
     const ws = new WebSocket(this.url());
     ws._ready = false;
-    ws.onopen = () => ws.send(JSON.stringify(this.setupMessage()));
+    ws.onopen = () => { if (!this.stopping) ws.send(JSON.stringify(this.setupMessage())); };
     ws.onmessage = async ev => {
       let raw = ev.data;
       if (raw instanceof Blob) raw = await raw.text();
+      if (this.finished) return;
       let msg; try { msg = JSON.parse(raw); } catch (e) { return; }
       if (msg.setupComplete) {
-        if (ws._retired) return;   // 已经被换下去的连接晚到的握手：不能再把它当成正在用的那条
+        if (ws._retired || this.stopping) return;   // 停止时仍接收最后的文字，但不再接手新连接
         ws._ready = true; this.retries = 0;
         if (isRotation && this.ws && this.ws !== ws) {
           const old = this.ws;
@@ -354,12 +355,13 @@ class LiveTranscriber {
     clearTimeout(this.rotateTimer); clearTimeout(this.retryTimer);
     if (this._online) window.removeEventListener('online', this._online);
     const ws = this.ws;
+    try { this.pending && this.pending.close(); } catch (e) {}
     if (ws && ws.readyState === 1) {
       try { ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
       await new Promise(r => setTimeout(r, 2500)); // 等最后一句转写回来
-      try { ws.close(); } catch (e) {}
     }
-    try { this.pending && this.pending.close(); } catch (e) {}
+    this.finished = true;
+    try { ws && ws.close(); } catch (e) {} // 还在等待握手时点停止，也要关掉
   }
 }
 
@@ -389,6 +391,7 @@ class LiveSession {
     this.buffer = ''; this.bufferStart = null; this.flushTimer = null;
     this.translating = false; this.tq = [];
     this.audioChunks = []; this.audioIdx = 0; this.saveTimer = null;
+    this.pendingWrites = new Set();
     this.vocab = [];
   }
   async start() {
@@ -451,12 +454,12 @@ class LiveSession {
     const onChunk = (pcm, rms) => {
       if (this.stopped) return;
       this.newSamples += pcm.length;
+      if (s.saveAudio) { this.audioChunks.push(pcm); if (this.audioChunks.length >= 600) this.flushAudio(); }
       this.transcriber.sendAudio(pcm);
       this.onLevel && this.onLevel(rms);
       if (rms > 0.02) this.loudNoText = (this.loudNoText || 0) + 1;   // 明显有人在说话、却一直没出字的时长（每块 0.1 秒）
       // 声音够响就算「在说话」，用来判断老师有没有停顿（只录英文时按停顿断句）
       if (rms > 0.008) { this.lastLoudAt = Date.now(); this.heard(); }
-      if (s.saveAudio) { this.audioChunks.push(pcm); if (this.audioChunks.length >= 600) this.flushAudio(); }
     };
     // 麦克风中途断了：自动重新打开一次（会用系统当前的输入设备），打不开就明说
     const onLost = async which => {
@@ -490,7 +493,7 @@ class LiveSession {
     // 切走再回来：屏幕常亮会被系统收回，音频也可能被暂停，回来时都补上（iPad 上最常见）
     // 切到后台 / 页面要关掉时：还有没存的转写（等着 1.5 秒后存的那次）就马上存，免得被系统挂起或关窗时丢掉最后几句
     this._flush = () => {
-      if (this.stopped || this.closed) return;
+      if (this.closed) return;
       const hasAudio = this.audioChunks.length > 0;
       if (hasAudio) this.flushAudio();
       if (!this.saveTimer && !hasAudio) return;
@@ -662,6 +665,7 @@ class LiveSession {
     this.segments.push(seg);
     seg.queuedAt = Date.now();
     this.tq.push(seg);
+    this.scheduleSave(); // 翻译可能一直没返回，先保存已经听到的原文
     this.emit();
     this.pump();
   }
@@ -741,10 +745,12 @@ class LiveSession {
     while (this.tq.length) {
       const wait = (this.lastCall || 0) + this.gap - Date.now();
       if (wait > 0) await sleep(wait);
+      if (this.closed || !this.tq.length) break; // 停止时可能已清空待翻译队列
       // 句子还不够一批、也没等太久：再等等，让后面的句子一起翻（停止录音时不等）
       const age = Date.now() - (this.tq[0].queuedAt || 0);
       if (!this.stopped && this.tq.length < P.min && age < P.hold) { await sleep(Math.min(250, P.hold - age)); continue; }
       const batch = this.tq.splice(0, P.max);
+      const originals = batch.map(g => g.en);
       batch.forEach(s => { s.status = 'translating'; });
       this.emit();
       const done = this.segments.filter(s => s.status === 'done').slice(-P.ctx).map(s => ({ en: s.en, zh: s.zh }));
@@ -756,6 +762,7 @@ class LiveSession {
           context: done, glossary: this.glossary, courseName: this.course?.name, vocab: this.vocab, lean: P.lean,
           // 流式：中文一边出来一边显示
           onPartial: zh => {
+            if (this.closed) return;
             batch.forEach((seg, i) => { if (zh['s' + i]) { seg.zh = zh['s' + i]; seg.status = 'streaming'; } });
             if (Date.now() - lastPaint > 120) { lastPaint = Date.now(); this.emit(); }
           },
@@ -774,7 +781,7 @@ class LiveSession {
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
         this.gap = Math.max(minGap, this.gap * 0.9);
       } catch (e) {
-        if (e.status === 429) {
+        if (e.status === 429 && !this.closed) {
           // 额度到了：放慢节奏，把这批放回队列稍后再翻
           this.gap = Math.min(Math.max(this.gap, 3000) * 2, 60000);
           batch.forEach(s => { s.status = 'pending'; });
@@ -790,16 +797,24 @@ class LiveSession {
           if (e.status === 401 || e.status === 403) this.onError && this.onError(e.message);
         }
       }
-      this.emit();
-      if (this.closed) await this.patchSaved(batch); else this.scheduleSave();
+      if (this.closed) await this.patchSaved(batch, originals);
+      else { this.emit(); this.scheduleSave(); }
     }
     this.translating = false;
   }
   /* 已经收尾以后才翻完的句子：读库里最新的那条，只改这几句（不动标题、分段等后来改过的东西） */
-  async patchSaved(batch) {
+  async patchSaved(batch, originals) {
     try {
+      await this.finalWrite;
       await DB.patch('sessions', this.record.id, rec => {
-        for (const g of batch) { const x = (rec.segments || []).find(y => y.id === g.id); if (x) Object.assign(x, { en: g.en, zh: g.zh, raw: g.raw, important: g.important, by: g.by, status: g.status }); }
+        let changed = false;
+        batch.forEach((g, i) => {
+          const x = (rec.segments || []).find(y => y.id === g.id);
+          if (!x || x.status === 'done' || x.en !== originals[i]) return;
+          Object.assign(x, { en: g.en, zh: g.zh, raw: g.raw, important: x.important || g.important, by: g.by, status: g.status });
+          changed = true;
+        });
+        return changed;
       });
     } catch (e) {}
   }
@@ -843,27 +858,39 @@ class LiveSession {
     if (this.saveTimer || this.closed) return;
     this.saveTimer = setTimeout(() => { this.saveTimer = null; this.save().catch(e => { if (!this.saveWarned) { this.saveWarned = true; this.onError && this.onError('转写内容存不进本机：' + (e.message || e) + '。可能是存储空间满了，先别关这一页。'); } }); }, 1500);
   }
+  async write(store, value) {
+    const p = DB.put(store, value);
+    this.pendingWrites.add(p);
+    try { await p; } finally { this.pendingWrites.delete(p); }
+  }
   async save() {
     this.record.segments = this.segments.map(({ id, t, en, zh, raw, important, starred, confused, gap, by, status }) => ({ id, t, en, zh, raw, important, starred, confused, gap, by, status }));
     this.record.glossary = this.glossary;
     this.record.duration = this.endSec != null ? this.endSec : this.elapsed();
-    await DB.put('sessions', this.record);
+    await this.write('sessions', this.record);
   }
   async flushAudio() {
     if (!this.audioChunks.length) return;
     const blob = new Blob(this.audioChunks, { type: 'application/octet-stream' });
     this.audioChunks = [];
     const idx = this.audioIdx++;   // 先占号：两次 flush 挨得很近时不会抢到同一个序号
-    try { await DB.put('audio', { id: this.record.id + '_' + String(idx).padStart(4, '0'), sessionId: this.record.id, idx, blob }); }
+    try { await this.write('audio', { id: this.record.id + '_' + String(idx).padStart(4, '0'), sessionId: this.record.id, idx, blob }); }
     catch (e) { if (!this.audioWarned) { this.audioWarned = true; this.onError && this.onError('录音音频存不进本机（' + (e.message || e) + '），可能是存储空间满了。文字转写还在继续。'); } }
   }
-  async stop() {
+  stop() {
+    // 收尾时从工作台切到录音页再次点停止，共用一次收尾和计费。
+    if (!this.stopPromise) this.stopPromise = this.finish();
+    return this.stopPromise;
+  }
+  async finish() {
     this.stopped = true; clearTimeout(this.draftTimer); clearInterval(this.quietTimer); clearInterval(this.segTimer);
     clearTimeout(this.saveTimer); this.saveTimer = null;
-    if (this._vis) document.removeEventListener('visibilitychange', this._vis);
-    if (this._flush) window.removeEventListener('pagehide', this._flush);
     this.capture && this.capture.stop();
     this.endSec = this.elapsed();   // 时长在停止采集这一刻定下来。以前等转写、等翻译收尾的那二十几秒也算进时长，接着录时时间轴就往后错
+    this.record.endedAt = Date.now();
+    // 先提交剩余音频和当前文字。转写、翻译收尾最长要等二十多秒，期间用户可能已经锁屏。
+    this.flushAudio();
+    this.save().catch(() => {}); // 最终保存还会重试并报告错误
     await (this.transcriber && this.transcriber.stop());
     this.flushBuffer();
     // 停的时候正好断着网：最后那段没送出去的声音不会有文字，留个记号
@@ -875,13 +902,16 @@ class LiveSession {
     // 20 秒还没翻完的句子不再在后台接着翻（录音回看页有「补翻」）。以前翻译循环停了以后还一直跑，
     // 每翻完一批就把内存里这份旧记录整条写回去：时长越写越长，你在回看页改的标题、转写也会被盖掉。
     this.tq.forEach(g => { g.status = 'pending'; }); this.tq.length = 0;
-    this.record.endedAt = Date.now();
-    await this.flushAudio();
+    if (this._vis) document.removeEventListener('visibilitychange', this._vis);
+    if (this._flush) window.removeEventListener('pagehide', this._flush);
+    // 包括停止前自动分块或切后台触发的写入，全部完成后才能进入回放或续录。
+    while (this.pendingWrites.size) await Promise.allSettled(this.pendingWrites);
     // 最后这次存盘失败（多半是存储满了）也要把录音正常收掉，不然按钮一直卡在「正在收尾…」、侧栏一直显示在录。
     // 前面每隔一两秒都存过，丢的最多是最后几句；失败原因记在 saveError 里，界面上会提示。
     clearTimeout(this.saveTimer); this.saveTimer = null;
-    try { await this.save(); } catch (e) { this.saveError = e; }
-    this.closed = true;   // 之后这个对象不再整条写库
+    this.closed = true;   // 之后翻译才返回的，只补仍未编辑的句子
+    this.finalWrite = this.save();
+    try { await this.finalWrite; } catch (e) { this.saveError = e; }
     try { AI.Costs.add('live', { sec: Math.round(this.newSamples / 16000), sessions: 1 }); } catch (e) {}
     try { this.wake && this.wake.release(); } catch (e) {}
     return this.record;
