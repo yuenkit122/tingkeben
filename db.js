@@ -72,6 +72,19 @@ const DB = (() => {
     }
   }
 
+  // 列表只缓存摘要。事务提交后再通知，跨标签页只发送表名，不发送学习内容。
+  const changes = new EventTarget();
+  const notify = store => changes.dispatchEvent(new CustomEvent('change', { detail: store }));
+  let channel;
+  try {
+    channel = new BroadcastChannel('tingkeben.library');
+    channel.onmessage = e => { if (SYNCED.includes(e.data)) notify(e.data); };
+  } catch (e) {} // 旧浏览器恢复到前台时重新读取
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !channel) notify(null); });
+    window.addEventListener('pageshow', e => { if (e.persisted) notify(null); });
+  }
+
   async function txOnce(store, mode, fn) {
     const db = await open();
     return new Promise((resolve, reject) => {
@@ -82,7 +95,13 @@ const DB = (() => {
       let result;
       // 请求失败时必须显式 reject：原来只写了 .then，失败时会留下没人处理的 rejection
       Promise.resolve(fn(s)).then(r => { result = r; }, err => reject(err));
-      t.oncomplete = () => resolve(result);
+      t.oncomplete = () => {
+        if (mode === 'readwrite' && SYNCED.includes(store)) {
+          notify(store);
+          try { channel?.postMessage(store); } catch (e) {}
+        }
+        resolve(result);
+      };
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });
@@ -146,20 +165,36 @@ const DB = (() => {
 
   return {
     STORES,
+    onChange: fn => changes.addEventListener('change', e => fn(e.detail)),
     // 课程/课件/笔记/录音改动时记下时间，云同步按这个判断哪边新
     put(store, obj, opts) {
       if (SYNCED.includes(store) && !(opts && opts.fromSync)) { obj.updatedAt = Date.now(); typeof Sync !== 'undefined' && Sync.schedule(); }
       return tx(store, 'readwrite', s => req2p(s.put(obj)));
     },
     get: (store, id) => tx(store, 'readonly', s => req2p(s.get(id))),
-    // 只改自己负责的字段：先读库里最新那条交给 fn 改，再写回；记录已被删就不写，返回 null。fn 返回 false 表示不用写
+    // 在同一个读写事务内读取、修改、写回。回调只做同步修改，避免两个保存任务同时拿到旧版本。
     async patch(store, id, fn, opts) {
-      const cur = await this.get(store, id);
-      if (!cur) return null;
-      if (fn(cur) === false) return cur;
-      await this.put(store, cur, opts);
-      return cur;
+      const local = SYNCED.includes(store) && !(opts && opts.fromSync);
+      let changed = false;
+      const current = await tx(store, 'readwrite', s => new Promise((resolve, reject) => {
+        const read = s.get(id);
+        read.onerror = () => reject(read.error);
+        read.onsuccess = () => {
+          try {
+            const cur = read.result;
+            if (!cur || fn(cur) === false) return resolve(cur || null);
+            if (local) cur.updatedAt = Date.now();
+            const write = s.put(cur);
+            write.onerror = () => reject(write.error);
+            write.onsuccess = () => { changed = true; resolve(cur); };
+          } catch (e) { reject(e); }
+        };
+      }));
+      if (changed && local && typeof Sync !== 'undefined') Sync.schedule();
+      return current;
     },
+    // 首页统计不需要反序列化每节课的完整转写，删除音频也只要主键。
+    count: (store, index, value) => tx(store, 'readonly', s => req2p(index ? s.index(index).count(value) : s.count())),
     del(store, id, opts) {
       if (SYNCED.includes(store) && !(opts && opts.fromSync) && typeof Sync !== 'undefined') Sync.tomb(store, id);
       const p = tx(store, 'readwrite', s => req2p(s.delete(id)));
@@ -168,11 +203,14 @@ const DB = (() => {
     all: (store) => tx(store, 'readonly', s => req2p(s.getAll())),
     byIndex: (store, index, value) => tx(store, 'readonly', s => req2p(s.index(index).getAll(value))),
     async delByIndex(store, index, value) {
-      const items = await this.byIndex(store, index, value);
-      if (SYNCED.includes(store) && typeof Sync !== 'undefined') items.forEach(i => Sync.tomb(store, i.id));
-      await tx(store, 'readwrite', s => { items.forEach(i => s.delete(i.id)); });
-      if (store === 'files') for (const i of items) await this.delBlob(i.id).catch(() => {});
-      return items.length;
+      const ids = await tx(store, 'readwrite', s => new Promise((resolve, reject) => {
+        const r = s.index(index).getAllKeys(value);
+        r.onerror = () => reject(r.error);
+        r.onsuccess = () => { r.result.forEach(id => s.delete(id)); resolve(r.result); };
+      }));
+      if (SYNCED.includes(store) && typeof Sync !== 'undefined') ids.forEach(id => Sync.tomb(store, id));
+      if (store === 'files') for (const id of ids) await this.delBlob(id).catch(() => {});
+      return ids.length;
     },
     /* ---- 课件原文件（单独一张表，列课件时不会把它们读进内存） ---- */
     getBlob: id => tx('blobs', 'readonly', s => req2p(s.get(id)))
@@ -191,7 +229,7 @@ const DB = (() => {
   };
 })();
 
-/* 设置（API key 等）只存在本机 localStorage */
+/* 设置保存在 localStorage；密钥云同步需由用户在当前设备单独开启 */
 const Settings = (() => {
   const KEY = 'tingkeben.settings';
   const defaults = {
@@ -212,13 +250,14 @@ const Settings = (() => {
     cerebrasKey: '', cerebrasModel: 'llama-3.3-70b',
     mistralKey: '', mistralModel: 'mistral-small-latest',
     poolOff: {},
+    blockClassDeepSeek: false, // 本机课堂翻译保护，不跟随密钥同步，也不影响整理笔记和问 AI
     poolFallback: 'deepseek',
     draftMode: 'free',
     maxWaitSec: 6,
     translatePace: 'balanced',
     autoStudy: false,
     autoDiff: true,
-    liveEnglishOnly: true, // 默认只转写英文：录音的用途是课后整理笔记，中文实时翻译有自己的软件
+    liveEnglishOnly: true, // 仅听写不调用翻译。用户主动选择同传后，在本机记住该选择
     micId: '',
     r2Account: '', r2KeyId: '', r2Secret: '', r2Bucket: 'tingkeben',
     cloudUrl: '', cloudToken: '', cloudUser: '', cloudRole: '',
@@ -252,5 +291,14 @@ const Settings = (() => {
     if (typeof Sync !== 'undefined') Sync.onSettings(patch);
     return cache;
   }
+  // 其他标签页更改课堂费用限制时，当前页不能继续拿缓存里的旧值调用付费服务。
+  if (typeof window !== 'undefined') window.addEventListener('storage', e => {
+    if (e.key !== KEY || !cache || !e.newValue) return;
+    let next;
+    try { next = JSON.parse(e.newValue)?.blockClassDeepSeek; } catch { return; }
+    if (typeof next !== 'boolean' || next === cache.blockClassDeepSeek) return;
+    cache.blockClassDeepSeek = next;
+    window.dispatchEvent(new Event('class-policy-change'));
+  });
   return { load, save, defaults };
 })();

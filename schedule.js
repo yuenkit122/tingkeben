@@ -52,7 +52,7 @@ const Schedule = (() => {
     best.inMs = best.at - now;
     best.leftMs = best.end - now;
     best.today = best.at.toDateString() === now.toDateString();
-    best.tomorrow = best.at.toDateString() === new Date(now.getTime() + 864e5).toDateString();
+    best.tomorrow = best.at.toDateString() === new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toDateString();
     return best;
   }
 
@@ -136,7 +136,7 @@ const Schedule = (() => {
         <div class="field"><label for="sc-day">星期几</label><select id="sc-day">${DAY.map((d, i) => `<option value="${i}" ${i === now.getDay() ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
         <div class="field"><label>时间</label><div class="row"><input id="sc-start" type="time" value="09:00" style="max-width:130px"><span class="hint">到</span><input id="sc-end" type="time" value="11:00" style="max-width:130px"></div></div>
       </div>
-      <div class="hint">每周重复。放假或调课就在列表里删掉那一周；一门课一周上两次就加两条。</div>
+      <div class="hint">每周重复。每周上两次课，请分别添加。删除后会取消该时段的每周安排。</div>
       <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-close>取消</button><button class="btn primary" id="sc-save">添加</button></div>`, (box, close) => {
       $('#sc-save', box).onclick = () => {
         const cid = $('#sc-course', box).value;
@@ -144,7 +144,8 @@ const Schedule = (() => {
         if (!cid) { toast('先建一门课'); return; }
         const start = $('#sc-start', box).value || '09:00';
         let end = $('#sc-end', box).value || '';
-        if (!end || toMin(end) <= toMin(start)) end = fromMin(Math.min(23 * 60 + 59, toMin(start) + 120));
+        if (!end) end = fromMin(Math.min(23 * 60 + 59, toMin(start) + 120));
+        if (toMin(end) <= toMin(start)) { toast('结束时间应晚于开始时间'); return; }
         add({ courseId: cid, name: c ? c.name : '', day: Number($('#sc-day', box).value), start, end, room: $('#sc-room', box).value.trim() });
         close(); toast('已加入课表');
         if (after) after();

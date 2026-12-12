@@ -3,7 +3,7 @@
    发布新版本时：把下面的 V 和 index.html 里所有 ?v= 改成同一个新数字。
    （就算忘了改这里，只要你改了 index.html 的 ?v=，也不会读到旧文件。） */
 
-const V = '12102140';
+const V = '12121545';
 const CACHE = 'tkb-' + V;
 
 const BASE = self.location.href.replace(/sw\.js.*$/, '');
@@ -14,8 +14,8 @@ const withV = p => abs(p) + '?v=' + V;
 const SHELL = [
   abs(''), abs('index.html'),
   withV('styles.css'), withV('device.js'), withV('db.js'), withV('sync.js'),
-  withV('extract.js'), withV('ai.js'), withV('live.js'), withV('study.js'), withV('schedule.js'), withV('export.js'), withV('transcript-import.js'), withV('app.js'),
-  abs('manifest.webmanifest'),
+  withV('extract.js'), withV('ai.js'), withV('interpreter.js'), withV('live.js'), withV('study.js'), withV('schedule.js'), withV('export.js'), withV('transcript-import.js'), withV('home.js'), withV('playback.js'), withV('app.js'),
+  abs('manifest.webmanifest'), abs('campus.svg'),
   abs('icon-180.png'), abs('icon-192.png'), abs('icon-512.png'),
 ];
 
@@ -70,6 +70,9 @@ self.addEventListener('fetch', e => {
   const u = new URL(req.url);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
   if (u.pathname.endsWith('/sw.js')) return;
+  // 只缓存应用资源和列出的静态库。云同步、录音、AI 请求不得回退到过期缓存。
+  if (u.origin !== self.location.origin && !CDN.includes(u.href)) return;
+  if (u.origin === self.location.origin && !u.href.startsWith(BASE)) return;
 
   // 页面本身：先联网（保证一打开就是最新版）；断网、或者 2.5 秒还没回来（教室 WiFi 连着但很慢），就先用缓存里的
   if (req.mode === 'navigate') {
