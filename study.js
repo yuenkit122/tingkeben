@@ -99,7 +99,7 @@ function splitPages(text) {
    进度条：所有 AI 生成任务都登记在这里，页面里和左下角都能看到进度
    ====================================================================== */
 const Jobs = (() => {
-  const map = new Map(); let tray = null, timer = null;
+  const map = new Map(); let tray = null, timer = null, dirty = false;
   /* 进度的依据：AI 实际写出来的字数 ÷ 预计字数。预计字数用这台设备过去的实际字数校准，用得越多越准。
      没有字数的阶段（连接、识别）才按时间估。 */
   const KEY = 'tingkeben.jobhist';
@@ -124,7 +124,7 @@ const Jobs = (() => {
       },
       len(n) { if (n > j.len) j.moved = Date.now(); j.len = n; return api; },
       sub(t) { j.sub = t; return api; },
-      done() { learn(j); map.delete(id); paint(); return api; },
+      done() { learn(j); map.delete(id); if (!map.size) pause(); paint(); return api; },
       get: () => j,
     };
     return api;
@@ -158,32 +158,52 @@ const Jobs = (() => {
   // 原地改数字：整块重写的话进度条的过渡动画永远播不出来，只会一格一格跳
   function update(el, j) {
     const p = Math.round(cur(j) * 100), compact = el.classList.contains('compact');
-    $('.prog-bar i', el).style.width = p + '%';
-    $('.prog-ring .fg', el).setAttribute('stroke-dashoffset', 100 - p);
-    $('.prog-ring em', el).textContent = p;
-    $('.prog-ring', el).setAttribute('aria-valuenow', p);
-    $('.prog-top b', el).textContent = compact ? j.label : j.phaseLabel;
-    $('.prog-n', el).textContent = note(j);
-    const t = compact ? j.phaseLabel : j.sub, sub = $('.prog-sub', el); sub.textContent = t; sub.hidden = !t;
+    const ring = $('.prog-ring', el);
+    if (ring.getAttribute('aria-valuenow') !== String(p)) {
+      $('.prog-bar i', el).style.width = p + '%';
+      $('.fg', ring).setAttribute('stroke-dashoffset', 100 - p);
+      $('em', ring).textContent = p;
+      ring.setAttribute('aria-valuenow', p);
+    }
+    const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+    setText($('.prog-top b', el), compact ? j.label : j.phaseLabel);
+    setText($('.prog-n', el), note(j));
+    const t = compact ? j.phaseLabel : j.sub, sub = $('.prog-sub', el);
+    setText(sub, t);
+    if (sub.hidden !== !t) sub.hidden = !t;
   }
   /* 页面里的进度块：el 里放一个 [data-job-slot="id"]，这里会自动刷新 */
   function paint() {
-    $$('[data-job-slot]').forEach(el => {
+    if (document.hidden) { dirty = true; return; }
+    dirty = false;
+    const slots = $$('[data-job-slot]');
+    slots.forEach(el => {
       const id = el.dataset.jobSlot, now = el.firstElementChild;
-      if (!map.has(id)) el.innerHTML = '';
+      if (!map.has(id)) { if (now) el.innerHTML = ''; }
       else if (now && now.dataset.job === id) update(now, map.get(id));
       else el.innerHTML = html(id);
     });
     // 左下角任务托盘：当前页面没显示的任务放这里
-    const shown = new Set($$('[data-job-slot]').map(el => el.dataset.jobSlot));
+    const shown = new Set(slots.map(el => el.dataset.jobSlot));
     const rest = [...map.keys()].filter(id => !shown.has(id));
     if (!tray) { tray = document.createElement('div'); tray.className = 'job-tray'; document.body.appendChild(tray); }
-    tray.hidden = !rest.length;
+    if (tray.hidden !== !rest.length) tray.hidden = !rest.length;
     const have = [...tray.children].map(el => el.dataset.job);
     if (have.join('\n') === rest.join('\n')) [...tray.children].forEach(el => update(el, map.get(el.dataset.job)));
     else tray.innerHTML = rest.map(id => html(id, true)).join('');
   }
-  function loop() { if (timer) return; timer = setInterval(() => { paint(); if (!map.size) { clearInterval(timer); timer = null; } }, 400); paint(); }
+  // 只暂停隐藏页面的进度显示，不中断生成、录音或保存。
+  function pause() { clearInterval(timer); timer = null; }
+  function loop() {
+    if (timer || document.hidden) return;
+    timer = setInterval(paint, 500);
+    paint();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pause();
+    else if (map.size) loop();
+    else if (dirty) paint();
+  });
   const slot = id => `<div data-job-slot="${esc(id)}">${html(id)}</div>`;
   return { start, slot, has: id => map.has(id), get: id => map.get(id), paint };
 })();
@@ -3128,7 +3148,7 @@ async function renderDesk(noteId) {
     const p = DeskPref.get();
     $$('.dk-gut', cols).forEach(g => g.remove());
     cols.classList.toggle('stacked', stacked());
-    const rcol = $('.dcol[data-col=right]', cols);
+    const rcol = $('.dcol[data-col=right]', cols), wasHidden = rcol.hidden;
     if (stacked()) {
       $$('.dcol', cols).forEach(c => { c.hidden = c.dataset.col === 'right' ? true : false; });
       cols.style.gridTemplateColumns = '1fr';
@@ -3162,6 +3182,11 @@ async function renderDesk(noteId) {
         c.classList.remove('dk-enter'); void c.offsetWidth; c.classList.add('dk-enter');
         setTimeout(() => c.classList.remove('dk-enter'), 340);
       }
+    }
+    if (wasHidden !== rcol.hidden) {
+      const caps = $('#captions', rcol);
+      if (!rcol.hidden && caps?._live) liveUI.queue(caps);
+      $('#l-clock', rcol)?._syncClock?.();
     }
     prevVis = nowVis;
   };
@@ -3331,6 +3356,7 @@ async function resumable(list) {
   return Date.now() - end < RESUME_WITHIN ? r : null;
 }
 /* 工作台右栏：实时转写翻译（和「课堂录音」页共用 liveUI） */
+document.addEventListener('visibilitychange', () => $('#dk-right #l-clock')?._syncClock?.());
 function deskLive(note, course, el) {
   const s = Settings.load();
   const sess = State.live;
@@ -3342,15 +3368,21 @@ function deskLive(note, course, el) {
     el.innerHTML = `
       <div class="dk-rec">
         <button class="recbtn" id="dk-start" aria-label="开始录音"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg></button>
-        <div><strong>开始录音</strong><div class="hint">${enOnly ? '只转写英文（不翻中文），录完用来整理笔记' : '实时转写英文 + 中文字幕'}<span id="dk-startmode"></span></div></div>
+        <div><strong>开始录音</strong><div class="hint">${enOnly ? '录完后可以用原文整理笔记' : '实时转写英文 + 中文字幕'}<span id="dk-startmode"></span></div></div>
       </div>
-      <label class="switch small" style="margin-top:10px"><input type="checkbox" id="dk-enonly" ${enOnly ? 'checked' : ''}>只录英文，不翻中文（省额度，笔记照样能整理）</label>
+      <label class="switch small" style="margin-top:10px"><input type="checkbox" id="dk-enonly" ${enOnly ? 'checked' : ''}>只保留转写原文，不生成中文翻译</label>
+      ${speechControls('dk', true)}
       ${audioSourcePickerHTML('dk-asrc')}
       ${!s.geminiKey ? '<div class="banner"><div class="grow">还没填 Gemini API key</div><a class="btn small primary" href="#settings~ai">去设置</a></div>' : ''}
       <div class="hint" style="margin-top:10px">开始录音后，这里会出现「★ 重点」和「❓ 没听懂」两个按钮。老师讲到关键处点一下，课后会单独列出来。</div>
       <div id="dk-prev" class="dk-prev"></div>`;
-    $('#dk-enonly', el).onchange = e => { Settings.save({ liveEnglishOnly: e.target.checked }); deskLive(note, course, el); };
-    bindAudioSourcePicker(el, 'dk-asrc', () => deskLive(note, course, el));
+    const redraw = () => {
+      const mode = $('#dk-speech',el).value, terms = $('#dk-terms',el).value;
+      deskLive(note,course,el);
+      if ($('#dk-speech',el)) { $('#dk-speech',el).value = mode; $('#dk-terms',el).value = terms; }
+    };
+    $('#dk-enonly',el).onchange = e => { Settings.save({ liveEnglishOnly:e.target.checked }); redraw(); };
+    bindAudioSourcePicker(el,'dk-asrc',redraw);
     (async () => {
       const list = await noteSessions(note);
       const host = $('#dk-prev', el); if (!host) return;
@@ -3367,7 +3399,8 @@ function deskLive(note, course, el) {
       try {
         const resume = await resumable(await noteSessions(note));
         if (!btn.isConnected || State.live) { btn.disabled = false; return; }
-        live = new LiveSession({ course, resume, onUpdate: segs => liveUI.update(segs), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+        live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+        configureSpeech(live,'dk',el);
         live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
         await live.start(); live.noteId = note.id; State.live = live;
         // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
@@ -3385,25 +3418,36 @@ function deskLive(note, course, el) {
     };
     return;
   }
-  liveUI.els = new Map(); liveUI.follow = true;
   el.innerHTML = `
     <div class="dk-live-top">
       <button class="recbtn on small" id="dk-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div class="clock" id="l-clock">0:00</div><span class="pill" id="l-status">实时转写中</span><div class="level"><i id="l-level"></i></div>
       <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="课后会用中文重新讲这一段">❓ 没听懂</button>
     </div>
+    <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
     <div class="banner" id="l-err" hidden></div>
     <div class="captions dk-caps" id="captions"></div>
     <div class="interim" id="interim"></div>
     <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>`;
   const box = $('#captions', el);
   box.style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px'); $('#interim', el).style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px');
-  box.addEventListener('scroll', () => { liveUI.follow = box.scrollTop + box.clientHeight > box.scrollHeight - 40; $('#l-jump', el).hidden = liveUI.follow; });
-  $('#l-jump', el).onclick = () => { liveUI.follow = true; box.scrollTop = box.scrollHeight; $('#l-jump', el).hidden = true; };
   $('#dk-mark', el).onclick = () => toast('已标记 ' + fmtTime(sess.mark()));
   $('#dk-cf', el).onclick = () => toast('记下了 ' + fmtTime(sess.confused()) + '，课后用中文重讲');
-  liveUI.update(sess.segments);
-  const tick = setInterval(() => { const c = $('#l-clock', el); if (!c || !State.live) { clearInterval(tick); return; } c.textContent = fmtTime(sess.elapsed()); }, 500);
+  liveUI.attach(box, sess);
+  liveUI.status(sess.connectionStatus || 'connecting');
+  const clock = $('#l-clock', el);
+  let tick;
+  clock._syncClock = () => {
+    if (!clock.isConnected || State.live !== sess || document.hidden || clock.closest('[hidden]')) {
+      clearInterval(tick); tick = null;
+      return;
+    }
+    const time = fmtTime(sess.elapsed());
+    if (clock.textContent !== time) clock.textContent = time;
+    liveUI.signal(sess);
+    if (!tick) tick = setInterval(clock._syncClock, 1000);
+  };
+  clock._syncClock();
   $('#dk-stop', el).onclick = async () => {
     const b = $('#dk-stop', el); b.disabled = true; $('#l-status', el).textContent = '正在收尾…';
     let rec = sess.record;

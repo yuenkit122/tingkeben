@@ -226,35 +226,116 @@ const Extract = (() => {
   }
 
   /* 从课件里挑出专业词，用来提高实时转写的准确度（Gemini customVocabulary） */
-  const STOP = new Set(('the a an and or of to in on for with by from as at is are was were be been this that these those it its into than then which who what when where how why can will may must should would could not no yes all any each more most other some such only own same so very just also about over under after before between through during without within upon per via our your their his her they them we you i he she us using use used based include includes including example examples chapter week lecture slide slides page topic unit learning objectives objective understand explain describe identify discuss overview summary introduction conclusion question questions answer answers figure table source copyright monash university malaysia').split(' '));
+  // 标题、页脚、网址中的常用词不占用识别词槽。只提高课件里实际出现的术语的优先级。
+  const STOP = new Set(`the a an and or of to in on for with by from as at is are was were be been this that these those it
+    its into than then which who what when where how why can will may must should would could not no yes
+    all any each more most other some such only own same so very just also about over under after before
+    between through during without within upon per via our your their his her they them we you i he she
+    us using use used based include includes including example examples chapter week lecture slide
+    slides page topic unit learning objectives objective understand explain describe identify discuss
+    overview summary introduction conclusion question questions answer answers figure table source
+    copyright monash university malaysia has have had do does did cannot might if but much many less
+    another every first second third last however because while often usually different important
+    possible following able apply define list compare analyse analyze consider refer provide given make
+    means called type types part main key review reading material materials content contents outcome
+    outcomes student students class lectures course tutorial tutorials session module school college
+    faculty education notes note text pages big issue issues book textbook edition pearson rights
+    reserved press published publisher publishing limited adapted reproduced permission australia access
+    online website http https www com org edu pdf ppt pptx moodle video link references reference
+    activity activities exercise exercises assessment assignment exam test section topics here there
+    please details click download required true false show shows made being since refers related result
+    either understanding better applied general involve involves improve further help author authors
+    oxford mcgraw hill`.split(/\s+/));
+  const BUSINESS_ACR = new Set(('AI HR HRM CRM ERP IT GDP GNP CPI VAT GST SST SME MNC B2B B2C C2C CSR ESG KPI SWOT PEST PESTEL PESTLE STP USP CEO CFO COO CMO IPO FDI WTO IMF GAAP IFRS IAS MFRS FIFO LIFO COGS EBIT EBITDA EPS ROA ROE ROI ROCE NPV IRR WACC CAPM DCF PV FV CVP BEP CLV CAC SEO SEM').split(' '));
+  const BUSINESS_TERM = /\b(?:statement of (?:financial position|cash flows)|cost of goods sold|return on (?:investment|assets|equity)|net present value|time value of money|gross domestic product|accounts (?:receivable|payable)|balance sheet|income statement|cash flows?|working capital|retained earnings|double[ -]entry|break[ -]even(?: point)?|accounting equation|trial balance|journal entr(?:y|ies)|(?:owner|shareholder)s?['’]s? equity|opportunity costs?|economies of scale|(?:price |income )?elasticity of (?:supply|demand)|marginal (?:cost|benefit|revenue|utility)|supply chain(?: management)?|(?:competitive|comparative) advantage|human resources?(?: management)?|market (?:segmentation|share|research|equilibrium)|marketing mix|brand equity|target market|consumer behaviou?r|corporate social responsibility|debit|credit|equity|assets|liabilities|revenue|expenses|depreciation|amorti[zs]ation|inflation)\b/gi;
+
+  // 录音启动时同步执行。大课件分散抽取开头、中间和结尾，短课件用不完的额度留给后面的文件。
+  function sampleVocabulary(raw, limit) {
+    if (raw.length <= limit) return raw;
+    const n = Math.floor(limit / 3), mid = Math.floor((raw.length - n) / 2);
+    if (n < 40) return raw.slice(0, limit).replace(/\b[A-Za-z0-9]+$/, '');
+    return [raw.slice(0, n).replace(/\b[A-Za-z0-9]+$/, ''),
+      raw.slice(mid, mid + n).replace(/^[A-Za-z0-9]+|\b[A-Za-z0-9]+$/g, ''),
+      raw.slice(-n).replace(/^[A-Za-z0-9]+/, '')].join('\n');
+  }
 
   function vocabulary(texts, max = 100) {
-    const score = new Map();
-    const add = (t, w) => { const k = t.trim(); if (k.length < 3 || k.length > 40) return; score.set(k, (score.get(k) || 0) + w); };
-    for (const raw of texts) {
-      const text = raw.replace(/\[第\d+页\]/g, ' ');
-      // 连续大写开头的词组：Double Entry, Statement of Financial Position
-      // 只在同一行里找词组（跨行拼起来的不算）
-      const phraseRe = /\b([A-Z][a-z]+(?:[ \t]+(?:of|and|the|&)?[ \t]*[A-Z][a-z]+){1,4})\b/g;
-      let m;
-      while ((m = phraseRe.exec(text))) {
-        const words = m[1].split(/[ \t]+/);
-        if (STOP.has(words[words.length - 1].toLowerCase())) continue;
-        add(m[1].replace(/[ \t]+/g, ' '), 3);
+    if (!(max > 0)) return [];
+    const docs = texts.filter(t => typeof t === 'string' && t.length);
+    const scores = new Map();
+    let budget = 180000;
+    const add = (term, priority, form = 0, key = term.toLowerCase()) => {
+      if (term.length > 40 || (term !== 'IT' && STOP.has(key))) return;
+      const hit = scores.get(key);
+      if (!hit) scores.set(key, { term, priority, form, count: 1 });
+      else {
+        hit.count++;
+        hit.priority = Math.max(priority, hit.priority);
+        if (form > hit.form) { hit.term = term; hit.form = form; }
       }
-      // 缩写：GST, SME, IFRS
-      const acr = /\b([A-Z]{2,6}s?)\b/g;
-      const notAcr = ['THE', 'AND', 'FOR', 'PAGE', 'NOTE', 'NOT', 'ARE', 'YOU', 'ALL', 'BUT'];
-      while ((m = acr.exec(text))) if (!notAcr.includes(m[1])) add(m[1], 2);
-      // 常见长词
-      const words = text.toLowerCase().match(/[a-z][a-z-]{5,}/g) || [];
-      for (const w of words) if (!STOP.has(w)) add(w, 1);
+    };
+    for (let i = 0; i < docs.length && budget; i++) {
+      const sample = sampleVocabulary(docs[i], Math.ceil(budget / (docs.length - i)));
+      budget -= sample.length;
+      const text = sample.normalize('NFKC')
+        .replace(/\[第\d+页\]|(?:https?:\/\/|www\.)\S+|\b[\w.+-]{1,64}@[\w.-]+/gi, '\n')
+        .replace(/[‐‑‒–]/g, '-').replace(/[ \t]+/g, ' ')
+        .replace(/\b(?:[A-Z]\.){2,6}/g, s => s.replace(/\./g, ''));
+      // 先找缩写和正文里的全称。即使只出现一次，gross domestic product (GDP) 也要留住两种说法。
+      const acr = /\b(?:[A-Z][&/][A-Z]|[A-Z]\d[A-Z]|[47]Ps|[A-Z]{2,6}s?)\b/g;
+      let m;
+      while ((m = acr.exec(text))) {
+        const abbr = m[0], base = abbr.replace(/s$/, '');
+        const bracketed = text[m.index - 1] === '(' && text[acr.lastIndex] === ')';
+        if (STOP.has(base.toLowerCase()) && !(base === 'IT' && bracketed)) continue;
+        const known = BUSINESS_ACR.has(base) || /[&/\d]/.test(base);
+        // 不把大写标题里的每个短词都误当缩写。SME / SMEs 同占一个位置，见过单数就优先显示单数。
+        if (!known && !bracketed && (/[A-Z]{2} $/.test(text.slice(Math.max(0, m.index - 3), m.index)) || /^ [A-Z]{2}/.test(text.slice(acr.lastIndex, acr.lastIndex + 3)))) continue;
+        add(abbr, bracketed ? 8 : known ? 6 : 2, abbr === base ? 4 : 3, base.toLowerCase());
+        if (!bracketed || !/^[A-Z]{2,6}$/.test(base)) continue;
+        const before = text.slice(Math.max(0, m.index - 80), m.index - 1).trimEnd() + ' ';
+        const words = before.match(/(?:[A-Za-z-]+ ){1,9}$/)?.[0].trim().split(' ');
+        if (!words) continue;
+        let letters = '';
+        for (let j = words.length - 1; j >= 0; j--) {
+          if (/^(of|and|for|the|on|to|in)$/i.test(words[j])) continue;
+          letters = words[j][0].toUpperCase() + letters;
+          if (letters === base) { add(words.slice(j).join(' '), 8, 1); break; }
+          if (letters.length >= base.length) break;
+        }
+      }
+      BUSINESS_TERM.lastIndex = 0;
+      while ((m = BUSINESS_TERM.exec(text))) add(m[0], m[0].includes(' ') ? 6 : 4, 1);
+      // 同行标题保留连接词。去掉 Learning Objectives 这类前缀，也不拼接相邻两页。
+      const phrase = /\b[A-Z][a-z]+(?:-[A-Za-z]+)?(?: (?:(?:of|and|for|the|on|to|in|&) )?[A-Z][a-z]+(?:-[A-Za-z]+)?){1,5}\b/g;
+      while ((m = phrase.exec(text))) {
+        const words = m[0].split(' ');
+        while (words.length && (words[0] === '&' || STOP.has(words[0].toLowerCase()))) words.shift();
+        while (words.length && (words[words.length - 1] === '&' || STOP.has(words[words.length - 1].toLowerCase()))) words.pop();
+        if (words.length > 1 && !words.some(w => /^[A-Z]/.test(w) && STOP.has(w.toLowerCase()))) add(words.join(' '), 4, 2);
+      }
+      // 通用学科的长词至少出现三次。低优先级词的频率加分封顶，避免页脚挤走课堂术语。
+      const word = /\b[A-Za-z]{3,}(?:-[A-Za-z]+)*\b/g;
+      const run = [];
+      let end = -1;
+      const flush = () => {
+        if (run.length === 2 && run[0] !== run[1]) add(run.join(' '), 2);
+        run.length = 0;
+      };
+      while ((m = word.exec(text))) {
+        const w = m[0].toLowerCase();
+        if (w.length >= 6) add(w, 1);
+        // 未收录的全小写双词术语，要求在明确的词组边界内至少出现两次，避免拼出半句话。
+        const useful = w.length >= 4 && w === m[0] && !STOP.has(w);
+        if (!useful || end + 1 !== m.index || text[end] !== ' ') flush();
+        if (useful && run.length < 3) run.push(w);
+        end = word.lastIndex;
+      }
+      flush();
     }
-    return [...score.entries()]
-      .filter(([k, v]) => v >= 3)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, max)
-      .map(([k]) => k);
+    return [...scores.values()].filter(x => x.priority >= 3 || x.count + x.priority >= 4)
+      .map(x => ({ term: x.term, score: x.priority + Math.min(3, Math.log2(x.count)) }))
+      .sort((a, b) => b.score - a.score).slice(0, max).map(x => x.term);
   }
 
   /* ---------- 判断这份材料是什么 ----------

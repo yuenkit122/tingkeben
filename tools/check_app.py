@@ -270,6 +270,8 @@ def check(browser, base):
 
 
 if __name__ == "__main__":
+    # 浏览器并发请求全套静态资源，避免默认 5 个等待连接在较慢机器上丢请求。
+    ThreadingHTTPServer.request_queue_size = 64
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(ROOT))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:

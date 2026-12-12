@@ -21,29 +21,39 @@ class PCM16 extends AudioWorkletProcessor {
       for (let k = 0; k < 2 * half; k++) h[k] /= sum;
       return h;
     });
-    this.size = 2 * half + 8; this.buf = new Float32Array(this.size); this.count = 0; this.at = half;
+    // 镜像环形缓冲：每个输入样本写到两个位置，卷积时跨过环尾仍可连续读取。
+    // 环长取 2 的幂，只在每个窗口开始时做一次回绕，不改变滤波系数和求和顺序。
+    this.size = 2 ** Math.ceil(Math.log2(2 * half + 8));
+    this.buf = new Float32Array(2 * this.size); this.count = 0; this.at = half;
   }
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
     if (!ch) return true;
-    const { buf, size, half, P, table } = this;
+    const { buf, size, half, P, table } = this, mask = size - 1;
+    let { count, at, n, sq, out } = this;
     for (let i = 0; i < ch.length; i++) {
-      buf[this.count % size] = ch[i]; this.count++;
-      while (this.at + half + 1 < this.count) {
-        let c0 = Math.floor(this.at), ph = Math.round((this.at - c0) * P);
+      const write = count++ & mask;
+      buf[write] = buf[write + size] = ch[i];
+      while (at + half + 1 < count) {
+        let c0 = Math.floor(at), ph = Math.round((at - c0) * P);
         if (ph === P) { ph = 0; c0++; }
-        const h = table[ph]; let v = 0;
-        for (let k = 0; k < 2 * half; k++) v += buf[(c0 + k - half + 1) % size] * h[k];
-        this.at += this.ratio;
+        const h = table[ph], base = (c0 - half + 1) & mask; let v = 0;
+        for (let k = 0; k < 2 * half; k += 2) {
+          v += buf[base + k] * h[k];
+          v += buf[base + k + 1] * h[k + 1];
+        }
+        at += this.ratio;
         v = Math.max(-1, Math.min(1, v));
-        this.sq += v * v;
-        this.out[this.n++] = v < 0 ? v * 0x8000 : v * 0x7fff;
-        if (this.n === 1600) {
-          this.port.postMessage({ pcm: this.out.slice(0), rms: Math.sqrt(this.sq / 1600) });
-          this.n = 0; this.sq = 0;
+        sq += v * v;
+        out[n++] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        if (n === 1600) {
+          this.port.postMessage({ pcm: out, rms: Math.sqrt(sq / 1600) }, [out.buffer]);
+          out = new Int16Array(1600);
+          n = 0; sq = 0;
         }
       }
     }
+    this.count = count; this.at = at; this.n = n; this.sq = sq; this.out = out;
     return true;
   }
 }
@@ -168,9 +178,10 @@ class AudioCapture {
     this.src = this.srcs[0];
     if (this.ctx.audioWorklet) {
       const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
-      await this.ctx.audioWorklet.addModule(url);
+      try { await this.ctx.audioWorklet.addModule(url); }
+      finally { URL.revokeObjectURL(url); }
       this.node = new AudioWorkletNode(this.ctx, 'pcm16');
-      this.node.port.onmessage = e => { const m = this.mix(e.data.pcm); if (m) this.onChunk(m.pcm, m.rms); else this.onChunk(e.data.pcm, e.data.rms); };
+      this.node.port.onmessage = e => { if (this.stopped) return; const m = this.mix(e.data.pcm); if (m) this.onChunk(m.pcm, m.rms); else this.onChunk(e.data.pcm, e.data.rms); };
       this.srcs.forEach(x => x.connect(this.node));
       // 接一个静音输出，保证 Safari 持续处理
       const mute = this.ctx.createGain(); mute.gain.value = 0;
@@ -181,6 +192,7 @@ class AudioCapture {
       this.node = this.ctx.createScriptProcessor(4096, 1, 1);
       let acc = [], pos = 0;
       this.node.onaudioprocess = e => {
+        if (this.stopped) return; // 重连麦克风时，旧设备排队的回调不能混进新录音
         const ch = e.inputBuffer.getChannelData(0);
         for (let i = 0; i < ch.length; i++) { pos += 1; if (pos >= ratio) { pos -= ratio; acc.push(ch[i]); } }
         while (acc.length >= 1600) {
@@ -209,14 +221,17 @@ class AudioCapture {
 
 function int16ToB64(int16) {
   const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+  if (bytes.toBase64) return bytes.toBase64(); // 新浏览器直接编码，老设备保留下方兼容路径
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
 
 class LiveTranscriber {
-  constructor({ vocab, onInterim, onFinal, onStatus, onError, onGap }) {
+  constructor({ vocab, mode, onInterim, onFinal, onStatus, onError, onGap, onBoundary }) {
+    this.mode = mode;
     this.onGap = onGap;
+    this.onBoundary = onBoundary;
     Object.assign(this, { vocab, onInterim, onFinal, onStatus, onError });
     this.ws = null; this.pending = null; this.queue = []; this.stopping = false; this.retries = 0; this.rotateTimer = null;
   }
@@ -226,20 +241,24 @@ class LiveTranscriber {
   }
   setupMessage() {
     const s = Settings.load();
-    const cfg = { languageCodes: s.liveLanguage === 'auto' ? [] : [s.liveLanguage], mode: s.liveMode || 'SMART' };
+    const cfg = { languageCodes: s.liveLanguage === 'auto' ? [] : [s.liveLanguage], mode: this.mode || s.liveMode || 'SMART' };
     if (this.vocab && this.vocab.length) cfg.customVocabulary = this.vocab.slice(0, 100);
     return { setup: { model: 'models/' + s.liveModel, generationConfig: { responseModalities: ['TEXT'] }, inputAudioTranscription: cfg } };
   }
   start() {
-    this.stopping = false; this.fatal = false; this.open(false);
+    this.stopping = false; this.finished = false; this.fatal = false; this.open(false);
     // 网络回来了就马上连，不等下一次定时重试
-    this._online = () => { if (!this.stopping && !this.ws) { clearTimeout(this.retryTimer); this.open(false); } };
+    this._online = () => { if (!this.stopping && !this.ws && !this.pending) { clearTimeout(this.retryTimer); this.open(false); } };
     window.addEventListener('online', this._online);
   }
   /* 连接看着还在、其实已经不通了（合盖再打开、换了 Wi-Fi）：不等它自己报断开，直接换一条新的 */
   kick() {
-    if (this.stopping) return;
+    if (this.stopping || this.fatal) return;
+    clearTimeout(this.drainTimer); clearTimeout(this.rotateTimer);
+    this.finishHandoff();
+    if (this.pending) { this.pending._retired = true; try { this.pending.close(); } catch (e) {} this.pending = null; }
     const old = this.ws;
+    if (old?._ready) this.onBoundary?.();
     if (old) { old._retired = true; try { old.close(); } catch (e) {} }
     this.ws = null;
     clearTimeout(this.retryTimer);
@@ -247,51 +266,64 @@ class LiveTranscriber {
     this.open(false);
   }
   dead() { const ws = this.ws; return !!(ws && !this.stopping && !this.fatal && ws.readyState >= 2); }   // 手上这条其实已经关了，却没人去重连
-  stalled() { const ws = this.ws; return !!(ws && ws.readyState === 1 && ws.bufferedAmount > 2000000); }
+  stalled() { return this.ready() && this.queue.length > 0 && Date.now() - this.lastSent > 15000; }
   ready() { const ws = this.ws; return !!(ws && ws._ready && ws.readyState === 1); }
 
   open(isRotation) {
     const ws = new WebSocket(this.url());
     ws._ready = false;
-    ws.onopen = () => { if (!this.stopping) ws.send(JSON.stringify(this.setupMessage())); };
-    ws.onmessage = async ev => {
+    // 某些网络能建立连接，却一直等不到握手确认。超时按原来的重连策略重试。
+    const handshake = setTimeout(() => { if (!ws._ready) try { ws.close(); } catch (e) {} }, 15000);
+    // 浏览器把二进制消息交成 Blob。逐条解码，避免大包晚于后一条定稿到达，断线也先处理完末尾消息。
+    let events = Promise.resolve();
+    const ordered = fn => (events = events.then(fn).catch(() => { this.onError?.('一条实时转写消息未能处理'); }));
+    ws.onopen = () => {
+      if (this.finished || ws._retired || (this.stopping && (ws !== this.ws || !this.queue.length))) return;
+      try { ws.send(JSON.stringify(this.setupMessage())); } catch (e) { ws.close(); }
+    };
+    ws.onmessage = ev => ordered(async () => {
       let raw = ev.data;
       if (raw instanceof Blob) raw = await raw.text();
-      if (this.finished) return;
+      if (this.finished || ws._retired) return;
       let msg; try { msg = JSON.parse(raw); } catch (e) { return; }
       if (msg.setupComplete) {
-        if (ws._retired || this.stopping) return;   // 停止时仍接收最后的文字，但不再接手新连接
-        ws._ready = true; this.retries = 0;
+        if (ws._ready || ws.readyState !== 1 || (this.stopping && ws !== this.ws)) return;
+        clearTimeout(handshake); clearTimeout(this.retryTimer);
+        ws._ready = true; this.retries = 0; this.lastSent = Date.now();
+        if (this.stopping) return; // 由 stop 统一排空，再发结束信号
         if (isRotation && this.ws && this.ws !== ws) {
           const old = this.ws;
           this.ws = ws;
-          if (old._ready) {
+          if (old._ready && old.readyState === 1) {
+            // 新连接立即接收声音，文字最多等旧连接一秒，让旧末句先于新首句出现。
+            this.handoff = { old, held: [], timer: setTimeout(() => this.finishHandoff(), 1000) };
             try { old.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
-            setTimeout(() => { old._retired = true; try { old.close(); } catch (e) {} }, 4000);
-          } else { old._retired = true; try { old.close(); } catch (e) {} }   // 旧的那条自己还没连上（刚好在重连）：直接不要了
+          } else { old._retired = true; try { old.close(); } catch (e) {} if (old._ready) this.onBoundary?.(); }
         } else {
           this.ws = ws;
         }
         this.pending = null;
-        this.flushQueue();
+        if (!this.flushQueue()) return;
         this.onStatus && this.onStatus('live');
         clearTimeout(this.rotateTimer);
         this.rotateTimer = setTimeout(() => this.rotate(), 9 * 60 * 1000);
         return;
       }
-      if (msg.goAway) { this.rotate(); return; }
       const sc = msg.serverContent;
-      // 9 分钟换线时，新旧两条连接会同时在线几秒。旧的那条只让它把最后一句说完：
-      // 它的草稿不要了；新连接已经开始出字以后，它的定稿也不要了（那几个词新连接的草稿一到就已经收进去了，再收一遍就是重复句）
-      const retiring = ws !== this.ws && !!this.ws;
-      // 真的又出字了才算额度恢复（连上之后一发声音又被掐掉的话，别每分钟重复提示一遍）
-      if (sc?.interimInputTranscription?.text || sc?.inputTranscription?.text) this.quotaTold = false;
-      if (sc?.interimInputTranscription?.text && !retiring) { ws._spoke = true; this.onInterim && this.onInterim(sc.interimInputTranscription.text); }
-      if (sc?.inputTranscription?.text && !(retiring && this.ws._spoke)) this.onFinal && this.onFinal(sc.inputTranscription.text);
+      if (this.handoff?.old === ws) {
+        if (sc) this.deliver(sc);
+        if (sc?.inputTranscription?.text) this.finishHandoff();
+        return;
+      }
+      if (ws !== this.ws) return;
+      if (msg.goAway) this.rotate();
+      if (sc) { if (this.handoff) this.handoff.held.push(sc); else this.deliver(sc); }
       if (msg.error) this.onError && this.onError(msg.error.message || JSON.stringify(msg.error));
-    };
+    });
     ws.onerror = () => { /* 细节在 onclose 里 */ };
-    ws.onclose = ev => {
+    ws.onclose = ev => ordered(() => {
+      clearTimeout(handshake);
+      if (this.handoff?.old === ws) { this.finishHandoff(); return; }
       if (ws._retired || this.stopping) return;
       if (ws === this.pending) {
         this.pending = null;
@@ -299,6 +331,8 @@ class LiveTranscriber {
         if (this.ws && this.ws !== ws) { clearTimeout(this.rotateTimer); this.rotateTimer = setTimeout(() => this.rotate(), 8000); return; }
       }
       if (ws !== this.ws && this.ws) return; // 旧连接正常退休
+      if (ws._ready) { this.finishHandoff(); this.onBoundary?.(); }
+      clearTimeout(this.rotateTimer); clearTimeout(this.drainTimer);
       if (!ws._ready && ev.code !== 1000) {
         const reason = ev.reason || '';
         if (/API key|PERMISSION|UNAUTHENTICATED|invalid/i.test(reason) || ev.code === 1007 || ev.code === 1008) {
@@ -322,55 +356,129 @@ class LiveTranscriber {
       if (this.retries === 7 && !quota) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
       this.onStatus && this.onStatus('reconnecting');
       clearTimeout(this.retryTimer);
-      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws) this.open(false); }, quota ? 60000 : this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
-    };
+      this.retryTimer = setTimeout(() => { if (!this.stopping && !this.ws && !this.pending) this.open(false); }, quota ? 60000 : this.retries > 6 ? 10000 : Math.min(500 * 2 ** this.retries, 8000));
+    });
     if (isRotation) this.pending = ws; else this.ws = ws;
   }
+  deliver(sc) {
+    const draft = sc.interimInputTranscription?.text, final = sc.inputTranscription?.text;
+    if (draft || final) this.quotaTold = false;
+    if (draft) this.onInterim?.(draft);
+    if (final) this.onFinal?.(final);
+  }
+  finishHandoff() {
+    if (!this.handoff) return;
+    const { old, held, timer } = this.handoff;
+    this.handoff = null; clearTimeout(timer);
+    old._retired = true;
+    try { old.close(); } catch (e) {}
+    this.onBoundary?.(); // 未能等到旧定稿时，先收好旧草稿，避免截掉下一段开头
+    for (const sc of held) this.deliver(sc);
+  }
   rotate() {
-    if (this.stopping || this.pending) return;
+    if (this.stopping || this.pending || !this.ready()) return;
+    this.finishHandoff();
     this.onStatus && this.onStatus('rotating');
     this.open(true);
   }
   sendAudio(int16) {
-    const b64 = int16ToB64(int16);
-    if (this.ws && this.ws._ready && this.ws.readyState === 1) {
-      this.ws.send(JSON.stringify({ realtimeInput: { audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } } }));
-    } else {
-      this.queue.push(b64);
-      if (this.queue.length > 600) { this.queue.shift(); this.dropped = (this.dropped || 0) + 1; } // 最多缓存 60 秒，再早的发不出去了（音频本身照常存在本机）
-    }
+    if (this.stopping) return;
+    // 采集每次都交出独立的 100ms 采样块。离线时和本地录音共用它，等真正能发再编码。
+    this.queue.push(int16);
+    if (this.ready()) this.flushQueue();
+    if (this.queue.length > 600) { this.queue.shift(); this.dropped = (this.dropped || 0) + 1; } // 最多缓存 60 秒
   }
   /* 没能送去转写的声音有多少秒（断网太久被挤掉的 + 还排着队的） */
   unsentSec() { return Math.round(((this.dropped || 0) + this.queue.length) / 10); }
   flushQueue() {
-    // 断网超过一分钟：中间那段不会有文字了。告诉上面在转写里留一个记号，免得看起来像老师那几分钟什么都没讲
-    if ((this.dropped || 0) >= 100) { const secs = Math.round(this.dropped / 10); this.dropped = 0; this.onGap && this.onGap(secs); }
-    this.dropped = 0;
-    while (this.queue.length && this.ws && this.ws.readyState === 1) {
-      this.ws.send(JSON.stringify({ realtimeInput: { audio: { data: this.queue.shift(), mimeType: 'audio/pcm;rate=16000' } } }));
+    if (this.drainTimer != null) { clearTimeout(this.drainTimer); this.drainTimer = null; }
+    // 一分钟的缓存有约 2.6 MB。分批发送，避免单次塞满 WebSocket，断线时未发送的仍留在队首。
+    let budget = 16;
+    while (this.queue.length && this.ready() && budget-- && (this.ws.bufferedAmount || 0) < 128 * 1024) {
+      try { this.ws.send(JSON.stringify({ realtimeInput: { audio: { data: int16ToB64(this.queue[0]), mimeType: 'audio/pcm;rate=16000' } } })); }
+      catch (e) { this.kick(); return false; }
+      this.queue.shift(); this.lastSent = Date.now();
+      if (this.dropped) {
+        const secs = Math.round(this.dropped / 10); this.dropped = 0;
+        if (secs) this.onGap?.(secs);
+      }
     }
+    // 仍在采集时，每个新音频块都会再试。网络拥塞时不用每 30ms 额外唤醒一次。
+    if (this.queue.length && this.ready() && !this.stopping) {
+      this.drainTimer = setTimeout(() => this.flushQueue(), this.ws.bufferedAmount >= 128 * 1024 ? 200 : 30);
+    }
+    return true;
   }
   async stop() {
     this.stopping = true;
-    clearTimeout(this.rotateTimer); clearTimeout(this.retryTimer);
+    clearTimeout(this.rotateTimer); clearTimeout(this.retryTimer); clearTimeout(this.drainTimer);
     if (this._online) window.removeEventListener('online', this._online);
     const ws = this.ws;
     try { this.pending && this.pending.close(); } catch (e) {}
-    if (ws && ws.readyState === 1) {
+    // 短录音停止时握手可能尚未完成。给正在连接的通道和积压音频合计最多一秒钟。
+    if (ws && this.queue.length) {
+      const until = Date.now() + 1000;
+      while (this.queue.length && ws.readyState < 2 && Date.now() < until) {
+        if (this.ready() && !this.flushQueue()) break;
+        if (this.queue.length) await new Promise(r => setTimeout(r, 20));
+      }
+    }
+    if (this.ready()) {
       try { ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
       await new Promise(r => setTimeout(r, 2500)); // 等最后一句转写回来
     }
+    this.finishHandoff();
     this.finished = true;
     try { ws && ws.close(); } catch (e) {} // 还在等待握手时点停止，也要关掉
   }
 }
 
 const splitWords = t => t.split(/\s+/).filter(Boolean);
-const normWord = w => w.toLowerCase().replace(/[^a-z0-9]/g, '');
-const sameStart = (a, b) => {
-  const x = splitWords(a).slice(0, 3).map(normWord).join(' '), y = splitWords(b).slice(0, 3).map(normWord).join(' ');
-  return x === y || y.startsWith(x) || x.startsWith(y);
-};
+// 词表只放这堂课最有用的词。手填词与本课课件优先，按大小写和空白去重。
+function recognitionTerms(course, files, focusId, lessonTerms = []) {
+  const vocab = [], seen = new Set(), glossary = Object.create(null);
+  const clean = t => typeof t === 'string' ? t.normalize('NFKC').trim().replace(/\s+/g,' ') : '';
+  function add(text, zh) {
+    const term = clean(text), key = term.toLowerCase();
+    if (!term || term.length > 100 || !/[\p{L}\p{N}]/u.test(term) || /^(?:https?:|www\.)/i.test(term)) return;
+    if (zh && !Object.hasOwn(glossary, term) && Object.keys(glossary).length < 60) glossary[term] = clean(zh);
+    if (seen.has(key) || vocab.length >= 100) return;
+    seen.add(key); vocab.push(term);
+  }
+  for (const term of lessonTerms) add(term);
+  for (const term of course.glossary || []) add(term);
+  for (const pair of course.speechRules || []) add(pair.to);
+  const focus = files.find(f => f.id === focusId);
+  const terms = file => { for (const t of file?.prep?.terms || []) if (t) add(t.en,t.zh); };
+  terms(focus);
+  if (focus?.text && vocab.length < 100) {
+    for (const t of Extract.vocabulary([focus.text], 45)) add(t);
+  }
+  const rest = files.filter(f => f !== focus).sort((a,b) => (b.addedAt || 0) - (a.addedAt || 0));
+  for (const f of rest) { if (vocab.length >= 100 && Object.keys(glossary).length >= 60) break; terms(f); }
+  if (rest.length && vocab.length < 100) {
+    for (const t of Extract.vocabulary(rest.map(f => f.text || ''),100)) add(t);
+  }
+  return {vocab, glossary};
+}
+
+// 仅应用用户在该课程明确写下的替换。英文匹配整词，按长词优先，不做模糊猜测或链式替换。
+function speechCorrector(rules) {
+  const pairs = new Map();
+  for (const item of Array.isArray(rules) ? rules.slice(0,50) : []) {
+    const from = String(item?.from || '').trim().toLowerCase(), to = String(item?.to || '').trim();
+    if (from && to && from.length <= 80 && to.length <= 80) pairs.set(from, to);
+  }
+  if (!pairs.size) return text => text;
+  const choices = [...pairs.keys()].sort((a,b) => b.length-a.length).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(choices.join('|'), 'igu');
+  const latin = ch => !!ch && /[\p{Script=Latin}0-9_]/u.test(ch);
+  return text => text.replace(re,(match,offset) => {
+    if ((latin(match[0]) && latin(text[offset-1])) ||
+        (latin(match[match.length-1]) && latin(text[offset+match.length]))) return match;
+    return pairs.get(match.toLowerCase()) || match;
+  });
+}
 
 /* 把转写碎片凑成一句一句，按顺序翻译，术语保持一致 */
 /* 翻译节奏。min=凑够几句一起翻，hold=最多等多久(ms)，max=一批最多几句，gap=两次请求最少间隔，ctx=带几句前文，lean=精简提示词 */
@@ -393,33 +501,26 @@ class LiveSession {
     this.audioChunks = []; this.audioIdx = 0; this.saveTimer = null;
     this.pendingWrites = new Set();
     this.vocab = [];
+    this.correct = speechCorrector(course?.speechRules);
   }
   async start() {
     const s = Settings.load();
     if (!s.geminiKey) throw new Error('还没填 Gemini API key，先去「设置」填。');
     // 课程词汇：从这门课已导入的课件里挑
-    if (this.course) {
-      const files = await DB.byIndex('files', 'courseId', this.course.id);
-      // 词表只放得下约 100 个：这节课用的课件先占位，其余才从整门课里补
-      const focus = files.find(f => f.id === this.focusFileId);
-      const near = focus && focus.text ? Extract.vocabulary([focus.text], 60) : [];
-      this.vocab = [...new Set([...near, ...Extract.vocabulary(files.map(f => f.text || ''), 100)])].slice(0, 100);
-      if (this.course.glossary) this.vocab = [...new Set([...this.course.glossary, ...this.vocab])].slice(0, 100);
-      // 课前包里的术语表：这节课用的课件优先，英文进识别词表，中文译法直接定死
-      const prepped = files.filter(f => f.prep && f.prep.terms).sort((a, b) => (b.id === this.focusFileId) - (a.id === this.focusFileId));
-      const terms = prepped.flatMap(f => f.prep.terms).slice(0, 120);
-      if (terms.length) {
-        this.vocab = [...new Set([...terms.slice(0, 60).map(t => t.en), ...this.vocab])].slice(0, 100);
-        this.seedGlossary = {}; terms.slice(0, 60).forEach(t => { this.seedGlossary[t.en] = t.zh; });
-      }
+    if (this.course || this.lessonTerms?.length) {
+      const files = this.course ? await DB.byIndex('files', 'courseId', this.course.id) : [];
+      const hints = recognitionTerms(this.course || {}, files, this.focusFileId, this.lessonTerms);
+      this.vocab = hints.vocab;
+      this.seedGlossary = hints.glossary;
     }
+    this.mode = this.mode || s.liveMode || 'SMART';
     // 同一门课同一天录第二段时，标题带上时间，列表里一眼能分清
     const hm = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
     const today = new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
     this.record = {
       id: DB.uid('s_'), courseId: this.course ? this.course.id : null,
       title: `${today} ${hm} 课堂录音`,
-      startedAt: Date.now(), duration: 0, segments: [], highlights: [], confused: [], glossary: {}, hasAudio: s.saveAudio, audioSource: audioSource(),
+      transcriptionMode:this.mode, startedAt: Date.now(), duration: 0, segments: [], highlights: [], confused: [], glossary: {}, hasAudio: s.saveAudio, audioSource: audioSource(),
     };
     if (this.seedGlossary) Object.assign(this.glossary, this.seedGlossary);
     // 录音和回放共用 16 kHz 的采样时间轴。切后台、授权等待和麦克风重连不产生音频。
@@ -444,12 +545,13 @@ class LiveSession {
       }
     }
     this.transcriber = new LiveTranscriber({
-      vocab: this.vocab,
+      vocab: this.vocab, mode: this.mode,
+      onBoundary: () => this.flushBuffer(),
       onInterim: t => this.onDraft(t),
       onFinal: t => this.onFinalText(t),
-      onStatus: st => this.onStatus && this.onStatus(st),
+      onStatus: st => { this.connectionStatus = st; this.onStatus?.(st); },
       onError: m => this.onError && this.onError(m),
-      onGap: secs => this.markGap(secs),
+      onGap: secs => { this.flushBuffer(); this.markGap(secs); },
     });
     const onChunk = (pcm, rms) => {
       if (this.stopped) return;
@@ -477,7 +579,7 @@ class LiveSession {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '重新接上了，继续录。中间断开的那几秒没有录到。');
       } catch (e) {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '断开后重新打不开：' + (e.message || e) + '。现在没有在录音，请停止后再重新开始。');
-        this.onStatus && this.onStatus('error');
+        this.connectionStatus = 'error'; this.onStatus?.('error');
       } finally { this.reopening = false; }
     };
     this.capture = new AudioCapture(onChunk, onLost);
@@ -524,10 +626,12 @@ class LiveSession {
     clearInterval(this.quietTimer);
     this.quietTimer = setInterval(() => {
       if (this.stopped) return;
-      // 连接假死：数据发不出去越积越多，或者明明一直有人说话（累计 30 秒以上）却 1 分钟没出一个字 → 换一条连接。3 分钟内最多换一次。
+      // 连接假死：数据发不出去越积越多，或者明明一直有人说话（累计 30 秒以上）却 1 分钟没出一个字 → 换一条连接。发送堵塞最多每 30 秒换一次，无字检测最多每 3 分钟换一次。
       const tr = this.transcriber;
       if (tr && tr.dead()) { tr.kick(); return; }
-      if (tr && Date.now() - this.lastKickAt > 180000 && (tr.stalled() || (tr.ready() && this.loudNoText >= 300 && Date.now() - this.lastTextAt > 60000))) {
+      const since = Date.now() - this.lastKickAt;
+      if (tr && ((since > 30000 && tr.stalled()) ||
+          (since > 180000 && tr.ready() && this.loudNoText >= 300 && Date.now() - this.lastTextAt > 60000))) {
         this.lastKickAt = Date.now(); this.loudNoText = 0; tr.kick();
       }
       if (Date.now() < this.quietSnoozeUntil) return;
@@ -536,7 +640,7 @@ class LiveSession {
         this.quietWarned = true;
         this.onQuiet && this.onQuiet(mins);
       }
-    }, 30000);
+    }, 5000);
   }
   heard() { this.lastVoiceAt = Date.now(); this.quietWarned = false; }
 
@@ -561,19 +665,23 @@ class LiveSession {
     }, 200);
   }
   /* 定稿里自带标点：按句子切开，碎句并到前一句 */
-  commitSentenceWords(words) {
+  commitSentenceWords(words, from) {
     const parts = [];
     let cur = [];
     for (const w of words) {
       cur.push(w);
-      if (/[.?!]["')\]]?$/.test(w) && cur.length >= 3) { parts.push(cur); cur = []; }
+      if (this.endsSentence(w) && cur.length >= 3) { parts.push(cur); cur = []; }
     }
     if (cur.length) parts.push(cur);
     if (parts.length > 1 && parts[parts.length - 1].length < 4) parts[parts.length - 2] = parts[parts.length - 2].concat(parts.pop());
     // 一次收进来好几句：时间从这一整段的开头依次往后排。以前每句都按「现在」往回推，长句反而排到短句前面
-    const base = Math.max(0, this.elapsed() - Math.round(words.length * 0.35) - 1);
+    const end = this.elapsed();
+    const base = from ?? Math.max(0,end - Math.round(words.length * 0.35) - 1);
     let done = 0;
-    for (const part of parts) { this.commitWords(part, base + Math.round(done * 0.35)); done += part.length; }
+    for (const part of parts) {
+      this.commitWords(part, Math.min(end,base + Math.round((end-base)*done/words.length)));
+      done += part.length;
+    }
   }
   cutNatural(reason) {
     if (!this.turn) return;
@@ -592,26 +700,35 @@ class LiveSession {
     }
     this.commitWords(rest.slice(0, cut + 1));
   }
-  /* Gemini 实时转写的规律（实测）：讲者不停顿时，只有一份一直变长的“草稿”(interim)，
-     要等讲者停下来才给一次“定稿”(final)，一段可能长达一分钟。
-     所以直接从草稿里切句子：一句话后面已经接着说了几个词，这句就不会再变了，马上拿去翻译。 */
+  endsSentence(w) {
+    return /[.?!。！？]["')\]”’]?$/.test(w) && !/^(?:(?:[a-z]\.){1,4}|mr\.|mrs\.|ms\.|dr\.|prof\.|vs\.|etc\.)$/i.test(w);
+  }
+  // interim 是反复修订的当前语段。句首听错再改正不能把旧草稿当成上一句定稿。
   onDraft(t) {
     t = (t || '').trim();
     if (!t) return;
     this.heard(); this.lastTextAt = Date.now(); this.loudNoText = 0;
-    // 草稿从头换了内容 = 新的一段开始了；上一段没切完的先收尾
-    if (this.turn && !sameStart(this.turn.text, t)) { this.commitWords(splitWords(this.turn.text).slice(this.turn.committed)); this.turn = null; }
-    if (!this.turn) this.turn = { text: '', committed: 0, tail: [], pendingSince: Date.now() };
+    if (!this.turn) this.turn = {
+      text:'', committed:0, first:this.segments.length, startAt:Date.now(), pendingSince:Date.now(),
+      at:Math.max(0, this.elapsed()-Math.ceil(splitWords(t).length*0.35))
+    };
+    if (this.turn.text === t) return;
     this.turn.text = t;
-    if (this.turn.startAt == null) this.turn.startAt = Date.now();
-    this.showDraft();
     clearTimeout(this.stableTimer);
     if (liveEnglishOnly()) {
-      // 草稿只是因为停顿才停下来的（1.4 秒没再变长），这时候收一句最自然
-      this.stableTimer = setTimeout(() => { if (this.turn) { this.cutNatural('pause'); this.showDraft(); } }, 1400);
+      // 后面已有下一个词时，先显示完整句子，后续定稿仍能修正数字和术语。
+      const words = splitWords(t);
+      for (let i = this.turn.committed; i < words.length - 1; i++) {
+        if (i-this.turn.committed >= 2 && this.endsSentence(words[i])) {
+          this.commitWords(words.slice(this.turn.committed,i+1));
+        }
+      }
+      this.showDraft();
+      this.stableTimer = setTimeout(() => { if (this.turn) { this.cutNatural('pause'); this.showDraft(); } }, 950);
       return;
     }
     this.cutSentences(false);
+    this.showDraft();
     // 讲者停顿了一会儿：剩下的半句也先翻
     this.stableTimer = setTimeout(() => { if (this.turn) { this.cutSentences(true); this.showDraft(); } }, 800);
   }
@@ -623,7 +740,7 @@ class LiveSession {
       let cut = -1, chars = 0;
       for (let i = 0; i < rest.length; i++) {
         chars += rest[i].length + 1;
-        const endsSentence = /[.?!]["')\]]?$/.test(rest[i]);
+        const endsSentence = this.endsSentence(rest[i]);
         // 句子结束，后面已经开始说下一句（≥1 个词），而且这句不是太短（太短就和下一句合并）
         if (endsSentence && rest.length - i - 1 >= 1 && chars >= 15) { cut = i; break; }
         // 一直没有句号：太长就在逗号处切
@@ -650,11 +767,13 @@ class LiveSession {
   }
   commitWords(ws, at) {
     if (!ws.length) return;
-    if (this.turn) { this.turn.committed += ws.length; this.turn.tail = ws.slice(-4).map(normWord); this.turn.pendingSince = Date.now(); }
-    const text = ws.join(' ').trim();
-    if (!text || !/[a-z0-9]/i.test(text)) return;
+    if (this.turn) { this.turn.committed += ws.length; this.turn.pendingSince = Date.now(); }
+    const original = ws.join(' ').trim();
+    if (!original || !/[\p{L}\p{N}]/u.test(original)) return;
+    const text = this.correct(original);
     const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;   // 时间只往后走，不倒退
     const seg = { id: DB.uid('g_'), t: Math.max(lastT, at != null ? at : this.elapsed() - Math.round(ws.length * 0.35) - 1, 0), en: text, zh: '', status: 'pending', important: EMPHASIS.test(text) };
+    if (text !== original) seg.raw = original;
     this.draftVer = (this.draftVer || 0) + 1; this.draftZh = ''; this.draftFor = '';
     // 只录英文：这句直接算完成，不排队翻译、不花任何额度
     // 也要存盘：以前只有翻译完才存，「只录英文」（默认）下整节课的文字都只在内存里，中途闪退 / 刷新就全没了，只有点了「停止」才写进去
@@ -669,29 +788,55 @@ class LiveSession {
     this.emit();
     this.pump();
   }
-  /* 定稿到了：只把还没切过的部分补上（定稿的标点和数字格式可能跟草稿略有不同，用最后几个词对齐） */
+  // 完整定稿只校正当前连接的当前语段。按顺序匹配已确认前缀，不从末尾倒找重复短语。
   onFinalText(t) {
     t = (t || '').trim();
+    if (!t || !/[\p{L}\p{N}]/u.test(t)) return;
     clearTimeout(this.stableTimer);
-    if (!t) return;
     this.heard(); this.lastTextAt = Date.now(); this.loudNoText = 0;
-    const words = splitWords(t);
-    let start = 0;
-    if (this.turn && this.turn.committed) {
-      const norm = words.map(normWord), tail = this.turn.tail;
-      start = Math.min(this.turn.committed, words.length);
-      for (let i = norm.length - tail.length; i >= 0; i--) {
-        if (tail.every((w, k) => norm[i + k] === w)) { start = i + tail.length; break; }
-      }
-    }
-    if (liveEnglishOnly()) this.commitSentenceWords(words.slice(start));
-    else this.commitWords(words.slice(start));
+    const words = splitWords(t), turn = this.turn;
     this.turn = null;
+    let first = turn?.first ?? this.segments.length, start = 0;
+    // 原文相符的整句保留原来 ID、翻译和时间，不重复请求翻译。
+    while (first < this.segments.length) {
+      const row = this.segments[first], raw = row.raw || row.en;
+      const n = splitWords(raw).length;
+      const piece = words.slice(start,start+n).join(' ');
+      if (raw !== piece) {
+        // 只差字母大小写和句末标点时直接校正，避免再次翻译。保留数字、负号等有意义的区别。
+        const compare = str => str.toLowerCase().replace(/[.!?。？！,，]+$/u,'');
+        if (!piece || compare(raw) !== compare(piece)) break;
+        row.en = this.correct(piece);
+        row.raw = row.en === piece ? undefined : piece;
+        this.emit(first); this.scheduleSave();
+      }
+      start += n; first++;
+    }
+    const replaced = this.segments.splice(first);
+    if (replaced.length) {
+      const old = new Set(replaced);
+      this.tq = this.tq.filter(g => !old.has(g));
+      for (const g of replaced) g.superseded = true;
+    }
+    const rest = words.slice(start);
+    const at = replaced[0]?.t ?? (start ? undefined : turn?.at);
+    if (liveEnglishOnly()) this.commitSentenceWords(rest,at);
+    else this.commitWords(rest,at);
+    if (replaced.length) {
+      for (let i=0; i<replaced.length; i++) {
+        const seg = this.segments[Math.min(first+i,this.segments.length-1)];
+        if (seg && this.segments.length > turn.first) {
+          if (replaced[i].starred) seg.starred = true;
+          if (replaced[i].confused) seg.confused = true;
+        }
+      }
+      this.emit(first); this.scheduleSave();
+    }
     this.showDraft();
   }
   /* 草稿字幕：还没说完的这半句，英文实时显示，中文大约每秒更新一次（灰色），整句定下来后换成正式翻译 */
   showDraft() {
-    const en = this.turn ? splitWords(this.turn.text).slice(this.turn.committed).join(' ') : '';
+    const en = this.turn ? this.correct(splitWords(this.turn.text).slice(this.turn.committed).join(' ')) : '';
     if (en !== this.draftEn) { this.draftEn = en; if (!en) { this.draftZh = ''; this.draftVer = (this.draftVer || 0) + 1; } }
     this.paintDraft();
     this.kickDraft();
@@ -729,15 +874,15 @@ class LiveSession {
     // 停止录音时：草稿里剩下的也收掉
     clearTimeout(this.stableTimer);
     if (!this.turn) return;
-    if (liveEnglishOnly()) this.cutNatural('force'); else this.cutSentences(true);
-    this.turn = null;
+    this.onFinalText(this.turn.text);
+    if (this.turn) { this.turn = null; this.showDraft(); }
   }
   /* 翻译节奏：两次请求之间至少隔 gap 毫秒（免费版默认 6 秒 ≈ 每分钟 10 次），
      等待期间新来的句子合并进同一次请求；遇到 429 自动放慢。 */
   async pump() {
     if (this.translating) return;
     this.translating = true;
-    // 翻译节奏：极速 = 一句一翻；均衡 = 凑够 2 句或等 2.5 秒；省额度 = 凑够 3 句或等 5 秒
+    // 组批等待、上下文和速率限制见 PACE。
     const P = PACE[Settings.load().translatePace] || PACE.balanced;
     const minGap = P.gap;
     if (this.gap == null || this.gap < minGap) this.gap = minGap;
@@ -773,7 +918,10 @@ class LiveSession {
           const it = byId['s' + i];
           if (!it) { seg.status = 'failed'; seg.error = '这一句没有返回翻译'; return; }
           seg.zh = (it.zh || '').trim();
-          if (it.en_fixed && it.en_fixed.trim() && it.en_fixed.trim() !== seg.en) { seg.raw = seg.en; seg.en = it.en_fixed.trim(); }
+          // 逐字模式保留识别定稿。用户配置的替换也不能被翻译模型的建议改回去。
+          if (this.mode !== 'VERBATIM' && originals[i] === seg.en && !seg.raw && it.en_fixed?.trim() && it.en_fixed.trim() !== seg.en) {
+            seg.raw = seg.en; seg.en = this.correct(it.en_fixed.trim());
+          }
           seg.important = seg.important || !!it.important;
           seg.by = r.provider;
           seg.status = 'done';
@@ -785,11 +933,12 @@ class LiveSession {
           // 额度到了：放慢节奏，把这批放回队列稍后再翻
           this.gap = Math.min(Math.max(this.gap, 3000) * 2, 60000);
           batch.forEach(s => { s.status = 'pending'; });
-          this.tq.unshift(...batch);
+          const retry = batch.filter(g => !g.superseded);
+          this.tq.unshift(...retry);
           this.onStatus && this.onStatus('slow');
           if (this.gap >= 60000) {
             batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
-            this.tq.splice(0, batch.length);
+            this.tq.splice(0, retry.length);
             this.onError && this.onError('免费翻译额度暂时都用完了，翻译先暂停（英文转写还在继续）。可以去「设置」多加一家免费模型，或者把「额度用完时」改成 DeepSeek / Chrome 内置翻译。');
           }
         } else {
@@ -827,7 +976,7 @@ class LiveSession {
   /* 没听懂：记下时间和前后几句，课后让 AI 用中文重讲 */
   confused() {
     const t = this.elapsed();
-    const near = this.segments.filter(g => g.t >= t - 45).map(g => g.en).join(' ') + (this.turn ? ' ' + (this.turn.text || '') : '');
+    const near = this.segments.filter(g => g.t >= t - 45).map(g => g.en).join(' ') + (this.draftEn ? ' ' + this.draftEn : '');
     (this.record.confused = this.record.confused || []).push({ t, near: near.slice(-1200) });
     const last = this.segments[this.segments.length - 1]; if (last) last.confused = true;
     this.emit(); this.scheduleSave();
@@ -845,14 +994,16 @@ class LiveSession {
      不留记号的话，这几分钟对 AI 来说就像不存在，也没人知道该回去听录音。 */
   markGap(secs) {   // 注意：this.gap 是翻译节流用的毫秒数，别重名
     if (!(secs > 0)) return;
+    const audio = this.record?.hasAudio && !this.audioWarned;
     const human = secs < 90 ? secs + ' 秒' : Math.round(secs / 60) + ' 分钟';
     const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;
-    this.segments.push({ id: DB.uid('g_'), t: Math.max(lastT, this.elapsed() - 60 - secs, 0), gap: true, status: 'done',
-      en: `[About ${human} here were not transcribed because the network was down. The audio recording is still saved.]`,
-      zh: `（这里大约 ${human}因为断网没有转写出文字，录音音频还在，可以回放听）` });
+    const remaining = this.stopped ? 0 : 60;
+    this.segments.push({ id: DB.uid('g_'), t: Math.max(lastT, this.elapsed() - remaining - secs, 0), gap: true, status: 'done',
+      en: `[About ${human} here were not transcribed because the network was down. ${audio ? 'Check the local recording.' : 'Audio may be unavailable.'}]`,
+      zh: `（这里大约 ${human}因为断网没有转写出文字，${audio ? '请回听本机录音' : '音频可能不可用'}）` });
     this.emit(); this.scheduleSave();
   }
-  emit() { this.onUpdate && this.onUpdate(this.segments); }
+  emit(fromIndex) { this.onUpdate && this.onUpdate(this.segments, fromIndex); }
   scheduleSave() {
     // 已经排了一次就不往后推：老师一直讲的时候每几秒都有新句子，一直往后推就一直存不上
     if (this.saveTimer || this.closed) return;
@@ -894,7 +1045,7 @@ class LiveSession {
     await (this.transcriber && this.transcriber.stop());
     this.flushBuffer();
     // 停的时候正好断着网：最后那段没送出去的声音不会有文字，留个记号
-    if (this.transcriber && this.transcriber.unsentSec() >= 5) this.markGap(this.transcriber.unsentSec());
+    if (this.transcriber && this.transcriber.unsentSec() > 0) this.markGap(this.transcriber.unsentSec());
     this.pump();
     // 等翻译队列跑完（最多 20 秒）
     const until = Date.now() + 20000;

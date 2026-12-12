@@ -438,15 +438,35 @@ function courseModal(course) {
     <div class="field"><label for="c-name">课程名称</label><input id="c-name" type="text" value="${esc(course.name)}" placeholder="例如 MMD1010 Accounting 101"><span class="hint">建议用 Moodle 上的名字，带上课程代码</span></div>
     <div class="field"><label for="c-exam">考试日期（可不填）</label><input id="c-exam" type="date" value="${esc(course.examDate || '')}"></div>
     <div class="field"><label for="c-terms">专业词（可不填）</label><textarea id="c-terms" placeholder="用逗号分开，例如 accrual basis, double entry, GST">${esc((course.glossary || []).join(', '))}</textarea><span class="hint">实时转写时会优先识别这些词。导入课件后会自动从课件里挑词，这里只需补充漏掉的。</span></div>
+    <details class="asr-rules" ${course.speechRules?.length ? 'open' : ''}>
+      <summary>听写纠错 · <span id="c-rule-count">${course.speechRules?.length || 0}</span> 条</summary>
+      <div class="field"><label for="c-rules">每行填写一组「误听 → 正确写法」</label>
+        <textarea id="c-rules" rows="3" placeholder="a cruel basis → accrual basis">${esc((course.speechRules || []).map(r => r.from+' → '+r.to).join('\n'))}</textarea>
+        <span class="hint">只用于这门课之后的听写，原有录音不变。英文按整词匹配，不区分大小写。最多 50 条，也可用 -&gt; 分隔。</span></div>
+    </details>
     <div class="row" style="justify-content:space-between">
       ${isNew ? '<span></span>' : '<button class="btn danger small" id="c-del">删除这门课</button>'}
       <div class="row"><button class="btn" data-close>取消</button><button class="btn primary" id="c-save">${isNew ? '创建' : '保存'}</button></div>
     </div>`, (box, close) => {
+    $('#c-rules', box).oninput = e => { $('#c-rule-count',box).textContent = e.target.value.split(/\n/).filter(x => x.trim()).length; };
     $('#c-name', box).focus();
     $('#c-save', box).onclick = async () => {
       const name = $('#c-name', box).value.trim();
       if (!name) { toast('先填课程名称'); return; }
+      const speechRules = [];
+      const seen = new Set();
+      for (const line of $('#c-rules',box).value.split(/\n/)) {
+        if (!line.trim()) continue;
+        const pair = line.split(/→|->/).map(v => v.trim().replace(/\s+/g,' '));
+        if (pair.length !== 2 || pair.some(t => !t || t.length > 80) || speechRules.length >= 50 || seen.has(pair[0].toLowerCase())) {
+          toast('请按「误听 → 正确写法」每行写一条。误听不能重复，每侧最多 80 字，最多 50 条。',6000);
+          $('#c-rules',box).closest('details').open = true;
+          $('#c-rules',box).focus(); return;
+        }
+        seen.add(pair[0].toLowerCase()); speechRules.push({from:pair[0],to:pair[1]});
+      }
       const c = Object.assign({}, course, {
+        speechRules,
         id: course.id || DB.uid('c_'), name, code: courseCode(name), examDate: $('#c-exam', box).value,
         glossary: $('#c-terms', box).value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean),
         createdAt: course.createdAt || Date.now(), color: course.color || COLORS[State.courses.length % COLORS.length],
@@ -455,7 +475,7 @@ function courseModal(course) {
       try {
         if (isNew) await DB.put('courses', c);
         else if (!await DB.patch('courses', c.id, cur => {
-          cur.name = c.name; cur.code = c.code; cur.glossary = c.glossary; cur.examDate = c.examDate;
+          cur.name = c.name; cur.code = c.code; cur.glossary = c.glossary; cur.speechRules = c.speechRules; cur.examDate = c.examDate;
         })) { toast('这门课已被删除'); close(); return; }
         await loadCourses();
       } catch (e) { save.disabled = false; toast('课程保存失败，请检查本机存储空间后重试'); return; }
@@ -2254,12 +2274,35 @@ async function noteDocPane(host, note, course, onPage, { onFile, onReady } = {})
 }
 
 /* ---------- 实时转写翻译 ---------- */
+// 本次录音可单独选逐字或整理模式，不改变别的课堂的默认选项。
+function speechControls(prefix, compact = false) {
+  const precise = Settings.load().liveMode === 'VERBATIM';
+  return `<div class="speech-controls${compact ? ' compact' : ''}">
+    <div class="field">
+      <label for="${prefix}-speech">听写方式</label>
+      <select id="${prefix}-speech">
+        <option value="VERBATIM" ${precise ? 'selected' : ''}>逐字听写 · 保留原话</option>
+        <option value="SMART" ${!precise ? 'selected' : ''}>整理听写 · 去掉口头语</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="${prefix}-terms">本节关键词 <small>选填</small></label>
+      <input id="${prefix}-terms" type="text" maxlength="420" autocomplete="off" placeholder="如 IFRS, accrual basis">
+    </div>
+    <div class="hint">关键词用逗号分隔，只提示本次识别。专有名词或数字较多时，可试试逐字听写。</div>
+  </div>`;
+}
+function configureSpeech(session, prefix, root) {
+  session.mode = $('#'+prefix+'-speech',root)?.value || Settings.load().liveMode;
+  session.lessonTerms = ($('#'+prefix+'-terms',root)?.value || '').split(/[,，;；]/).map(t => t.trim()).filter(Boolean);
+}
+
 async function renderLive(courseId) {
   const s = Settings.load();
   if (State.live) return renderLiveRunning();
   const courses = State.courses;
   view.innerHTML = `
-    <div class="head"><div>${Nav.prev() ? Nav.crumb('home', '课程主页') : ''}<h1>课堂录音</h1><div class="meta">${Settings.load().liveEnglishOnly !== false ? '只转写英文，不翻中文 —— 录音用来课后整理笔记；换回中文可在设置里关掉「只录英文」' : '实时转写老师的英文，并翻成中文字幕；结束后可以一键整理成笔记'}</div></div></div>
+    <div class="head"><div>${Nav.prev() ? Nav.crumb('home', '课程主页') : ''}<h1>课堂录音</h1><div class="meta">${Settings.load().liveEnglishOnly !== false ? '按所选语言保留原文，课后可以用来整理笔记' : '实时转写老师的英文，并翻成中文字幕；结束后可以一键整理成笔记'}</div></div></div>
     ${!s.geminiKey ? '<div class="banner"><div class="grow"><strong>还没填 Gemini API key</strong></div><a class="btn primary small" href="#settings~ai">去设置</a></div>' : ''}
     <div class="card pad" style="display:flex;flex-direction:column;gap:16px">
       <div class="field"><label for="l-course">这是哪门课</label>
@@ -2267,9 +2310,10 @@ async function renderLive(courseId) {
         <span class="hint">选了课程，会用这门课课件里的专业词提高识别准确度，录音也会存进这门课</span></div>
       <div class="row">
         <button class="recbtn" id="l-start" aria-label="开始录音"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg></button>
-        <div><strong>开始录音</strong><div class="hint" style="color:var(--muted);font-size:13px">识别语言：${esc(langLabel(s.liveLanguage))} · ${s.liveEnglishOnly !== false ? '只存英文转写' : '英文 + 中文字幕'} · 可在设置里改</div></div>
+        <div><strong>开始录音</strong><div class="hint" style="color:var(--muted);font-size:13px">识别语言：${esc(langLabel(s.liveLanguage))} · ${s.liveEnglishOnly !== false ? '只存转写原文' : '原文 + 中文字幕'} · 可在设置里改</div></div>
       </div>
-      <label class="switch"><input type="checkbox" id="l-enonly" ${s.liveEnglishOnly !== false ? 'checked' : ''}>只录英文，不翻中文（录音主要用来课后整理笔记，省额度）</label>
+      <label class="switch"><input type="checkbox" id="l-enonly" ${s.liveEnglishOnly !== false ? 'checked' : ''}>只保留转写原文，不生成中文翻译</label>
+      ${speechControls('l')}
       ${audioSourcePickerHTML('l-asrc')}
     </div>
     <div class="card pad row" style="gap:12px"><div class="grow"><strong>已经用别的软件录好了？</strong><div class="hint">听悟等软件导出的转写文稿（Word「原文和译文」、txt、srt / vtt 字幕）可以直接导进来，当一段课堂录音用</div></div><button class="btn" id="l-import-tr">导入转写文稿</button></div>
@@ -2279,30 +2323,36 @@ async function renderLive(courseId) {
       · 想一边录一边在 iPad 上手写：用分屏把听课本和 Goodnotes 并排放。听课本完全切到后台时，iPadOS 可能会停掉麦克风（不确定，建议先试一节课）。<br>
       · 听到老师说重点，点「标记重点」，整理笔记时会单独列出来。<br>
       ${s.liveEnglishOnly !== false
-        ? '· 现在只存英文转写（不翻中文），所以录音几乎不花额外的翻译额度；课后整理笔记时，AI 直接读英文转写。<br>· 想让这里也出中文字幕，把上面「只录英文」关掉就行。'
-        : `· 老师说几个词就会先出灰色的草稿中文${(Settings.load().draftMode || 'free') === 'free' ? '（用 Chrome 内置免费翻译；iPad 上没有这个功能）' : ''}；说完一句或最多 ${Settings.load().maxWaitSec || 6} 秒，就换成黑色的正式翻译。<br>
+        ? '· 现在只保存转写原文。想同时看中文翻译，取消勾选上面的「只保留转写原文」。'
+        : `· 老师说几个词就会先出灰色的草稿中文${(Settings.load().draftMode || 'free') === 'free' ? '（用 Chrome 内置免费翻译；iPad 上没有这个功能）' : ''}；说完一句或最多 ${Settings.load().maxWaitSec || 6} 秒，就可以排队翻译，实际出字时间取决于所选节奏和网络。<br>
       · ${AI.translateProvider() === 'deepseek' ? '正式翻译用 DeepSeek，会纠正识别错的专业词、术语前后一致。' : '正式翻译用免费模型池（Groq 两个模型 + Gemini 四个模型轮流用）。在「设置」里多填几家免费 key，就更快、更不容易用完。'}`}
     </div>`;
   const eo = $('#l-enonly');
-  if (eo) eo.onchange = () => { Settings.save({ liveEnglishOnly: eo.checked }); renderLive(courseId); };
-  bindAudioSourcePicker(view, 'l-asrc', () => renderLive(courseId));
+  const redraw = () => {
+    const cid = $('#l-course').value, mode = $('#l-speech').value, terms = $('#l-terms').value;
+    renderLive(cid);
+    if ($('#l-speech')) { $('#l-speech').value = mode; $('#l-terms').value = terms; }
+  };
+  if (eo) eo.onchange = () => { Settings.save({ liveEnglishOnly: eo.checked }); redraw(); };
+  bindAudioSourcePicker(view,'l-asrc',redraw);
   $('#l-import-tr').onclick = () => TranscriptImport.open({ courseId: $('#l-course').value });
   $('#l-start').onclick = async () => {
     if (needsMic() && await micState() === 'denied') { micHelp(() => $('#l-start').click()); return; }
     // 必须在点击当下（还没 await 之前）准备 Chrome 内置翻译，否则 Chrome 不让下载模型
-    if ((Settings.load().draftMode || 'free') === 'free') AI.prepareLocalTranslator();
+    if (!liveEnglishOnly() && (Settings.load().draftMode || 'free') === 'free') AI.prepareLocalTranslator();
     const cid = $('#l-course').value;
     const course = cid ? await DB.get('courses', cid) : null;
     const btn = $('#l-start'); btn.disabled = true;
     const sess = new LiveSession({
       course,
-      onUpdate: segs => liveUI.update(segs),
+      onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex),
       onInterim: t => liveUI.interim(t),
       onStatus: st => liveUI.status(st),
       onError: m => { liveUI.error(m); },
       onLevel: r => liveUI.level(r),
       onQuiet: mins => liveUI.quiet(mins),
     });
+    configureSpeech(sess,'l',view);
     try {
       await sess.start();
       State.live = sess;
@@ -2343,44 +2393,106 @@ function micHelp(onRetry) {
 const langLabel = c => ({ 'en-GB': '英语（英式/马来西亚口音）', 'en-US': '英语（美式）', 'en-IN': '英语（印度口音）', 'ms-MY': '马来语', 'cmn-Hans-CN': '普通话', 'yue-Hant-HK': '粤语', auto: '自动识别' }[c] || c);
 
 const liveUI = {
-  els: new Map(),
-  follow: true,
-  update(segs) {
-    const box = $('#captions'); if (!box) return;
-    for (const g of segs) {
-      let el = this.els.get(g.id);
-      if (!el || !el.isConnected) {
-        el = document.createElement('div'); el.className = 'cap'; el.dataset.id = g.id;
-        box.appendChild(el); this.els.set(g.id, el);
-      }
-      // 省电：这一句和上次画的时候完全一样（capHTML 用到的字段 + 各种标记都没变），就不再拼一遍 HTML。
-      // 一节课几百句，以前每来一句都把全部句子重新拼、重新转义一遍
-      const fl = (g.important ? 1 : 0) | (g.starred ? 2 : 0) | (g.confused ? 4 : 0), k = el._k;
-      if (k && k.status === g.status && k.t === g.t && k.en === g.en && k.zh === g.zh && k.zhDraft === g.zhDraft && k.by === g.by && k.fl === fl) continue;
-      el._k = { status: g.status, t: g.t, en: g.en, zh: g.zh, zhDraft: g.zhDraft, by: g.by, fl };
-      const html = capHTML(g);
-      // 标记（重点 / 星标 / 没听懂）只改外框样式、不改内容，所以每次都要设；以前放在下面的 if 里，录音中点「标记重点」不会高亮
-      el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : '');
-      if (el._html !== html) { el.innerHTML = html; el._html = html; const r = $('[data-retry]', el); if (r) r.onclick = () => State.live && State.live.retry(g.id); }
-    }
-    if (this.follow) box.scrollTop = box.scrollHeight;
+  // 每个字幕窗口独立保存渲染进度。切到工作台再回来，旧窗口的回调不能滚动新窗口。
+  attach(box, sess) {
+    const jump = $('#l-jump', box.parentElement), interim = $('#interim', box.parentElement);
+    box.style.scrollBehavior = 'auto'; // 平滑滚动的中间帧会被误判成手动回看
+    const ui = box._live = { interim, follow: true, watch: new Set(), segs: sess.segments, from: 0 };
+    box.addEventListener('scroll', () => {
+      ui.follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+      jump.hidden = ui.follow;
+    });
+    jump.onclick = () => { ui.follow = true; jump.hidden = true; box.scrollTop = box.scrollHeight; };
+    this.interim({ en: sess.draftEn, zh: sess.draftZh });
+    this.queue(box);
+  },
+  update(segs, fromIndex) {
+    const box = $('#captions'), ui = box?._live;
+    if (!ui) return;
+    // 除了新句子，标记会改动上一句，听写定稿还可能回改或缩短整段。
+    const from = segs !== ui.segs ? 0 : Number.isInteger(fromIndex) ? Math.max(0, fromIndex) : Infinity;
+    ui.segs = segs;
+    ui.from = Math.min(ui.from, from, Math.max(0, box.childElementCount - 1));
+    this.queue(box);
   },
   interim(d) {
-    const el = $('#interim'); if (!el) return;
-    const en = typeof d === 'string' ? d : (d && d.en) || '', zh = (d && d.zh) || '';
-    el.innerHTML = en ? `${zh ? `<div class="d-zh">${esc(zh)}<span class="caret"></span></div>` : ''}<div class="d-en">${esc(en)}</div>` : '';
-    if (this.follow) { const box = $('#captions'); if (box) box.scrollTop = box.scrollHeight; }
+    const box = $('#captions'), ui = box?._live;
+    if (!ui) return;
+    const en = typeof d === 'string' ? d : d?.en || '', zh = en ? d?.zh || '' : '';
+    if (en === ui.en && zh === ui.zh) return;
+    ui.en = en; ui.zh = zh; ui.draft = true;
+    this.queue(box);
+  },
+  queue(box) {
+    const ui = box._live;
+    if (ui.queued) return;
+    ui.queued = true;
+    requestAnimationFrame(() => {
+      ui.queued = false;
+      if (!box.isConnected || box._live !== ui) return;
+      const { segs, from, watch, interim } = ui;
+      const paint = i => {
+        const g = segs[i];
+        let el = box.children[i];
+        if (!el) { el = document.createElement('div'); box.appendChild(el); }
+        if (g.status === 'done' || g.status === 'failed') watch.delete(i); else watch.add(i);
+        const fl = (g.important ? 1 : 0) | (g.starred ? 2 : 0) | (g.confused ? 4 : 0), k = el._k;
+        if (k && k.id === g.id && k.status === g.status && k.t === g.t && k.en === g.en && k.zh === g.zh && k.zhDraft === g.zhDraft && k.by === g.by && k.fl === fl) return;
+        el._k = { id: g.id, status: g.status, t: g.t, en: g.en, zh: g.zh, zhDraft: g.zhDraft, by: g.by, fl };
+        el.dataset.id = g.id;
+        el.className = 'cap' + (g.important ? ' important' : '') + (g.starred ? ' starred' : '') + (g.confused ? ' confused' : '');
+        const html = capHTML(g);
+        if (el._html !== html) { el.innerHTML = html; el._html = html; }
+        const r = $('[data-retry]', el);
+        if (r) r.onclick = () => { watch.add(i); State.live?.retry(g.id); };
+      };
+      if (from !== Infinity) {
+        while (box.childElementCount > segs.length) {
+          watch.delete(box.childElementCount - 1);
+          box.lastElementChild.remove();
+        }
+        // 只回看尚未译完的旧句，已定稿的长课历史不再逐句扫描。
+        for (const i of watch) if (i < from) paint(i);
+        for (let i = from; i < segs.length; i++) paint(i);
+        ui.from = Infinity;
+      }
+      if (ui.draft) {
+        ui.draft = false;
+        if (!interim.firstElementChild) interim.innerHTML = '<div class="d-zh"><span></span><span class="caret"></span></div><div class="d-en"></div>';
+        const zh = interim.firstElementChild, en = interim.lastElementChild;
+        if (zh.firstChild.textContent !== ui.zh) zh.firstChild.textContent = ui.zh;
+        if (en.textContent !== ui.en) en.textContent = ui.en;
+        zh.hidden = !ui.zh; en.hidden = !ui.en;
+        if (ui.follow) interim.scrollTop = interim.scrollHeight;
+      }
+      if (ui.follow) box.scrollTop = box.scrollHeight;
+    });
   },
   status(st) {
     const el = $('#l-status'); if (!el) return;
-    const map = { live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '免费额度紧张，翻译放慢'] };
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '免费额度紧张，翻译放慢'] };
     const [cls, txt] = map[st] || ['mute', st];
     el.className = 'pill ' + cls; el.textContent = txt;
   },
   error(m) { toast(m, 7000); const el = $('#l-err'); if (el) { el.hidden = false; el.textContent = m; } },
+  // 给出麦克风和网络两种不同的提示。只检测持续近静音或过强，不根据音量猜测字词。
+  signal(sess) {
+    const el = $('#l-signal');
+    if (!el || document.hidden) return;
+    const q = Math.floor((sess.transcriber?.queue?.length || 0)/10);
+    const msg = sess.lowSamples >= 120 ? '声音很小，请确认麦克风位置' :
+      sess.hotSamples >= 20 ? '音量偏大，请降低输入音量' :
+      q >= 2 ? `有约 ${q} 秒音频等待发送` : '';
+    if (msg !== el.textContent) { el.textContent = msg; el.hidden = !msg; }
+  },
   // 音量条：以前每 0.1 秒改一次 width（还带过渡），整节课页面都在重新排版。
   // 现在条本身铺满，用 scaleX 伸缩（只走合成，不排版）；变化不到 3% 就不写；窗口看不见时也不写
   level(r) {
+    const sess = State.live;
+    if (sess) {
+      sess.lowSamples = r < 0.0003 ? (sess.lowSamples || 0) + 1 : 0;
+      sess.hotSamples = r > 0.65 ? (sess.hotSamples || 0) + 1 : 0;
+    }
     const el = $('#l-level'); if (!el || document.hidden) return;
     const v = Math.max(0, Math.min(1, (Number(r) || 0) * 4));
     if (el._lv === undefined) { el.style.width = '100%'; el.style.transformOrigin = 'left center'; el.style.transition = 'none'; el._lv = -1; }
@@ -2404,46 +2516,43 @@ function capHTML(g) {
 
 function renderLiveRunning() {
   const sess = State.live, s = Settings.load();
-  liveUI.els = new Map(); liveUI.follow = true;
   view.innerHTML = `
     <div class="card live-top">
       <button class="recbtn on" id="l-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div><div class="clock" id="l-clock">0:00</div><div class="row" style="gap:8px"><span class="pill" id="l-status">连接中…</span><div class="level"><i id="l-level"></i></div></div></div>
-      <div class="grow" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong>${sess.vocab.length ? `<div class="hint" style="font-size:12px;color:var(--faint)">已加载 ${sess.vocab.length} 个课程专业词</div>` : ''}</div>
+      <div class="grow" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.vocab.length ? ` · ${sess.vocab.length} 个关键词` : ''}</div></div>
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
       <button class="btn" id="l-confused" title="课后会用中文重新讲这一段">❓ 没听懂</button>
       <select id="l-view" style="width:auto;min-height:40px"><option value="both">中英</option><option value="zh">只看中文</option><option value="en">只看英文</option></select>
       <div class="row" style="gap:4px"><button class="btn small" id="l-minus" aria-label="字小一点">A−</button><button class="btn small" id="l-plus" aria-label="字大一点">A＋</button></div>
     </div>
+    <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
     <div class="banner" id="l-err" hidden></div>
     <div class="banner quiet-banner" id="l-quiet" hidden>
       <div class="grow"><strong id="l-quiet-t">已经 10 分钟没识别到声音</strong><div class="hint">是不是下课了？也可能麦克风被静音了。录音还在继续。</div></div>
       <button class="btn small" id="l-quiet-cont">继续录</button>
       <button class="btn small primary" id="l-quiet-stop">结束录音</button>
     </div>
-    <div class="card" style="display:flex;flex-direction:column">
+    <div class="card live-sheet" style="display:flex;flex-direction:column">
       <div class="captions" id="captions"></div>
       <div class="interim" id="interim"></div>
       <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>
     </div>`;
   const box = $('#captions');
-  const applyView = () => { box.classList.toggle('only-zh', s.captionView === 'zh'); box.classList.toggle('only-en', s.captionView === 'en'); box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); };
+  const applyView = () => { box.classList.toggle('only-zh', !liveEnglishOnly() && s.captionView === 'zh'); box.classList.toggle('only-en', liveEnglishOnly() || s.captionView === 'en'); box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); if (box._live) liveUI.queue(box); };
+  $('#l-view').hidden = liveEnglishOnly();
   $('#l-view').value = s.captionView; applyView();
   $('#l-view').onchange = e => { Settings.save({ captionView: e.target.value }); s.captionView = e.target.value; applyView(); };
   $('#l-minus').onclick = () => { s.captionSize = Math.max(14, s.captionSize - 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-plus').onclick = () => { s.captionSize = Math.min(40, s.captionSize + 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
-  box.addEventListener('scroll', () => {
-    liveUI.follow = box.scrollTop + box.clientHeight > box.scrollHeight - 40;
-    $('#l-jump').hidden = liveUI.follow;
-  });
-  $('#l-jump').onclick = () => { liveUI.follow = true; box.scrollTop = box.scrollHeight; $('#l-jump').hidden = true; };
   $('#l-mark').onclick = () => { const t = sess.mark(); toast('已标记 ' + fmtTime(t)); };
   $('#l-confused').onclick = () => { const t = sess.confused(); toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」'); };
   $('#l-quiet-cont').onclick = () => { $('#l-quiet').hidden = true; sess.quietWarned = false; sess.quietSnoozeUntil = Date.now() + 10 * 60000; };
   $('#l-quiet-stop').onclick = () => { $('#l-quiet').hidden = true; $('#l-stop').click(); };
-  liveUI.update(sess.segments);
-  liveUI.status('live');
-  const tick = setInterval(() => { const c = $('#l-clock'); if (!c || !State.live) { clearInterval(tick); return; } c.textContent = fmtTime(sess.elapsed()); }, 500);
+  liveUI.attach(box, sess);
+  liveUI.status(sess.connectionStatus || 'connecting');
+  const clock = $('#l-clock');
+  const tick = setInterval(() => { if (!clock.isConnected || State.live !== sess) { clearInterval(tick); return; } clock.textContent = fmtTime(sess.elapsed()); liveUI.signal(sess); }, 500);
   $('#l-stop').onclick = async () => {
     const btn = $('#l-stop'); btn.disabled = true; btn.classList.remove('on');
     liveUI.status('error'); $('#l-status').textContent = '正在收尾…';
@@ -2799,9 +2908,9 @@ function renderSettings(cat = '') {
           </div>
           <div class="field"><label for="t-pace">正式翻译节奏</label>
             <select id="t-pace">
-              <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐）：凑 2 句一起翻，正式中文晚 2–3 秒，额度省约 70%</option>
+              <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐） · 等 2 句或约 4.5 秒再提交翻译</option>
               <option value="fast" ${s.translatePace === 'fast' ? 'selected' : ''}>极速：一句一翻，最快但最费额度</option>
-              <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度：凑 3 句一起翻，晚 4–6 秒，额度省约 80%</option>
+              <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 等 3 句或约 8 秒再提交翻译</option>
             </select><span class="hint">灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
           <div class="field"><label for="w-max">老师一直不停时，最多几秒强制翻一次</label><input id="w-max" type="number" min="3" max="20" value="${s.maxWaitSec || 6}"><span class="hint">越小中文越及时，但句子会被切得更碎；建议 5–8</span></div>
         </div>
@@ -2810,7 +2919,7 @@ function renderSettings(cat = '') {
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只转写英文，不翻中文（中文实时翻译用别的软件的话，开着更省额度）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
       </section>
       <section class="card pad">
