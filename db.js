@@ -209,7 +209,7 @@ const DB = (() => {
   };
 })();
 
-/* 设置（API key 等）只存在本机 localStorage */
+/* 设置保存在 localStorage；密钥云同步需由用户在当前设备单独开启 */
 const Settings = (() => {
   const KEY = 'tingkeben.settings';
   const defaults = {

@@ -269,7 +269,7 @@ function homeHint(k) {
   try { done = JSON.parse(localStorage.getItem('tingkeben.hints') || '{}'); } catch (e) {}
   const items = [];
   if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
-  if (!k.notes || !k.gemini) items.push({ id: 'key', t: '配置课堂转写', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。key 只存在这台设备上。`, cta: '去设置', href: '#settings~ai' });
+  if (!k.notes || !k.gemini) items.push({ id: 'key', t: '配置课堂转写', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
   if (!Sync.ready()) items.push({ id: 'sync', t: '云同步没开', s: '登录之后 Mac 和 iPad 的课程、笔记、录音会自动对上（没登录也能正常用）。', cta: '登录', act: 'login' });
   const pick = items.find(x => !done[x.id]);
   if (!pick) return '';
@@ -2678,7 +2678,7 @@ function renderSettings(cat = '') {
       <div class="keyrow"><input id="${id}" type="password" autocomplete="off" spellcheck="false" value="${esc(val)}" placeholder="粘贴 API key"><button class="btn small" data-show="${id}">显示</button><button class="btn small" data-test="${id}">测试</button></div>
       <span class="hint">${hint}</span><div class="result" id="${id}-r"></div></div>`;
   view.innerHTML = `
-    <div class="head"><div><h1>设置</h1><div class="meta">API key 只保存在这台设备的浏览器里，不会上传到别处。Mac 和 iPad 要各填一次。</div></div></div>
+    <div class="head"><div><h1>设置</h1><div class="meta">${Sync.vaultEnabled() ? '本机已开启 AI 设置与 API key 云同步。' : 'API key 默认保存在本机，可在「云同步」里单独开启密钥同步。'}</div></div></div>
     <div class="settings">
       <section class="card pad">
         <div class="row" style="justify-content:space-between"><h2>这台设备</h2><span class="pill">${{ ipad: 'iPad 版', desktop: 'Mac 版', phone: '手机版' }[Device.kind]}</span></div>
@@ -2757,10 +2757,12 @@ function renderSettings(cat = '') {
       </section>
       <section class="card pad" id="cloud">
         <div class="row" style="justify-content:space-between"><h2>云服务（跨设备同步）</h2><span class="pill ${Sync.mode() === 'cloud' ? 'ok' : 'mute'}" id="cl-st">${Sync.mode() === 'cloud' ? '已登录' : '未登录'}</span></div>
-        <p>登录后，课程、课件、笔记、画板手写、录音转写会自动同步，API key 也跟着账号走。换设备只要登录一次。</p>
+        <p>登录后同步课程、课件、笔记、手写和录音转写。录音音频留在本机。</p>
         ${Sync.mode() === 'cloud' ? `<div class="row"><span class="hint">账号：<b>${Sync.account().role === 'owner' ? '云服务主人' : esc(Sync.account().user || '（旧版登录，重新登录一次可看到账号信息）')}</b> · ${esc(s.cloudUrl)}</span></div>
           <div class="hint" id="cl-usage"></div>
-          <div class="row" style="margin-top:8px"><button class="btn small primary" id="cl-sync">立即同步</button><button class="btn small" id="cl-push">把本机的 key 存到云端</button><button class="btn small" id="r2-all">全部课件下载到本机</button>${Sync.account().role === 'owner' ? '<button class="btn small" id="cl-admin">邀请朋友 / 管理账号</button>' : ''}${Sync.account().role === 'user' ? '<button class="btn small" id="cl-pwd">改密码</button>' : ''}<button class="btn small ghost" id="cl-out">退出登录</button><span class="hint" id="r2-info"></span></div>`
+          <label class="switch"><input type="checkbox" id="cl-vault" ${Sync.vaultEnabled() ? 'checked' : ''}>同步 AI 设置和 API key</label>
+          <p class="hint">仅在信任的云服务上开启。服务管理员可以查看上传的密钥。关闭后停止本机同步，云端已有的副本会保留。</p>
+          <div class="row" style="margin-top:8px"><button class="btn small primary" id="cl-sync">立即同步</button><button class="btn small" id="r2-all">全部课件下载到本机</button>${Sync.account().role === 'owner' ? '<button class="btn small" id="cl-admin">邀请朋友 / 管理账号</button>' : ''}${Sync.account().role === 'user' ? '<button class="btn small" id="cl-pwd">改密码</button>' : ''}<button class="btn small ghost" id="cl-out">退出登录</button><span class="hint" id="r2-info"></span></div>`
           : `<div class="row"><button class="btn primary" id="cl-login">登录</button><button class="btn small" id="cl-guide">一步步教我建</button><button class="btn ghost small" id="cl-reg">我有邀请码</button></div>
           <div class="hint">云服务要自己建一个：用自己的 Cloudflare 账号，免费额度 10 GB，大约 15 分钟，数据只在你自己手里。步骤见「帮助」菜单里的《云服务说明》。不登录也能正常用，只是不在设备之间同步。</div>`}
       </section>
@@ -2945,6 +2947,7 @@ function cloudLoginModal(after, startTab) {
       <div class="field"><label for="cl-pw">密码</label><input id="cl-pw" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? '至少 8 位' : ''}"></div>
       ${reg ? '<div class="field"><label for="cl-pw2">再输一次密码</label><input id="cl-pw2" type="password" autocomplete="new-password"></div>' : ''}
       ${reg ? '<div class="hint">密码记好：对方看不到你的密码，忘了只能请对方重置。</div>' : ''}
+      <div class="hint">登录后只同步学习资料。API key 需在「设置 → 云同步」单独开启。</div>
       <div class="hint" id="cl-msg"></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" id="cl-x">取消</button><button class="btn primary" id="cl-go">${reg ? '注册并登录' : '登录'}</button></div>`;
     const msg = t => { $('#cl-msg', box).textContent = t; };
@@ -2961,8 +2964,9 @@ function cloudLoginModal(after, startTab) {
       if (reg && p !== $('#cl-pw2', box).value) { msg('两次输入的密码不一样'); return; }
       const b = $('#cl-go', box); b.disabled = true; msg(reg ? '注册中…' : '登录中…');
       try {
-        const r = reg ? await Sync.register(url, $('#cl-inv', box).value, name, p) : await Sync.login(url, p, name);
-        close(); toast(reg ? '注册成功，已经登录。之后这台设备会自动同步。' : r.pulled ? '登录成功，API key 已经从云端拿下来了，正在同步课程…' : '登录成功，本机的 API key 已经存到云端，正在同步…', 5000);
+        if (reg) await Sync.register(url, $('#cl-inv', box).value, name, p);
+        else await Sync.login(url, p, name);
+        close(); toast('登录成功，正在同步课程。API key 同步已关闭。', 5000);
         await loadCourses(); after ? after() : route();
       } catch (e) { msg('✗ ' + e.message); b.disabled = false; }
     };
@@ -3028,15 +3032,37 @@ function cloudPasswordModal() {
 const DEFAULT_CLOUD = ''; // 不预填任何人的云服务：每个人用自己建的
 
 function bindR2() {
-  const cl = $('#cl-login'); if (cl) cl.onclick = () => cloudLoginModal(renderSettings);
-  const cr = $('#cl-reg'); if (cr) cr.onclick = () => cloudLoginModal(renderSettings, 'reg');
+  const cl = $('#cl-login'); if (cl) cl.onclick = () => cloudLoginModal(() => renderSettings('sync'));
+  const cr = $('#cl-reg'); if (cr) cr.onclick = () => cloudLoginModal(() => renderSettings('sync'), 'reg');
   const cg = $('#cl-guide'); if (cg) cg.onclick = () => setupGuide(2);
   const ca = $('#cl-admin'); if (ca) ca.onclick = cloudAdminModal;
   const cw = $('#cl-pwd'); if (cw) cw.onclick = cloudPasswordModal;
   const cu = $('#cl-usage'); if (cu) Sync.me().then(m => { if (!cu.isConnected) return; cu.textContent = '云端已用 ' + fmtSize(m.usedBytes) + (m.quotaMB ? ' / 上限 ' + (m.quotaMB >= 1024 ? m.quotaMB / 1024 + ' GB' : m.quotaMB + ' MB') : '') + '（约 10 分钟更新一次）'; if (m.role === 'owner' && !$('#cl-admin')) renderSettings(); }).catch(() => {});
-  const co = $('#cl-out'); if (co) co.onclick = () => modal(`<h2>退出登录</h2><p style="margin:0">这台设备不再自动同步。课件和笔记还留在这台设备上。</p><label class="switch"><input type="checkbox" id="lo-k" checked>同时清掉这台设备上的 API key（借别人电脑用的话一定要勾）</label><div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="lo-go">退出</button></div>`, (box, close) => { $('#lo-go', box).onclick = () => { Sync.logout($('#lo-k', box).checked); close(); toast('已退出云服务'); renderSettings(); }; });
+  const co = $('#cl-out'); if (co) co.onclick = () => modal(`<h2>退出登录</h2><p style="margin:0">这台设备不再自动同步。课件和笔记还留在这台设备上。</p><label class="switch"><input type="checkbox" id="lo-k" checked>同时清掉这台设备上的 API key（借别人电脑用的话一定要勾）</label><div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="lo-go">退出</button></div>`, (box, close) => { $('#lo-go', box).onclick = () => { Sync.logout($('#lo-k', box).checked); close(); toast('已退出云服务'); renderSettings('sync'); }; });
   const cs = $('#cl-sync'); if (cs) cs.onclick = async () => { cs.disabled = true; await Sync.syncNow({ onProgress: t => { const i = $('#r2-info'); if (i) i.textContent = t; } }); cs.disabled = false; };
-  const cp = $('#cl-push'); if (cp) cp.onclick = async () => { try { await Sync.pushVault(); toast('已经把这台设备的 API key 存到云端'); } catch (e) { toast(e.message, 6000); } };
+  const vault = $('#cl-vault');
+  if (vault) vault.onchange = () => {
+    if (!vault.checked) { Sync.disableVault(); toast('已停止本机密钥同步，云端已有副本保留'); return; }
+    vault.checked = false;
+    modal(`<h2>开启 AI 设置和密钥同步</h2>
+      <p>云服务为 ${esc(Sync.account().url)}。服务管理员可查看同步的 API key。开启后，本机修改的 AI 设置和密钥也会自动上传。</p>
+      <p>选择首次同步的方向。使用云端设置会替换本机对应配置，上传本机设置会覆盖已有云端配置。</p>
+      <div class="row"><button class="btn" data-close>取消</button>
+        <button class="btn" id="vault-download">使用云端设置</button>
+        <button class="btn" id="vault-upload">上传本机设置</button></div>`, (box, close) => {
+      const apply = async direction => {
+        const buttons = $$('button', box);
+        buttons.forEach(b => b.disabled = true);
+        try {
+          await Sync.enableVault(direction);
+          close(); toast('本机已开启 AI 设置和密钥同步');
+          if (vault.isConnected) renderSettings('sync');
+        } catch (e) { toast(e.message, 6000); buttons.forEach(b => b.disabled = false); }
+      };
+      $('#vault-download', box).onclick = () => apply('download');
+      confirmClick($('#vault-upload', box), '确认覆盖云端设置', () => apply('upload'));
+    });
+  };
   const info = $('#r2-info') || $('#r2-info2'); if (!info) return;
   const paint = st => { if (!info.isConnected) { Sync.listeners.delete(paint); return; } info.textContent = st.running ? '同步中…' : st.err ? '上次出错：' + st.err : st.at ? '上次同步 ' + fmtDate(st.at) : ''; };
   Sync.listeners.add(paint); paint(Sync.status());

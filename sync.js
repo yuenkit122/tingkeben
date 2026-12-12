@@ -524,13 +524,10 @@ const Sync = (() => {
     // 换了账号：把上一个账号的同步进度清掉，不然会以为「云端都有了」而漏传
     const old = Settings.load();
     if (old.cloudUrl && (old.cloudUrl !== url || (old.cloudUser || '') !== (j.name || ''))) { localStorage.removeItem(LAST); remoteItems = null; }   // 上一个账号的云端索引也不能拿来数
+    disableVault();
     Settings.save({ cloudUrl: url, cloudToken: j.token, cloudUser: j.name || '', cloudRole: j.role || '' });
-    // 云端有保管的 key 就拿下来；没有就把本机的存上去
-    const v = await getJSON('tingkeben/vault.json');
-    if (v && v.settings) { const patch = {}; VAULT_KEYS.forEach(k => { if (v.settings[k] !== undefined && v.settings[k] !== '') patch[k] = v.settings[k]; }); vaultMute = true; Settings.save(patch); vaultMute = false; }
-    else await pushVault();
     emit(); started = false; start(); syncNow({ silent: true });
-    return { pulled: !!(v && v.settings) };
+    return { pulled: false };
   }
   /* 云服务的其他接口：/me（用量）、/password、/admin/…（主人发邀请码、管账号） */
   async function api(path, method = 'GET', body) {
@@ -547,28 +544,74 @@ const Sync = (() => {
   async function me(fresh) { const j = await api('/me' + (fresh ? '?fresh=1' : '')); if (j.role && j.role !== Settings.load().cloudRole) Settings.save({ cloudRole: j.role, cloudUser: j.name || '' }); return j; }
   async function changePassword(old, password) { const j = await api('/password', 'POST', { old, password }); Settings.save({ cloudToken: j.token }); return true; }
   function logout(clearKeys) {
+    disableVault();
     const patch = { cloudToken: '', cloudRole: '' };
     if (clearKeys) VAULT_KEYS.forEach(k => { if (/Key$/.test(k)) patch[k] = ''; });
     Settings.save(patch); started = false; remoteItems = null; emit();   // 退出后云端索引作废，下次登录（可能换了账号）重新拿
   }
-  let vaultMute = false, vaultTimer = null;
-  async function pushVault() {
-    if (!cloud()) return;
-    const s = Settings.load(), o = {}; VAULT_KEYS.forEach(k => { if (s[k] !== undefined) o[k] = s[k]; });
-    await putJSON('tingkeben/vault.json', { at: Date.now(), settings: o });
+  // 课程和 AI 密钥分开授权。默认关闭，登录、退出和换账号均重置。
+  // 开关独立于可复制的设置，每次检查都重新读取，另一标签页关闭后也能拦住延迟上传。
+  const VAULT_OPT = 'tingkeben.vaultOptIn';
+  const vaultIdentity = () => JSON.stringify([account().url, account().user]);
+  let vaultMute = false, vaultTimer = null, vaultRevision = 0;
+  function vaultEnabled() {
+    try { return !!cloud() && localStorage.getItem(VAULT_OPT) === vaultIdentity(); }
+    catch (e) { return false; }
   }
-  // 设置里改了 key → 过几秒自动存到云端，别的设备下次登录 / 同步时拿到
+  function cancelVault() {
+    clearTimeout(vaultTimer); vaultTimer = null; vaultRevision++;
+  }
+  window.addEventListener('storage', e => { if (e.key === VAULT_OPT || e.key === null) cancelVault(); });
+  function disableVault() {
+    cancelVault();
+    localStorage.removeItem(VAULT_OPT);
+  }
+  function applyVault(v) {
+    if (!v || !v.settings) return false;
+    const s = Settings.load(), patch = {};
+    VAULT_KEYS.forEach(k => {
+      const value = v.settings[k];
+      if (value !== undefined && value !== '' && value !== s[k]) patch[k] = value;
+    });
+    vaultMute = true;
+    try { if (Object.keys(patch).length) Settings.save(patch); }
+    finally { vaultMute = false; }
+    return true;
+  }
+  async function uploadSettings() {
+    const s = Settings.load(), data = {};
+    for (const k of VAULT_KEYS) if (s[k] !== undefined) data[k] = s[k];
+    await putJSON('tingkeben/vault.json', { at: Date.now(), settings: data });
+  }
+  // 第一次由用户选定覆盖方向，下载不到配置时不能擅自改成上传。
+  async function enableVault(direction) {
+    if (!cloud()) throw new Error('请先登录云服务');
+    cancelVault();
+    const rev = vaultRevision, identity = vaultIdentity(), token = cloud().token;
+    let v;
+    if (direction === 'download') v = await getJSON('tingkeben/vault.json');
+    else if (direction === 'upload') await uploadSettings();
+    else throw new Error('请选择同步方向');
+    if (rev !== vaultRevision || identity !== vaultIdentity() || cloud()?.token !== token) throw new Error('登录或同步设置已变化，请重新确认');
+    if (direction === 'download' && !applyVault(v)) throw new Error('云端还没有 AI 设置，请先在原设备上传');
+    localStorage.setItem(VAULT_OPT, identity);
+  }
   function onSettings(patch) {
-    if (vaultMute || !cloud() || !Object.keys(patch || {}).some(k => VAULT_KEYS.includes(k))) return;
-    clearTimeout(vaultTimer); vaultTimer = setTimeout(() => pushVault().catch(() => {}), 3000);
+    if (vaultMute || !vaultEnabled() || !Object.keys(patch || {}).some(k => VAULT_KEYS.includes(k))) return;
+    cancelVault();
+    const rev = vaultRevision;
+    vaultTimer = setTimeout(async () => {
+      if (rev !== vaultRevision || !vaultEnabled()) return;
+      try { await uploadSettings(); }
+      catch (e) { toast('AI 设置同步失败，请检查网络后再试', 5000); }
+      finally { if (rev === vaultRevision) vaultTimer = null; }
+    }, 3000);
   }
   async function pullVault() {
-    if (!cloud()) return;
+    if (!vaultEnabled() || vaultTimer) return;
+    const rev = vaultRevision;
     const v = await getJSON('tingkeben/vault.json');
-    if (!v || !v.settings) return;
-    const s = Settings.load(), patch = {};
-    VAULT_KEYS.forEach(k => { if (v.settings[k] !== undefined && v.settings[k] !== '' && v.settings[k] !== s[k]) patch[k] = v.settings[k]; });
-    if (Object.keys(patch).length) { vaultMute = true; Settings.save(patch); vaultMute = false; }
+    if (rev === vaultRevision && vaultEnabled()) applyVault(v);
   }
 
   // 自动同步：打开时一次；看得见时每 30 秒一次；改了东西 2 秒后；切到后台时推一次；断网恢复后马上补
@@ -588,5 +631,5 @@ const Sync = (() => {
 
   const CORS = (origin) => JSON.stringify([{ AllowedOrigins: [origin, 'https://yuenkit122.github.io', 'http://localhost:8765'].filter((v, i, a) => a.indexOf(v) === i), AllowedMethods: ['GET', 'PUT', 'DELETE', 'HEAD'], AllowedHeaders: ['*'], ExposeHeaders: ['ETag'], MaxAgeSeconds: 3600 }], null, 2);
 
-  return { auto, setAuto, recount, peek, login, register, api, account, me, changePassword, logout, onSettings, pushVault, mode, syncNow, schedule, tomb, ready, status, listeners, ensureBlob, downloadAll, test, exportSettings, importSettings, start, CORS, signed, STORES };
+  return { auto, setAuto, recount, peek, login, register, api, account, me, changePassword, logout, onSettings, vaultEnabled, enableVault, disableVault, mode, syncNow, schedule, tomb, ready, status, listeners, ensureBlob, downloadAll, test, exportSettings, importSettings, start, CORS, signed, STORES };
 })();
