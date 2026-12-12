@@ -3409,16 +3409,19 @@ function deskLive(note, course, el) {
    ====================================================================== */
 async function renderAsk(courseId) {
   const courses = State.courses;
-  if (!courses.length) { view.innerHTML = '<div class="empty"><strong>还没有课程</strong>先从 Moodle 同步课程，AI 才有材料可以参考。</div>'; return; }
+  if (!courses.length) { view.innerHTML = '<div class="empty"><strong>还没有课程</strong><a class="btn" href="#home">去创建或同步课程</a></div>'; return; }
+  const here = location.hash;
   const course = await DB.get('courses', courseId || localStorage.getItem('tingkeben.askCourse') || courses[0].id) || await DB.get('courses', courses[0].id);
+  if (here !== location.hash) return;
   try { localStorage.setItem('tingkeben.askCourse', course.id); } catch (e) {}
   view.innerHTML = `
     <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课所有笔记的重点、截止日期和学习进度</div></div>
       <div class="row">
-        <select id="ak-c" style="width:auto">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
+        <select id="ak-c" aria-label="选择提问课程">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
     <div class="card ask-card" id="ak-chat"></div>`;
   $('#ak-c').onchange = e => { Nav.replace('ask-' + e.target.value); };
   const notes = (await DB.byIndex('notes', 'courseId', course.id)).sort((a, b) => a.createdAt - b.createdAt);
+  if (here !== location.hash || !$('#ak-chat')) return;
   Chat.mount($('#ak-chat'), {
     course,
     scope: `「${esc(course.name)}」所有笔记和知识点掌握情况 + 截止日期（不读课件原文；问具体某一讲，去那份笔记里问更准）`,

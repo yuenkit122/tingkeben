@@ -30,24 +30,51 @@ const fmtDate = t => new Date(t).toLocaleString('zh-CN', { month: 'numeric', day
 const courseCode = name => (name.match(/\b[A-Z]{3,4}\s?\d{4}\b/) || [''])[0].replace(/\s/, '');
 
 function md(text) {
+  // 断网首次打开时第三方库可能未缓存。按纯文本安全显示，避免整页报错。
+  if (!window.marked || !window.DOMPurify) return '<div style="white-space:pre-wrap">' + esc(text) + '</div>';
   const html = DOMPurify.sanitize(marked.parse(text || '', { gfm: true, breaks: false }));
   return html.replace(/<table>/g, '<div class="tbl"><table>').replace(/<\/table>/g, '</table></div>');
 }
 
 function modal(html, onMount) {
   const m = $('#modal'), box = $('#modal-box');
+  const trigger = m.hidden ? document.activeElement : modal.trigger;
+  modal.trigger = trigger;
   box.className = 'box'; box.innerHTML = html; m.hidden = false; delete box.dataset.sync; delete box.dataset.syncui;
-  const close = () => { m.hidden = true; box.innerHTML = ''; delete box.dataset.sync; delete box.dataset.syncui; };
-  // 在弹窗里打过字（编辑正文、补充笔记…）之后，点外面的阴影不直接关：iPad 上很容易误碰，一碰就全丢了
+  box.scrollTop = 0;
+  box.setAttribute('aria-label', $('h2', box)?.textContent || '听课本');
+  const close = () => {
+    if (modal.close !== close || m.hidden) return;
+    m.hidden = true; box.innerHTML = ''; delete box.dataset.sync; delete box.dataset.syncui;
+    m.onkeydown = m.onclick = box.oninput = null;
+    if (trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
+  };
+  modal.close = close;
   let dirty = false, armed = 0;
-  box.oninput = e => { if (e.target.matches && e.target.matches('textarea, input[type=text], input:not([type]), [contenteditable]')) dirty = true; };
-  m.onclick = e => {
-    if (e.target !== m) return;
-    if (dirty && Date.now() - armed > 3000) { armed = Date.now(); toast('里面改过的内容还没保存。再点一次空白处才会关掉'); return; }
+  box.oninput = e => {
+    if (e.target.matches('textarea, input:not([type=search]), select, [contenteditable]')) { dirty = true; armed = 0; }
+  };
+  function dismiss() {
+    if (dirty && Date.now() - armed > 3000) {
+      armed = Date.now(); toast('改动还没保存。再按一次 Esc 或点空白处放弃改动。'); return;
+    }
     close();
+  }
+  m.onclick = e => { if (e.target === m) dismiss(); };
+  m.onkeydown = e => {
+    if (e.defaultPrevented || e.isComposing) return;
+    if (e.key === 'Escape') { e.preventDefault(); dismiss(); return; }
+    if (e.key !== 'Tab') return;
+    const items = $$('input,textarea,select,button,a[href],summary,[tabindex="0"]', box)
+      .filter(x => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length);
+    const first = items[0], last = items[items.length - 1];
+    if (!first) { e.preventDefault(); box.focus(); }
+    else if (e.shiftKey && (e.target === first || e.target === box)) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && e.target === last) { e.preventDefault(); first.focus(); }
   };
   $$('[data-close]', box).forEach(b => b.onclick = close);
   onMount && onMount(box, close);
+  if (!m.hidden && !box.contains(document.activeElement)) box.focus({ preventScroll: true });
   return close;
 }
 
@@ -86,10 +113,11 @@ function renderSide() {
     (id === 'home' && (r.startsWith('course') || r.startsWith('note') || r.startsWith('desk') || r.startsWith('session') || r.startsWith('live')));
   $('#nav').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}" title="${label}">${ic}<span class="lbl">${label}</span>${id === 'home' && State.live ? ' <span class="pill bad">REC</span>' : ''}</a>`).join('');
   $('#tabbar').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}">${ic}${label}</a>`).join('');
+  $$('#nav a.on, #tabbar a.on').forEach(a => a.setAttribute('aria-current', 'page'));
   const short = c => (c.code || courseCode(c.name)).replace(/^[A-Z]+/, '') || c.name.slice(0, 2);
   // 当前在哪门课里（课程页、它的笔记、工作台、复习、录音、生词本、问 AI）：左边那门课一直高亮
   const direct = (r.match(/^course-([^~]+)/) || r.match(/^(?:vocab|marks|review)~([^~]+)/) || r.match(/^(?:ask|live)-([^~]+)/) || [])[1] || '';
-  $('#side-courses').innerHTML = State.courses.map(c => `<a class="course-link ${direct === c.id ? 'on' : ''}" data-cid="${c.id}" href="#course-${c.id}" title="${esc(c.name)}"><span class="cshort">${esc(short(c))}</span><span class="lbl">${esc(c.name)}</span></a>`).join('') ||
+  $('#side-courses').innerHTML = State.courses.map((c, i) => `<a style="--course:${DeskHome.color(c,i)}" aria-label="${esc(c.name)}" class="course-link ${direct === c.id ? 'on' : ''}" data-cid="${c.id}" href="#course-${c.id}" title="${esc(c.name)}"><span class="cshort">${esc(short(c))}</span><span class="lbl">${esc(DeskHome.title(c))}</span></a>`).join('') ||
     '<div class="course-link" style="color:var(--faint)">还没有课程</div>';
   if (!direct) {
     const m = r.match(/^(note|desk|review|session)-([^~]+)/);
@@ -198,6 +226,7 @@ document.addEventListener('click', e => {
 async function route() {
   const r = location.hash.slice(1) || 'home';
   Nav.track(r);
+  view.dataset.page = r.split(/[-~]/)[0];
   document.body.classList.toggle('desk-mode', r.startsWith('desk-'));
   document.body.classList.toggle('review-mode', r.startsWith('review-'));
   renderSide();
@@ -211,7 +240,7 @@ async function route() {
     else if (r.startsWith('desk-')) await renderDesk(r.slice(5));
     else if (r === 'review' || r.startsWith('review~')) await renderReview(r.split('~')[1] || '');
     else if (r === 'vocab' || r.startsWith('vocab~')) { const p = r.split('~'); await renderVocab(p[1] || '', p[2] || 'card'); }
-    else if (r === 'wrong') await renderWrong();
+    else if (r === 'wrong' || r.startsWith('wrong~')) await renderWrong(r.split('~')[1] || '');
     else if (r === 'marks' || r.startsWith('marks~')) await renderMarks(r.split('~')[1] || '');
     else if (r.startsWith('review-')) { const [id, tab] = r.slice(7).split('~'); await renderReviewNote(id, tab || 'note'); }
     else if (r === 'ask' || r.startsWith('ask-')) await renderAsk(r.slice(4) || null);
@@ -233,70 +262,19 @@ async function route() {
 window.addEventListener('hashchange', route);
 
 /* ---------- 主页 ---------- */
-async function renderHome() {
-  const [files, notes, sessions] = await Promise.all([DB.all('files'), DB.all('notes'), DB.all('sessions')]);
-  const k = keysReady();
-  const count = (arr, id) => arr.filter(x => x.courseId === id).length;
-  const recent = notes.sort((a, b) => b.createdAt - a.createdAt).slice(0, 6);
-  view.innerHTML = `
-    <div class="head">
-      <div class="grow"><h1>我的课程</h1><div class="meta">把 Moodle 课件放进对应课程，AI 帮你整理成中英对照笔记；没有课件也能先手写、先录音</div></div>
-      <div class="row"><button class="btn" id="new-course">＋ 新建课程</button><button class="btn primary" id="sync-moodle">${ICON.up}从 Moodle 同步</button></div>
-    </div>
-    ${homeHint(k)}
-    ${State.courses.length ? scheduleCard() : ''}
-    ${State.courses.length ? homeSummary(notes) + learnStrip(notes) : ''}
-    <div class="grid">
-      ${State.courses.map((c, i) => `
-        <a class="card course-card" href="#course-${c.id}" style="--c:${c.color || COLORS[i % COLORS.length]}">
-          <div class="code">${esc(c.code || '课程')}</div>
-          <h3>${esc(c.name)}</h3>
-          ${c.examDate ? `<div class="meta" style="font-size:13px;color:var(--muted)">考试 ${esc(c.examDate)} · ${examCountdown(c.examDate)}</div>` : ''}
-          <div class="stats"><span>课件 ${count(files, c.id)}</span><span>笔记 ${count(notes, c.id)}</span><span>录音 ${count(sessions, c.id)}</span></div>
-          <button class="del-x ren-x" data-rename="course:${c.id}" title="重命名这门课" aria-label="重命名这门课"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button>
-          <button class="del-x" data-del-course="${c.id}" title="删除这门课" aria-label="删除这门课"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg></button>
-        </a>`).join('')}
-      <button class="card course-card new" id="new-course-2">＋ 新建课程</button>
-    </div>
-    ${recent.length ? `<h2 class="sec-h">最近的笔记</h2><div class="card list">${recent.map(noteItem).join('')}</div>` : ''}
-    ${State.courses.length ? weekPrep(files) : ''}`;
-  $('#new-course').onclick = $('#new-course-2').onclick = () => courseModal();
-  const hs = $('[data-hint]');
-  if (hs) {
-    const id = hs.dataset.hint;
-    $('[data-hint-x]', hs).onclick = () => {
-      let done = {}; try { done = JSON.parse(localStorage.getItem('tingkeben.hints') || '{}'); } catch (e) {}
-      done[id] = 1; localStorage.setItem('tingkeben.hints', JSON.stringify(done)); renderHome();
-    };
-    const act = $('[data-hint-act]', hs);
-    if (act) act.onclick = () => { if (act.dataset.hintAct === 'guide') setupGuide(); else if (act.dataset.hintAct === 'login') cloudLoginModal(); else extGuide(); };
-  }
-  $$('[data-study]').forEach(b => b.onclick = () => {
-    const c = State.courses.find(x => x.id === b.dataset.study) || State.courses[0];
-    if (c) openClassroom(c);
-  });
-  $$('[data-prep]').forEach(b => b.onclick = () => openDocModal(b.dataset.prep, 'prep'));
-  const dr = $('#dl-refresh'); if (dr) dr.onclick = async () => { dr.disabled = true; await Deadlines.refresh(); if (dr.isConnected) renderHome(); };
-  const da = $('#dl-add'); if (da) da.onclick = () => Deadlines.addModal(renderHome);
-  $$('[data-dl-del]').forEach(b => confirmClick(b, '删', () => { Deadlines.remove(b.dataset.dlDel); renderHome(); }));
-  $$('[data-dl-done]').forEach(b => b.onclick = () => { const d = Deadlines.load(); const it = d.items.find(x => x.id === b.dataset.dlDone); if (it) { it.done = true; try { localStorage.setItem('tingkeben.deadlines', JSON.stringify(d)); } catch (e) {} } toast('已完成，拿掉了', 1500); renderHome(); });
-  $('#sync-moodle').onclick = () => syncModal();
-  const sAdd = $('#sched-add'); if (sAdd) sAdd.onclick = () => Schedule.addModal(renderHome);
-  const sList = $('#sched-list'); if (sList) sList.onclick = () => scheduleModal();
-}
+function renderHome() { return DeskHome.render(); }
 /* 主页只留一条提示：按「最挡路」的顺序挑一条，点 × 关掉就不再烦 */
 function homeHint(k) {
   let done = {};
   try { done = JSON.parse(localStorage.getItem('tingkeben.hints') || '{}'); } catch (e) {}
   const items = [];
-  if (!Settings.load().deepseekKey) items.push({ id: 'guide', t: '新手引导', s: '4 步配好：申请 DeepSeek key、（可选）Gemini、（可选）建自己的云、登录。做到哪一步会记住，随时可以回来接着做。', cta: '开始', act: 'guide' });
-  if (!State.courses.length) items.push({ id: 'start', t: '第一次用？', s: '在 Chrome 打开 Moodle 并登录，点右上角「听课本助手」，勾选课程同步进来；也可以先在电脑上新建一门课。', cta: '怎么装扩展', act: 'ext' });
-  if (!k.notes || !k.gemini) items.push({ id: 'key', t: '先把 API key 填上', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。key 只存在这台设备上。`, cta: '去设置', href: '#settings~ai' });
+  if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
+  if (!k.notes || !k.gemini) items.push({ id: 'key', t: '配置课堂转写', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。key 只存在这台设备上。`, cta: '去设置', href: '#settings~ai' });
   if (!Sync.ready()) items.push({ id: 'sync', t: '云同步没开', s: '登录之后 Mac 和 iPad 的课程、笔记、录音会自动对上（没登录也能正常用）。', cta: '登录', act: 'login' });
   const pick = items.find(x => !done[x.id]);
   if (!pick) return '';
   return `<div class="hint-strip" data-hint="${pick.id}">
-    <span class="pill mute">提示</span>
+
     <div class="grow"><b>${esc(pick.t)}</b> <span class="hint">${esc(pick.s)}</span></div>
     ${pick.href ? `<a class="btn small primary" href="${pick.href}">${esc(pick.cta)}</a>` : `<button class="btn small primary" data-hint-act="${pick.act}">${esc(pick.cta)}</button>`}
     <button class="btn small ghost" data-hint-x aria-label="不再提示">✕</button>
@@ -372,45 +350,13 @@ function setupGuide(step) {
   paint(step);
 }
 
-/* 主页：今天的三个动作（背生词 / 清待办 / 刷错题），有东西才显示 */
-function learnStrip(notes) {
-  const todo = notes.reduce((a, n) => a + (n.todo || []).filter(x => !x.done).length, 0);
-  const wrong = notes.reduce((a, n) => a + (n.wrong || []).length, 0);
-  const host = document.createElement('div');
-  host.id = 'learn-strip';
-  if (!todo && !wrong) { host.hidden = true; }
-  host.innerHTML = `<div class="card pad learn-strip noprint">
-    <span class="grow"><b>今天</b> · <a href="#vocab" id="ls-w">生词 —</a>${todo ? ` · <a href="#wrong">${todo} 条待办没搞懂</a>` : ''}${wrong ? ` · <a href="#wrong">${wrong} 道错题</a>` : ''}</span>
-    <a class="btn small" href="#vocab">背生词</a><a class="btn small" href="#wrong">刷错题</a><a class="btn small" href="#marks">考前重点</a>
-  </div>`;
-  (async () => {
-    let due = 0;
-    for (const c of State.courses) { try { due += Learn.vstats(await Learn.vocab(c.id)).due; } catch (e) {} }
-    const w = document.querySelector('#ls-w');
-    if (w) w.textContent = due ? `${due} 个生词要背` : '生词今天清完了';
-    const live = document.querySelector('#learn-strip');
-    if (live && !due && !todo && !wrong) live.hidden = true;
-  })();
-  return host.outerHTML;
-}
-
-/* 主页：下一节课（借鉴 Otter 的日历联动） */
-function scheduleCard() {
-  const list = Schedule.load();
-  const head = `<div class="row" style="justify-content:space-between;align-items:flex-start"><div class="grow"><b>课表</b><div class="hint">填好每周上课时间，开课前 10 分钟提醒开录，录音自动归到那门课</div></div><button class="btn small" id="sched-add">＋ 添加</button></div>`;
-  if (!list.length) return '';   // 没填课表就不占首页位置（课表在「设置 → 课表与提醒」里还能填）
-  const n = Schedule.next();
-  if (!n) return `<div class="card pad sched">${head.replace('填好每周上课时间，开课前 10 分钟提醒开录，录音自动归到那门课', '接下来两周没有课，去检查一下课表')}</div>`;
-  const c = State.courses.find(x => x.id === n.entry.courseId);
-  return `<div class="card pad sched${n.live ? ' on' : ''}">
-    <div class="sched-row">
-      <div class="sched-when"><span class="pill ${n.live ? 'ok' : 'mute'}">${n.live ? '正在上课' : Schedule.when(n)}</span><span class="hint">${Schedule.countdown(n)}</span></div>
-      <div class="grow sched-name-box"><div class="sched-name">${esc(Schedule.courseName(n.entry))}</div><div class="hint">${esc(n.entry.start)}–${esc(n.entry.end)}${n.entry.room ? ' · ' + esc(n.entry.room) : ''}</div></div>
-      <div class="row" style="gap:8px"><button class="btn small ghost" id="sched-list">课表</button><button class="btn small ${n.live ? 'primary' : ''}" data-study="${esc(n.entry.courseId || '')}" title="直接进三栏课堂：左课件、中画板、右录音">${ICON.mic}${n.live ? '进入课堂' : '一键进课堂'}${!n.live && n.inMs < 90 * 60e3 ? ' · ' + Schedule.countdown(n).replace('还有 ', '') : ''}</button></div>
-    </div>
-  </div>`;
-}
 function scheduleModal() {
+  function refreshSchedule() {
+    if ($('.study-home')) renderHome();
+    const chip = $('a[href="#settings~schedule"] .pill');
+    if (chip) chip.textContent = Schedule.load().length ? Schedule.load().length + ' 节课' : '还没填';
+    scheduleModal();
+  }
   const rows = Schedule.load().slice().sort((a, b) => a.day - b.day || String(a.start).localeCompare(String(b.start)));
   modal(`<div class="row"><h2 class="grow">课表</h2><button class="btn small" data-close>关闭</button></div>
     ${rows.length ? `<div class="sched-list">${rows.map(e => `<div class="sched-item"><span class="sched-day">${Schedule.DAY[e.day] || ''}</span><span class="sched-time">${esc(e.start)}–${esc(e.end)}</span><span class="grow">${esc(Schedule.courseName(e))}${e.room ? ` <span class="hint">${esc(e.room)}</span>` : ''}</span><button class="btn small ghost" data-sc-del="${esc(e.id)}" aria-label="删除这节">✕</button></div>`).join('')}</div>` : '<div class="hint" style="margin:10px 0">还没有课。添加后，首页会显示下一节课，到点提醒你开录。</div>'}
@@ -419,8 +365,8 @@ function scheduleModal() {
       <button class="btn primary small" id="sc-add2">＋ 添加</button>
     </div>
     <div class="hint" style="margin-top:8px">提醒用的是页面里的定时器：Mac 上听课本开着就行（挂在后台也可以）；iPad / 手机上只有听课本在前台时才会提醒，切到别的 App 就不响了。重要的课建议同时在系统日历里设提醒。</div>`, box => {
-    $$('[data-sc-del]', box).forEach(b => confirmClick(b, '删除', () => { Schedule.remove(b.dataset.scDel); scheduleModal(); }));
-    $('#sc-add2', box).onclick = () => Schedule.addModal(() => scheduleModal());
+    $$('[data-sc-del]', box).forEach(b => confirmClick(b, '删除', () => { Schedule.remove(b.dataset.scDel); refreshSchedule(); }));
+    $('#sc-add2', box).onclick = () => Schedule.addModal(refreshSchedule);
     $('#sc-remind', box).onchange = async e => {
       if (!e.target.checked) { Schedule.setRemind(false); return; }
       const p = await Schedule.askNotify();
@@ -472,28 +418,8 @@ async function openDocModal(fileId, mode) {
   const course = await DB.get('courses', full.courseId);
   modal(`<div class="row"><h2 class="grow">${esc(full.name)}</h2><button class="btn small" data-close>关闭</button></div><div class="doc-modal" id="dv-host"></div>`, box => { box.classList.add('wide'); const h = $('#dv-host', box); h._mode = mode || 'orig'; mountDocViewer(h, full, { course }); });
 }
-function homeSummary(notes) {
-  const up = Deadlines.upcoming(6);
-  const tot = notes.reduce((a, n) => { const p = Study.progress(n); a.d += p.done; a.t += p.total; return a; }, { d: 0, t: 0 });
-  const byCourse = State.courses.map(c => { const ns = notes.filter(n => n.courseId === c.id); const p = ns.reduce((a, n) => { const q = Study.progress(n); a.d += q.done; a.t += q.total; return a; }, { d: 0, t: 0 }); return { c, ...p }; }).filter(x => x.t);
-  const dl = Deadlines.load();
-  return `<div class="home-sum">
-    <div class="card pad">
-      <div class="row" style="justify-content:space-between"><b>即将到来</b><div class="row" style="gap:4px"><button class="btn small ghost" id="dl-add">＋ 添加</button>${Ext.version() ? '<button class="btn small ghost" id="dl-refresh">从 Moodle 更新</button>' : ''}</div></div>
-      ${up.length ? `<div class="dl-list">${up.map(d => `<div class="dl"><div class="dl-when ${d.due - Date.now() < 3 * 86400e3 ? 'soon' : ''}">${Deadlines.left(d.due)}</div><div class="grow"><div class="t">${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.name)}</a>` : esc(d.name)}</div><div class="hint">${esc(shortName(d.course || ''))} · ${new Date(d.due).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' })}${d.todo ? ` · <span class="pill ${/submi|add/i.test(d.todo) ? 'warn' : 'mute'}">${esc(/add submission|submit/i.test(d.todo) ? '还没交' : /attempt/i.test(d.todo) ? '还没做' : d.todo)}</span>` : ''}</div></div><button class="btn small ghost" data-dl-done="${esc(d.id)}" title="做完了，从列表里拿掉" aria-label="完成">✓</button>${d.manual ? `<button class="btn small ghost" data-dl-del="${esc(d.id)}" aria-label="删除">✕</button>` : ''}</div>`).join('')}</div>`
-        : `<div class="hint" style="margin-top:6px">${dl.at ? '最近没有要交的东西 🎉' : Ext.version() ? '点「从 Moodle 更新」读取作业和测验的截止日期' : '装好「听课本助手」扩展后可以自动读取 Moodle 的截止日期，也可以手动添加'}</div>`}
-    </div>
-    <div class="card pad">
-      <b>学习进度</b>
-      <div style="margin-top:6px"><span style="font-size:28px;font-weight:800">${tot.t ? Math.round(tot.d / tot.t * 100) : 0}%</span> <span class="hint">的知识点已经掌握 · 本周 ${Math.round(Learn.week(notes).rate * 100)}%（${Learn.week(notes).n} 份笔记）</span></div>
-      <div class="level" style="width:100%;height:6px"><i style="width:${tot.t ? Math.round(tot.d / tot.t * 100) : 0}%"></i></div>
-      <div class="hint" style="margin-top:6px">${tot.t ? `一共 ${tot.t} 个知识点，已经拿下 ${tot.d} 个 —— 本周新学的先看「复习」页的「今天先看什么」` : '在「生成」里勾选「重点」就会出知识点，标「已掌握」后算进这里'}</div>
-      ${byCourse.map(x => `<div class="row" style="justify-content:space-between;font-size:13px;margin-top:6px"><a href="#course-${x.c.id}~notes" style="color:var(--ink);text-decoration:none">${esc(x.c.code || x.c.name)}</a><span class="hint">${Math.round(x.d / x.t * 100)}%（${x.d}/${x.t}）</span></div>`).join('')}
-    </div>
-  </div>`;
-}
 function examCountdown(d) {
-  const days = Math.ceil((new Date(d + 'T00:00:00') - new Date(new Date().toDateString())) / 86400000);
+  const days = Math.round((new Date(d + 'T00:00:00') - new Date(new Date().toDateString())) / 86400000);
   return days > 0 ? `还有 ${days} 天` : days === 0 ? '就是今天' : '已结束';
 }
 function noteItem(n) {
@@ -519,13 +445,21 @@ function courseModal(course) {
     $('#c-save', box).onclick = async () => {
       const name = $('#c-name', box).value.trim();
       if (!name) { toast('先填课程名称'); return; }
-      const c = Object.assign(course, {
+      const c = Object.assign({}, course, {
         id: course.id || DB.uid('c_'), name, code: courseCode(name), examDate: $('#c-exam', box).value,
         glossary: $('#c-terms', box).value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean),
         createdAt: course.createdAt || Date.now(), color: course.color || COLORS[State.courses.length % COLORS.length],
       });
-      await DB.put('courses', c);
-      await loadCourses(); close();
+      const save = $('#c-save', box); save.disabled = true;
+      try {
+        if (isNew) await DB.put('courses', c);
+        else if (!await DB.patch('courses', c.id, cur => {
+          cur.name = c.name; cur.code = c.code; cur.glossary = c.glossary; cur.examDate = c.examDate;
+        })) { toast('这门课已被删除'); close(); return; }
+        await loadCourses();
+      } catch (e) { save.disabled = false; toast('课程保存失败，请检查本机存储空间后重试'); return; }
+      if (!save.isConnected) return;
+      close();
       if (isNew) location.hash = 'course-' + c.id; else route();
     };
     const del = $('#c-del', box);
@@ -535,35 +469,41 @@ function courseModal(course) {
 
 /* ---------- 课程页 ---------- */
 async function renderCourse(id, tab) {
-  const course = await DB.get('courses', id);
+  const here = location.hash;
+  if (!['files','notes','sessions'].includes(tab)) tab = 'files';
+  const [course, files, notes, sessions] = await Promise.all([DB.get('courses', id),
+    ...['files','notes','sessions'].map(store => tab === store
+      ? DB.byIndex(store, 'courseId', id) : DB.count(store, 'courseId', id).then(length => ({ length })))]);
+  if (here !== location.hash || here.slice(1).split('~')[0] !== 'course-' + id) return;
   if (!course) { Nav.replace('home'); return; }
-  const [files, notes, sessions] = await Promise.all([DB.byIndex('files', 'courseId', id), DB.byIndex('notes', 'courseId', id), DB.byIndex('sessions', 'courseId', id)]);
+  if (State.selectedCourse !== id) { State.selected = []; State.selectedCourse = id; }
   view.innerHTML = `
     <div>
       ${Nav.crumb('home', '课程主页')}
-      <div class="head" style="margin-top:6px">
-        <div class="grow"><h1>${esc(course.name)} <button class="del-x ren-x" data-rename="course:${course.id}" title="重命名这门课" aria-label="重命名这门课"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button></h1><div class="meta">${course.examDate ? `考试 ${esc(course.examDate)} · ${examCountdown(course.examDate)}` : '还没设考试日期'}</div></div>
+      <div class="head course-heading">
+        <div class="grow subject-name">${DeskHome.book(course)}<div><h1>${esc(DeskHome.title(course))} <button class="del-x ren-x" data-rename="course:${course.id}" title="重命名这门课" aria-label="重命名这门课"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg></button></h1><div class="meta">${[course.code,course.examDate && `考试 ${course.examDate} · ${examCountdown(course.examDate)}`].filter(Boolean).map(esc).join(' · ')}</div></div></div>
         <!-- 常用的放外面：上课、生成笔记、问 AI；考前才用的收进「考前复习」；设置和删除收进「⋯」 -->
         <div class="row"><a class="btn small" href="#ask-${id}" title="AI 读这门课所有笔记、掌握情况和截止日期">${ICON.chat}问 AI</a>
           <details class="more"><summary class="btn small">考前复习</summary><div class="more-menu"><button id="c-points">知识点总结</button><button id="c-mock">模拟考试</button><a href="#vocab~${id}">生词本</a><a href="#marks~${id}">考前重点</a></div></details>
-          <details class="more"><summary class="btn small" aria-label="更多" title="课程设置 / 删除">⋯</summary><div class="more-menu"><button data-rename="course:${id}">重命名</button><button id="c-edit">课程设置</button><button class="danger-text" data-del-course="${id}">删除课程</button></div></details>
+          <details class="more"><summary class="btn small" aria-label="更多" title="课程设置 / 删除">⋯</summary><div class="more-menu"><button data-rename="course:${id}">重命名</button><button id="c-edit">课程设置</button><button class="danger-text" data-keep data-del-course="${id}">删除课程</button></div></details>
           <button class="btn" id="c-desk">${ICON.mic}上课</button><button class="btn primary" id="c-gen">${ICON.spark}生成笔记</button></div>
       </div>
     </div>
-    <div class="tabs">
+    <div class="tabs course-tabs">
       <button data-tab="files" class="${tab === 'files' ? 'on' : ''}">课件 ${files.length}</button>
       <button data-tab="notes" class="${tab === 'notes' ? 'on' : ''}">笔记 ${notes.length}</button>
       <button data-tab="sessions" class="${tab === 'sessions' ? 'on' : ''}">课堂录音 ${sessions.length}</button>
     </div>
     <div id="tab-body"></div>`;
-  $$('.tabs button').forEach(b => b.onclick = () => { Nav.setTab('course-' + id + '~' + b.dataset.tab); renderCourse(id, b.dataset.tab); });
+  $$('.course-tabs .on').forEach(b => b.setAttribute('aria-current','page'));
+  $$('.course-tabs button').forEach(b => b.onclick = () => { Nav.setTab('course-' + id + '~' + b.dataset.tab); renderCourse(id, b.dataset.tab); });
   $('#c-edit').onclick = () => courseModal(course);
   $('#c-gen').onclick = () => generateModal({ course, preselect: State.selected || [] });
   $('#c-points').onclick = () => coursePointsModal(course);
   $('#c-mock').onclick = () => mockExamModal(course);
   $('#c-desk').onclick = () => openClassroom(course);
   const body = $('#tab-body');
-  if (tab === 'files') renderFilesTab(course, body);
+  if (tab === 'files') await renderFilesTab(course, body, files);
   else if (tab === 'notes') {
     notes.sort((a, b) => b.createdAt - a.createdAt);
     body.innerHTML = notes.length ? `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-export" title="选课件、笔记、录音，导出成 Word 讲义或者喂给 AI 的资料包">导出学习资料</button><button class="btn small primary" id="c-newnote">＋ 空白笔记</button></div><div class="card list">${notes.map(noteItem).join('')}</div>`
@@ -575,8 +515,8 @@ async function renderCourse(id, tab) {
     const nb2 = $('#c-newnote2', body); if (nb2) nb2.onclick = () => studyFlow({ courseId: course.id });
   } else {
     sessions.sort((a, b) => b.startedAt - a.startedAt);
-    body.innerHTML = `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-import-tr" title="听悟等软件导出的转写文稿（Word / txt / 字幕），导进来当一段课堂录音">导入转写文稿</button></div>` + (sessions.length ? `<div class="card list">${sessions.map(s => `<a class="item" href="#session-${s.id}"><div class="grow"><div class="t">${esc(s.title)}</div><div class="s">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${s.segments.length} 句</div></div></a>`).join('')}</div>`
-      : `<div class="empty"><strong>还没有课堂录音</strong>上课时点「录这门课」，会实时转写英文并翻译成中文；用听悟等软件录的，可以点右上角「导入转写文稿」。</div>`);
+    body.innerHTML = `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-import-tr" title="听悟等软件导出的转写文稿（Word / txt / 字幕），导进来当一段课堂录音">导入转写文稿</button></div>` + (sessions.length ? `<div class="card list">${sessions.map(s => `<a class="item" href="#session-${s.id}"><div class="grow"><div class="t">${esc(s.title)}</div><div class="s">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${(s.segments || []).length} 句</div></div></a>`).join('')}</div>`
+      : `<div class="empty"><strong>还没有课堂录音</strong>点「上课」开始录音，或导入已有的转写文稿。</div>`);
     $('#c-import-tr', body).onclick = () => TranscriptImport.open({ courseId: course.id });
   }
 }
@@ -631,22 +571,26 @@ function pdfStatus(f) {
   return '';
 }
 
-async function renderFilesTab(course, body) {
+async function renderFilesTab(course, body, initial) {
   State.selected = State.selected || [];
-  const files = sortFiles(await DB.byIndex('files', 'courseId', course.id));
+  const files = sortFiles(initial || await DB.byIndex('files', 'courseId', course.id));
+  if (!body.isConnected) return;
   files.forEach(autoOcr);   // 以前导入、还没读到文字的扫描件：打开这门课就自动补上
-  files.forEach(autoPdf);   // 以前导入的 PPT / Word：补转成 PDF，打开就是原样
+  files.forEach(f => autoPdf(f));   // 以前导入的 PPT / Word：补转成 PDF，打开就是原样
   Learn.diffAuto(files, course.name);   // 还没判断难度的也顺手补上（后台，一次一份）
-  State.selected = State.selected.filter(id => files.some(f => f.id === id));
+  const fileMap = new Map(files.map(f => [f.id, f]));
+  State.selected = State.selected.filter(id => fileMap.get(id)?.status === 'ready');
   body.innerHTML = `
-    <label class="drop" id="drop">
-      <div style="font-size:30px">📥</div>
-      <div class="grow"><strong>导入 Moodle 课件</strong>
-        <p>支持 PDF、PPTX、DOCX、图片，也可以直接放 Moodle「Download folder」下载的 ZIP。可以一次选多个。</p></div>
-      <span class="btn primary">${ICON.up}选择文件</span>
-      <input type="file" id="file-in" multiple hidden accept=".pdf,.pptx,.docx,.txt,.md,.zip,.png,.jpg,.jpeg,.webp">
+    <label class="drop course-drop" id="drop">
+      <div class="grow"><strong>导入课件</strong><p>支持 PDF、PPTX、DOCX、图片、文本和 ZIP，可多选或拖入。</p></div>
+      <span class="btn">${ICON.up}选择文件</span>
+      <input type="file" id="file-in" multiple class="visually-hidden" aria-label="选择课件" accept=".pdf,.pptx,.docx,.txt,.md,.zip,.png,.jpg,.jpeg,.webp">
     </label>
-    <div class="row" style="justify-content:flex-end;margin:10px 0 6px"><button class="btn small" id="c-sync">${ICON.up}同步 Moodle</button><button class="btn small ghost" id="add-link" title="Moodle 里的视频、YouTube、网页都可以挂在这里">🔗 添加视频 / 链接</button></div>
+    <div class="file-actions">
+      ${files.length ? '<input id="filter-files" type="search" aria-label="筛选课件" placeholder="查找课件或周次">' : ''}
+      <button class="btn small ghost" id="c-sync">同步 Moodle</button><button class="btn small ghost" id="add-link">添加链接</button>
+    </div>
+    <p id="filter-none" class="hint" role="status" hidden>没有匹配的课件，请换个关键词。</p>
     ${files.length ? `<div class="card files">${files.map((f, i) => `
       ${weekOf(f).label !== (files[i - 1] ? weekOf(files[i - 1]).label : null) ? `<div class="fgroup">${esc(weekOf(f).label)}</div>` : ''}
       <div class="file" data-id="${f.id}">
@@ -674,15 +618,32 @@ async function renderFilesTab(course, body) {
       <button class="btn small primary" id="sel-gen">${ICON.spark}用选中的生成笔记</button>
     </div>`;
 
-  // 老数据：没判断过内容的，打开列表时补一次（纯本地规则，不花钱）
-  (async () => {
-    let changed = false;
-    for (const f of files) {
-      if (f.status === 'ready' && !f.kind) { f.kind = Extract.classify(f.name, f.folder, f.text); changed = true; }
-      else if (f.status === 'link' && (!f.kind || !f.kind.provider)) { f.kind = Object.assign(Extract.linkInfo(f.url || ''), { id: 'video' }); changed = true; }
-    }
-    if (changed) { for (const f of files) await DB.put('files', f); if (body.isConnected) renderFilesTab(course, body); }
-  })();
+  // 补齐旧课件的自动分类，仅修改需要补的字段，不把整门课标为刚刚编辑。
+  const needsKind = f => (f.status === 'ready' && !f.kind) || (f.status === 'link' && !f.kind?.provider);
+  Promise.all(files.filter(needsKind).map(f => DB.patch('files', f.id, cur => {
+    if (!needsKind(cur)) return false;
+    cur.kind = cur.status === 'ready' ? Extract.classify(cur.name, cur.folder, cur.text)
+      : Object.assign(Extract.linkInfo(cur.url || ''), { id: 'video' });
+  }, { fromSync: true }))).catch(() => {});
+
+  const filter = $('#filter-files', body);
+  if (filter) {
+    const rows = $$('.file', body), groups = $$('.fgroup',body);
+    const labels = files.map(f => [weekOf(f).label, f.name, f.moodleTitle, phaseOf(f)].join(' ').toLowerCase());
+    filter.value = State.fileFilter?.courseId === course.id ? State.fileFilter.text : '';
+    filter.oninput = () => {
+      const term = filter.value.trim().toLowerCase();
+      State.fileFilter = { courseId: course.id, text: filter.value };
+      const visible = new Set();
+      rows.forEach((row,i) => {
+        row.hidden = !labels[i].includes(term);
+        if (!row.hidden) visible.add(weekOf(files[i]).label);
+      });
+      groups.forEach(g => { g.hidden = !visible.has(g.textContent); });
+      $('#filter-none',body).hidden = visible.size !== 0;
+    };
+    filter.oninput();
+  }
 
   const al = $('#add-link', body); if (al) al.onclick = () => addLinkModal(course);
   const sy = $('#c-sync', body); if (sy) sy.onclick = () => syncModal(course.id);
@@ -697,7 +658,7 @@ async function renderFilesTab(course, body) {
 
   const syncBar = () => { $('#selbar', body).hidden = !State.selected.length; $('#selcount', body).textContent = State.selected.length; };
   $$('.file', body).forEach(row => {
-    const id = row.dataset.id, f = files.find(x => x.id === id);
+    const id = row.dataset.id, f = fileMap.get(id);
     $('input[type=checkbox]', row).onchange = e => {
       State.selected = e.target.checked ? [...new Set([...State.selected, id])] : State.selected.filter(x => x !== id);
       syncBar();
@@ -713,7 +674,7 @@ async function renderFilesTab(course, body) {
       e.preventDefault();
       const order = ['预习', '正课', '课后', '作业考试', ''];
       f.phase = order[(order.indexOf(phaseOf(f)) + 1) % order.length] || 'none';
-      await DB.put('files', f); renderFilesTab(course, body);
+      await DB.patch('files', f.id, cur => { cur.phase = f.phase; }); renderFilesTab(course, body);
     };
     confirmClick($('[data-act=del]', row), '确认：连上面的手写、翻译一起删', async () => { await DB.del('files', id); State.selected = State.selected.filter(x => x !== id); renderCourse(course.id, 'files'); });
   });
@@ -873,7 +834,7 @@ function autoPdfAll(delay = 3000) {
   clearTimeout(pdfScanT);
   pdfScanT = setTimeout(async () => {
     const all = await DB.all('files').catch(() => []);
-    all.filter(f => !f.url && f.hasBlob && NEEDS_PDF.test(f.name)).forEach(autoPdf);
+    all.filter(f => !f.url && f.hasBlob && NEEDS_PDF.test(f.name)).forEach(f => autoPdf(f));
   }, delay);
 }
 
@@ -1605,7 +1566,7 @@ async function aiRange(note, { optimize }) {
   };
   return { html, read };
 }
-async function saveExtra(note, extra) { if (extra !== (note.extraNotes || '')) { note.extraNotes = extra; await DB.put('notes', note); } }
+async function saveExtra(note, extra) { if (extra !== (note.extraNotes || '')) { note.extraNotes = extra; await DB.patch('notes', note.id, cur => { cur.extraNotes = extra; }); } }
 
 /* 优化原笔记：用勾选的录音 / 手写 / 补充笔记，把笔记里没有的插到最相关的那块后面。
    已经生成的内容一个字不改，只多出「🎙 课堂补充」几块；勾上的课件里还没生成过笔记的，整理好接在最后。 */
@@ -1772,7 +1733,7 @@ async function openClassroom(course, fileId) {
   }
   const fid = fileId || (note && note.deskFile) || (ready[0] && ready[0].id) || '';
   if (note) {
-    if (fid && note.deskFile !== fid) { note.deskFile = fid; await DB.put('notes', note); }
+    if (fid && note.deskFile !== fid) { note.deskFile = fid; await DB.patch('notes', note.id, cur => { cur.deskFile = fid; }); }
     // 进课堂默认是「画板 + 录音」，笔记/重点/卡片在教室里点中栏标签随时切
     DeskPref.set({ left: true, mid: true, mtab: 'note', rtab: 'live' });
     location.hash = 'desk-' + note.id;
@@ -1840,6 +1801,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
   if (!note) { Nav.replace('home'); return; }
   const course = await DB.get('courses', note.courseId);
   const files = (await Promise.all((note.sourceFileIds || []).map(f => DB.get('files', f)))).filter(Boolean);
+  if (location.hash.slice(1).split('~')[0] !== 'note-' + id) return;
   const gen = State.gens.get(id);
   view.innerHTML = `
     <div class="noprint">
@@ -1876,7 +1838,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
     const mountBoard = fileId => Board.mount($('#nb-right'), note, { course, fileId: multi ? fileId : null, onPageJump: p => { if (docPaneRef) docPaneRef.scrollTo(p); } });
     const onFile = async fid => {
       if (Board.current) await Board.current.flush();
-      if (note.deskFile !== fid) { note.deskFile = fid; await DB.put('notes', note); }
+      if (note.deskFile !== fid) { note.deskFile = fid; await DB.patch('notes', note.id, cur => { cur.deskFile = fid; }); }
       docPaneRef = null;
       if (multi) mountBoard(fid);
       mountAiNoteBtn($('#ai-note-slot'), note, course, fid, files, aiAfter);
@@ -1928,7 +1890,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
     body.innerHTML = `<textarea id="n-text" style="min-height:60vh;font-family:var(--mono);font-size:14px">${esc(note.markdown)}</textarea>
       <div class="row noprint" style="justify-content:flex-end;margin-top:10px"><button class="btn" id="n-cancel">取消</button><button class="btn primary" id="n-save">保存</button></div>`;
     $('#n-cancel').onclick = () => renderNote(id, 'text', { raw: true });
-    $('#n-save').onclick = async () => { note.markdown = $('#n-text').value; await DB.put('notes', note); toast('已保存'); renderNote(id, 'text', { raw: true }); };
+    $('#n-save').onclick = async () => { note.markdown = $('#n-text').value; await DB.patch('notes', note.id, cur => { cur.markdown = note.markdown; }); toast('已保存'); renderNote(id, 'text', { raw: true }); };
   };
 }
 
@@ -2050,7 +2012,7 @@ function editMarkdown(note, after) {
   modal(`<h2>编辑正文</h2><p class="hint" style="margin:0">手写和课件页不受影响；笔记是按 [p.3] 这样的页码对上课件的。</p>
     <textarea id="em-t" style="min-height:50vh;font-family:var(--mono);font-size:14px;width:100%">${esc(note.markdown || '')}</textarea>
     <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-close>取消</button><button class="btn primary" id="em-save">保存</button></div>`, (box, close) => {
-    $('#em-save', box).onclick = async () => { note.markdown = $('#em-t', box).value; await DB.put('notes', note); close(); toast('已保存'); after && after(); };
+    $('#em-save', box).onclick = async () => { note.markdown = $('#em-t', box).value; await DB.patch('notes', note.id, cur => { cur.markdown = note.markdown; }); close(); toast('已保存'); after && after(); };
   });
 }
 
@@ -3239,16 +3201,17 @@ async function renderReview(courseId) {
   const wk = Learn.week(list);
   const goal = 0.6, diff = Math.round((wk.rate - goal) * 100);
   const mood = !wk.total ? 'flat' : diff >= 0 ? 'up' : 'down';
-  const moodText = !wk.total ? '本周还没有新笔记，先看下面的「今天先看什么」'
+  const moodText = !wk.total ? '本周暂无可统计的知识点'
     : diff >= 0 ? `比「本周掌握 60%」的目标领先 ${diff} 个百分点，保持住`
     : `离「本周掌握 60%」还差 ${-diff} 个百分点，先把标了 ○ 的知识点过一遍`;
 
   // 今天先看什么：按考核截止日算，不花 token
-  const plan = Learn.priority(all, courses);
-  const wb = Learn.wrongList(all, courses);
+  if (!location.hash.startsWith('#review') || (location.hash.split('~')[1] || '') !== courseId) return;
+  const plan = Learn.priority(list, courses, courseId);
+  const wb = Learn.wrongList(list, courses);
 
   view.innerHTML = `
-    <div class="head"><div><h1>复习</h1><div class="meta">先看什么、缺什么、错在哪，这一页给答案</div></div></div>
+    <div class="head"><div><h1>复习</h1><div class="meta">按课程查看学习进度，复习薄弱知识点。</div></div></div>
 
     <div class="card pad wk-card ${mood}">
       <div class="row" style="justify-content:space-between;align-items:flex-start">
@@ -3262,9 +3225,9 @@ async function renderReview(courseId) {
     </div>
 
     ${plan.length ? `<div class="card pad plan-card">
-      <div class="row" style="justify-content:space-between"><b>今天先看什么</b><span class="hint">按 Moodle 截止日期排的，不用再自己算</span></div>
+      <div class="row" style="justify-content:space-between"><b>今天先看什么</b><span class="hint">优先复习临近截止日期的内容</span></div>
       ${plan.map(p => `<div class="plan-item">
-        <div class="plan-head"><span class="pill ${p.days < 3 ? 'bad' : p.days < 7 ? 'warn' : 'mute'}">还有 ${Math.round(p.days)} 天</span><b class="grow">${esc(p.d.name)}</b><span class="hint">${esc(p.course ? p.course.name : '')}</span></div>
+        <div class="plan-head"><span class="pill ${p.days < 3 ? 'bad' : p.days < 7 ? 'warn' : 'mute'}">${Deadlines.left(p.d.due)}</span><b class="grow">${esc(p.d.name)}</b><span class="hint">${esc(p.course ? p.course.name : '')}</span></div>
         <div class="plan-notes">${p.picks.map(x => `<a class="plan-note" href="#review-${x.n.id}"><span class="grow">${esc(x.n.title)}</span><span class="hint">${x.p.total ? `掌握 ${x.p.done}/${x.p.total}` : '还没出重点'}</span></a>`).join('')}</div>
       </div>`).join('')}
     </div>` : ''}
@@ -3272,18 +3235,18 @@ async function renderReview(courseId) {
     <div class="hub">
       <a class="hub-card" href="#vocab${courseId ? '~' + courseId : ''}">
         <b>生词本</b><span class="hub-n" id="hub-vocab">—</span>
-        <span class="hint">按遗忘曲线推：今天、3 天后、7 天后</span>
+        <span class="hint">按记忆情况安排复习</span>
       </a>
-      <a class="hub-card" href="#wrong">
+      <a class="hub-card" href="#wrong${courseId ? '~' + courseId : ''}">
         <b>错题本</b><span class="hub-n">${wb.length} 道</span>
         <span class="hint">只刷做错的，连对两次自动出本</span>
       </a>
       <a class="hub-card" href="#marks${courseId ? '~' + courseId : ''}">
-        <b>考前重点</b><span class="hub-n">老师亲口划的</span>
+        <b>考前重点</b><span class="hub-n">重点回顾</span>
         <span class="hint">课上标记 + 自动识别的高亮，合成一页</span>
       </a>
       <a class="hub-card" href="#course-${(courses[0] && courses[0].id) || ''}~notes" data-mock>
-        <b>模拟考试</b><span class="hub-n">按权重组卷</span>
+        <b>模拟考试</b><span class="hub-n">开始组卷</span>
         <span class="hint">不同 topic 按占分抽题，比平均抽更像真考试</span>
       </a>
     </div>
@@ -3307,10 +3270,8 @@ async function renderReview(courseId) {
     : `<div class="empty"><strong>还没有笔记</strong>先在课程里生成笔记，再来复习。</div>`}`;
 
   // 生词本角标（异步，不挡页面）
-  if (courseId || courses[0]) {
-    Learn.vocab(courseId || courses[0].id).then(v => { const el = $('#hub-vocab'); if (el) el.textContent = `今天 ${Learn.vstats(v).due} 个`; }).catch(() => {});
-  }
-  const mk = $('[data-mock]'); if (mk) mk.onclick = e => { e.preventDefault(); const c = courses.find(x => x.id === courseId) || courses[0]; if (c) mockExamModal(c); };
+  DeskHome.vocabulary(courses.filter(c => !courseId || c.id === courseId), $('#hub-vocab'));
+  const mk = $('[data-mock]'); if (mk) mk.onclick = e => { e.preventDefault(); const c = courses.find(x => x.id === courseId) || courses[0]; if (c) mockExamModal(c); else toast('请先创建课程'); };
 }
 
 /* ---------- 生词本 ---------- */
@@ -3381,11 +3342,11 @@ function vocabListHTML(el, terms, files) {
 }
 
 /* ---------- 错题本 ---------- */
-async function renderWrong() {
-  const notes = (await DB.all('notes')).filter(n => (n.wrong || []).length);
+async function renderWrong(courseId = '') {
+  const notes = (await DB.all('notes')).filter(n => (!courseId || n.courseId === courseId) && (n.wrong || []).length);
   const courses = State.courses;
   const items = Learn.wrongList(notes, courses);
-  const draftKey = 'paper:wrong', draft = await Learn.paperDraft(draftKey);
+  const draftKey = 'paper:wrong' + (courseId ? ':' + courseId : ''), draft = await Learn.paperDraft(draftKey);
   view.innerHTML = `<div class="head"><div><h1>错题本</h1><div class="meta">测验做错的题自动进来；同一道连对两次就出本</div></div>${Nav.crumb('review', '复习', 'btn small ghost')}</div>
     ${items.length ? `<div class="row" style="margin-bottom:12px">${draft ? `<button class="btn primary" id="wb-resume">接着刷（已答 ${draft.ans.filter(a => a !== null).length} / ${draft.qs.length}）</button>` : ''}<button class="btn ${draft ? '' : 'primary'}" id="wb-go">${draft ? '重新开始' : '开始刷错题'}（${items.length}）</button><span class="hint">做对了会从本子里淡出，别重做整套测验</span></div>
     <div class="wb-list">${items.map(it => `<div class="card pad wb-item">
@@ -3401,9 +3362,8 @@ async function renderWrong() {
   const wr = $('#wb-resume'); if (wr) wr.onclick = () => Learn.runPaper(null, draft.qs, 0, Object.assign({}, wbOpts, { resume: draft }));
   $$('[data-drop]').forEach(b => b.onclick = async () => {
     const [nid, qi] = b.dataset.drop.split('|');
-    const n = await DB.get('notes', nid); if (!n) return;
-    n.wrong = (n.wrong || []).filter(x => x.qi !== Number(qi));
-    await DB.put('notes', n); renderWrong();
+    await DB.patch('notes', nid, n => { n.wrong = (n.wrong || []).filter(x => x.qi !== Number(qi)); });
+    renderWrong(courseId);
   });
 }
 
@@ -3590,7 +3550,7 @@ const SyncUI = (() => {
 /* ---------- 启动 ---------- */
 window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefault(); e.returnValue = '正在录音，离开会停止录音'; } });
 (async () => {
-  if (!window.indexedDB) { view.innerHTML = '<div class="empty"><strong>这个浏览器不能保存数据</strong>请用 Safari 或 Chrome 打开，不要用无痕模式。</div>'; return; }
+  if (!window.indexedDB) { exitSplash(); view.innerHTML = '<div class="empty"><strong>这个浏览器不能保存数据</strong>请用 Safari 或 Chrome 打开，不要用无痕模式。</div>'; return; }
   await loadCourses();
   Sync.start(); SyncUI.render();
   // Mac 版：开机先把还没转的 PPT / Word 转成 PDF；每次云同步结束再扫一遍（别的设备导入的也会转）
@@ -3640,25 +3600,26 @@ window.addEventListener('beforeunload', e => { if (State.live) { e.preventDefaul
       }, { fromSync: true });
     }
   } catch (e) { /* 修不了就下次开机再看，不影响打开 */ }
-  // 每次打开听课本都从课程主页开始（不回到上次退出时停在的页面）
-  try { sessionStorage.removeItem('tingkeben.navstack'); history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  // 直接打开课程、搜索结果或刷新时保留锚点，不重复弹出设备确认。
+  try { history.replaceState(null, '', location.href); } catch (e) {}
   Nav.reset();
-  const t0 = Date.now();
-  await route().catch(() => {});
-  await splashChecks();                       // 开屏上一项项跑自检（每项有自己的进度条）
-  exitSplash(Math.max(0, 2300 - (Date.now() - t0)));
-  askDeviceOnce();
-})();
+  await route();
+  if (!window.__tkSplashSkip) await splashChecks();
+  exitSplash();
+  try { localStorage.setItem('tingkeben.welcomeSeen', '1'); } catch (e) {}
+})().catch(e => {
+  console.error(e); exitSplash();
+  if (!view.children.length) view.innerHTML = '<div class="empty"><strong>无法读取本机资料</strong>请检查浏览器存储权限，再重新打开。<p><button class="btn" onclick="location.reload()">重试</button></p></div>';
+});
 
-/* 开屏自检：一项一项真的检查。每一项有自己的进度条，满了才打勾、再开始下一项（每项至少 0.6 秒，
-   不会一闪而过）；下面的总进度条跟着走。点一下屏幕可以跳过。 */
+/* 首次打开才显示自检；按键、点击可立即跳过。 */
 async function splashChecks() {
   const box = document.getElementById('sp-checks');
   if (!box) return;
   const prog = document.getElementById('sp-prog');
   const skip = () => window.__tkSplashSkip;
   const wait = ms => new Promise(r => setTimeout(r, skip() ? 0 : ms));
-  const MIN = 150; // 以前每项至少 0.6 秒，8 项下来要等 5 秒多
+  const MIN = 60;
   const steps = [];
   const s = Settings.load();
   const files = await DB.all('files').catch(() => []);
@@ -3707,6 +3668,7 @@ async function splashChecks() {
   const total = steps.length;
   const setAll = k => { if (prog) prog.style.width = Math.round(k / total * 100) + '%'; };
   for (let i = 0; i < steps.length; i++) {
+    if (skip()) return;
     const [name, fn] = steps[i];
     const li = document.createElement('li');
     li.className = 'sp-check run';
@@ -3722,21 +3684,21 @@ async function splashChecks() {
     try { r = await fn(); } catch (e) { r = { ok: false, text: e.message || '检查失败' }; }
     await wait(Math.max(0, MIN - (Date.now() - t0)));
     bar.style.transition = `width ${skip() ? 0 : 160}ms ease-out`; bar.style.width = '100%';
-    await wait(170);
+    await wait(50);
     li.className = 'sp-check in ' + (r.ok ? 'ok' : 'warn');
     li.querySelector('.sp-res').textContent = r.text;
     setAll(i + 1);
-    await wait(120);
+    await wait(20);
   }
   const bm = document.querySelector('meta[name="tkb-build"]');
   const li = document.createElement('li');
   li.className = 'sp-check in ready';
   li.innerHTML = `<span class="sp-ico"></span><span class="sp-name2">全部检查完成</span><span class="sp-res">${esc(bm && bm.dataset.version ? 'v' + bm.dataset.version : '')}</span>`;
   box.appendChild(li);
-  await wait(500);
+  await wait(220);
 }
 
-/* 开屏：首屏画好之后再淡出，至少停留 2 秒，别闪一下就没了 */
+/* 首屏准备好即可进入 */
 function exitSplash(delay = 0) {
   const sp = document.getElementById('splash');
   if (!sp) return;
@@ -3747,20 +3709,6 @@ function exitSplash(delay = 0) {
     sp.classList.add('out');
     setTimeout(() => sp.remove(), reduced ? 30 : 700);
   }, reduced || window.__tkSplashSkip ? 0 : delay);
-}
-
-/* 第一次打开：确认一下认出来的设备对不对（只问一次；以后在「设置 → 这台设备」改） */
-function askDeviceOnce() {
-  try { if (localStorage.getItem('tingkeben.deviceAsked') || Device.choice() !== 'auto' || /[?&]device=/.test(location.search)) return; } catch (e) { return; }
-  const mark = () => { try { localStorage.setItem('tingkeben.deviceAsked', '1'); } catch (e) {} };
-  const isPad = Device.kind === 'ipad';
-  modal(`<h2>${isPad ? '识别到你在用 iPad' : Device.kind === 'phone' ? '识别到你在用手机' : '识别到你在用电脑'}</h2>
-    <p style="margin:0;color:var(--muted)">${isPad ? 'iPad 版：侧边栏能收起、上课工作台竖屏上下分屏、默认打开手写画板、按钮更大。' : '电脑版：上课工作台三栏（课件 / 笔记 / AI 问答），栏宽可以拖动。'}以后可以在「设置 → 这台设备」改。</p>
-    <div class="row" style="justify-content:flex-end"><button class="btn" id="da-other">不对，我用的是${isPad ? '电脑' : ' iPad'}</button><button class="btn primary" id="da-ok">对，用${isPad ? ' iPad 版' : '电脑版'}</button></div>`, (box, close) => {
-    $('#da-ok', box).onclick = () => { mark(); close(); };
-    $('#da-other', box).onclick = () => { mark(); Device.setChoice(isPad ? 'desktop' : 'ipad'); close(); toast('已切换，正在重新打开…'); setTimeout(() => location.reload(), 500); };
-    $('#modal').onclick = null; // 必须选一个
-  });
 }
 
 /* 「更多」菜单：点外面或点了菜单里的某一项就自动收起（以前要再点一次「更多」才关） */
@@ -3785,6 +3733,7 @@ async function deleteCourse(id) {
     for (const it of items) { if (st === 'sessions') await DB.delByIndex('audio', 'sessionId', it.id); await DB.del(st, it.id); }
   }
   await DB.del('courses', id);
+  for (const entry of Schedule.load()) if (entry.courseId === id) Schedule.remove(entry.id);
   await loadCourses();
   toast('课程已删除');
   if (location.hash.slice(1).includes(id) || location.hash.slice(1) === 'home' || !location.hash) { Nav.replace('home'); } else route();
@@ -3812,10 +3761,11 @@ async function renameItem(kind, id) {
       let v = inp.value.trim();
       if (!v) { toast('名字不能是空的'); return; }
       if (ext && !/\.[a-z0-9]{1,5}$/i.test(v)) v += ext;
-      const fresh = await DB.get(store, id) || obj;
-      fresh[key] = v;
-      if (kind === 'course') fresh.code = courseCode(v);
-      await DB.put(store, fresh);
+      const saved = await DB.patch(store, id, fresh => {
+        fresh[key] = v;
+        if (kind === 'course') fresh.code = courseCode(v);
+      });
+      if (!saved) { close(); toast('内容已被删除'); return; }
       if (kind === 'note' && Board.current && Board.current.note && Board.current.note.id === id) Board.current.note.title = v;
       if (kind === 'course') await loadCourses();
       close(); toast('改好了', 1200); route();
