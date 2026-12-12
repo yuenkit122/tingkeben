@@ -14,13 +14,14 @@
 
 用户界面和代码注释都是**简体中文**，请保持。面向的用户不是程序员，提示文字要说人话。
 
-当前版本：**2.5.0（构建号 12121430）**，见 `index.html` 里的 `<meta name="tkb-build">`。
+当前版本：**2.6.0（构建号 12121450）**，见 `index.html` 里的 `<meta name="tkb-build">`。
 
 ## 2. 文件地图
 
 | 文件 | 作用 |
 |---|---|
 | `index.html` | 入口；开屏动画；按顺序加载下面所有脚本（带 `?v=构建号`） |
+| `playback.js` | 课堂回放、倍速、音频资源释放和逐句跟随 |
 | `home.js` | 课程首页、日程、学习进度、本机资料搜索 |
 | `campus.svg` | 首页校园插画 |
 | `app.js` | 界面与流程主体（最大的文件，约 300KB）。定义 `$ $$ esc md toast modal State Settings` 等全局工具 |
@@ -42,7 +43,7 @@
 | `tingkeben-update 3/` | **旧版本存档，不要改、不要引用** |
 | `tools/` | 打包 / 同步回来的脚本（给主人用的） |
 
-脚本加载顺序（有依赖关系）：`device → db → sync → extract → ai → live → study → schedule → export → transcript-import → home → app`。
+脚本加载顺序（有依赖关系）：`device → db → sync → extract → ai → live → study → schedule → export → transcript-import → home → playback → app`。
 
 ## 3. 必须遵守的约定
 
@@ -65,7 +66,7 @@ python3 -m http.server 8000
 
 然后浏览器打开 http://localhost:8000 。录音需要 https 或 localhost。
 
-开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。
+开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。另有 `python3 tools/check_workflows.py` 测试检索回放及模考，`python3 tools/check_sync.py` 测试模拟云同步，`node tools/check_recording.cjs` 测试录音收尾。
 
 ## 5. 每次开工 / 收工（重要，多个 Claude 在同时开发）
 
