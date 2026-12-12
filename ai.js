@@ -266,16 +266,16 @@ const AI = (() => {
     (recent[id] = recent[id] || []).push(Date.now());
     if (tokens) (recentTok[id] = recentTok[id] || []).push({ t: Date.now(), n: tokens });
   }
-  function canUse(p, tokens) {
+  function enabled(p, s) {
+    return !!s[p.keyField]?.trim() && !s.poolOff?.[p.id] && (!p.paid || (s.poolFallback || 'deepseek') === 'deepseek');
+  }
+  function canUse(p, tokens, s) {
+    if (!enabled(p, s)) return false;
     // 每分钟 token 上限（Groq 只有 8000）：快到了就先用下一家
     if (p.tpm && tokens) {
       const used = (recentTok[p.id] = (recentTok[p.id] || []).filter(x => Date.now() - x.t < 60000)).reduce((a, x) => a + x.n, 0);
       if (used + tokens > p.tpm * 0.9) return false;
     }
-    const s = Settings.load();
-    if (!s[p.keyField]) return false;
-    if ((s.poolOff || {})[p.id]) return false;
-    if (p.paid && (s.poolFallback || 'deepseek') !== 'deepseek') return false;
     if ((cooldown[p.id] || 0) > Date.now()) return false;
     const n = usage().n[p.id] || 0;
     if (n >= p.rpd * 0.97) return false;
@@ -288,35 +288,47 @@ const AI = (() => {
   }
 
   /* 翻译模式：pool（免费模型池，默认）或 deepseek（只用 DeepSeek） */
-  function translateProvider() { return Settings.load().translateProvider === 'deepseek' && Settings.load().deepseekKey ? 'deepseek' : 'pool'; }
+  function translateProvider() { return Settings.load().translateProvider === 'deepseek' ? 'deepseek' : 'pool'; }
 
   async function translateBatch(opts) {
     const s = Settings.load();
-    const list = translateProvider() === 'deepseek' ? POOL.filter(p => p.id === 'deepseek') : POOL;
+    if (opts.signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
+    const onlyDs = s.translateProvider === 'deepseek';
+    if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
+    const list = onlyDs ? POOL.filter(p => p.id === 'deepseek') : POOL;
     let lastErr = null;
-    const tokens = estTokens(translatePrompt(opts) + OUT_FORMAT);
+    // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
+    const prompt = translatePrompt(opts) + OUT_FORMAT;
+    const tokens = estTokens(prompt), until = Date.now() + 20000;
     for (const p of list) {
-      if (!canUse(p, tokens) && !(translateProvider() === 'deepseek')) continue;
+      if (!onlyDs && !canUse(p, tokens, s)) continue;
+      if (Date.now() >= until) break;
       try {
-        const r = await translateWith(p, opts);
+        const r = await translateWith(p, opts, prompt, until - Date.now());
         bump(p.id, tokens);
         r.provider = p.label;
         return r;
       } catch (e) {
-        if (e.name === 'AbortError' && opts.signal?.aborted) throw e;
+        if (opts.signal?.aborted) throw e;
         lastErr = e;
         bump(p.id, tokens);
+        if (onlyDs || e.invalidTranslation) throw e;
         // 额度用完：今天不再用这家；限流：歇 1 分钟；慢或其他错误：歇 20 秒
         const perDay = /per day|daily|RPD|quota/i.test(e.message || '');
         cooldown[p.id] = Date.now() + (e.status === 429 ? (perDay ? 6 * 3600e3 : 60e3) : 20e3);
       }
     }
     // 免费额度都用完了
-    if ((s.poolFallback || 'deepseek') === 'local' && localT) {
-      const items = [];
-      for (const i of opts.items) items.push({ id: i.id, zh: await localT.translate(i.en), en_fixed: i.en, important: false });
-      return { items, terms: [], provider: 'Chrome 内置翻译' };
+    if (!onlyDs && s.poolFallback === 'local' && localT) {
+      const zh = {};
+      for (const i of opts.items) {
+        if (opts.signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
+        zh[i.id] = (await localT.translate(i.en)).trim();
+      }
+      return { ...finishOutput('', opts.items, zh), provider: 'Chrome 内置翻译' };
     }
+    if (lastErr && lastErr.status !== 429) throw lastErr;
+    if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
     throw new AIError('免费翻译额度暂时都用完了' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
   }
 
@@ -330,15 +342,17 @@ const AI = (() => {
 最后一行写 JSON，只列出改过英文或是重点的句子，没有就写空数组：{"items":[{"id":"s0","en_fixed":"修正后的英文","important":true}],"terms":[{"en":"","zh":""}]}`;
 
   /* 用某一家翻译。4 秒内没出第一个字就放弃，换下一家 */
-  async function translateWith(p, { items, context, glossary, courseName, vocab, lean, signal, onPartial }) {
+  async function translateWith(p, opts, prompt = translatePrompt(opts) + OUT_FORMAT, budget = 20000) {
+    const { items, signal, onPartial } = opts;
+    if (signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
     const s = Settings.load();
     const key = (s[p.keyField] || '').trim();
+    if (!key) throw new AIError(p.label + ' 还没有填写 API key。', 401);
     const model = s[p.modelField] || p.defModel;
-    const prompt = translatePrompt({ items, context, glossary, courseName, vocab, lean }) + OUT_FORMAT;
     const ctl = new AbortController();
     const onOuter = () => ctl.abort(); signal && signal.addEventListener('abort', onOuter);
     let firstTimer = setTimeout(() => ctl.abort(), 4000);
-    const totalTimer = setTimeout(() => ctl.abort(), 20000);
+    const totalTimer = setTimeout(() => ctl.abort(), budget);
     let res;
     try {
       if (p.kind === 'gemini') {
@@ -355,36 +369,27 @@ const AI = (() => {
         });
       }
       if (!res.ok) throw new AIError(friendly(p.label, res.status, await res.text()), res.status);
-      const reader = res.body.getReader(); const dec = new TextDecoder();
-      let buf = '', text = '';
-      const parseLines = () => {
-        const zh = {};
-        text.split('###')[0].split('\n').forEach(line => { const m = line.match(/^\s*<?(s\d+)>?\s*(.*)$/); if (m) zh[m[1]] = m[2].replace(/<\/?s\d+>\s*$/g, '').trim(); });
-        return zh;
-      };
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n'); buf = lines.pop();
-        let changed = false;
-        for (const l of lines) {
-          const t = l.trim(); if (!t.startsWith('data:')) continue;
-          const d = t.slice(5).trim(); if (d === '[DONE]') continue;
-          try {
-            const j = JSON.parse(d);
-            if (j.usage && p.id === 'deepseek') recordDs(j.usage, 'translate');
-            const c = p.kind === 'gemini'
-              ? (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('')
-              : j.choices?.[0]?.delta?.content;
-            if (c) { text += c; changed = true; if (firstTimer) { clearTimeout(firstTimer); firstTimer = null; } }
-          } catch (e) {}
-        }
-        if (changed && !text.includes('###') && onPartial) onPartial(parseLines());
-      }
-      return finishOutput(text, items, parseLines());
+      let text = '', changed = false, truncated = false;
+      await readTranslationStream(res, j => {
+        if (j.usage && p.id === 'deepseek') recordDs(j.usage, 'translate');
+        const candidate = j.candidates?.[0], choice = j.choices?.[0];
+        if (candidate?.finishReason === 'MAX_TOKENS' || choice?.finish_reason === 'length') truncated = true;
+        const c = p.kind === 'gemini'
+          ? (candidate?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('')
+          : choice?.delta?.content;
+        if (!c) return;
+        if (!text.includes('###')) changed = true;
+        text += c;
+        if (firstTimer && text.trim()) { clearTimeout(firstTimer); firstTimer = null; }
+      }, () => {
+        if (changed && onPartial) onPartial(translationLines(text));
+        changed = false;
+      });
+      // 被截断时可保留前面完整的行。只有元数据被截断时保留全部译文。
+      if (truncated && !text.includes('###')) text = text.slice(0, text.lastIndexOf('\n') + 1);
+      return finishOutput(text, items, translationLines(text));
     } catch (e) {
-      if (e.name === 'AbortError' && !signal?.aborted) throw new AIError(`${p.label} 太慢了，换下一家`, 0);
+      if (e.name === 'AbortError' && !signal?.aborted) throw new AIError(`${p.label} 翻译超时，请稍后再试`, 0);
       throw e;
     } finally {
       clearTimeout(firstTimer); clearTimeout(totalTimer);
@@ -392,17 +397,88 @@ const AI = (() => {
     }
   }
 
+  // 支持跨网络块的 UTF-8、CRLF 和末行没有换行的 SSE。收到结束标记即可返回。
+  async function readTranslationStream(res, consume, paint) {
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = '', ended = false;
+    try {
+      while (!ended) {
+        const { value, done } = await reader.read();
+        ended = done;
+        buf += dec.decode(value, { stream: !done });
+        const lines = buf.split(/\r?\n/);
+        buf = done ? '' : lines.pop();
+        for (const line of lines) {
+          const t = line.trim();
+          if (!t.startsWith('data:')) continue;
+          const d = t.slice(5).trim();
+          if (d === '[DONE]') { paint?.(); return; }
+          if (!d) continue;
+          let j;
+          try { j = JSON.parse(d); }
+          catch (_) { throw new AIError('翻译数据不完整，请稍后补翻。', 0); }
+          if (j?.error) throw new AIError(j.error.message || '翻译服务返回错误', Number(j.error.code) || 0);
+          consume(j);
+        }
+        paint?.();
+      }
+    } finally {
+      if (!ended) reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  function translationLines(text) {
+    const zh = {};
+    const lines = text.split('###', 1)[0].replace(/<\/s\d+>/gi, '').replace(/<(s\d+)>/gi, '\n$1 ');
+    let key = '';
+    for (const line of lines.split(/\r?\n/)) {
+      const m = line.match(/^\s*(s\d+)(?:\s*[:：]\s*|\s+)(.*)$/i);
+      if (m) { key = m[1].toLowerCase(); zh[key] = ''; }
+      if (!key) continue;
+      const part = (m ? m[2] : line).replace(/(?:<[/s\d]*|#{1,2})\s*$/, '').trim();
+      if (part && !/^[`{]/.test(part)) zh[key] += (zh[key] ? ' ' : '') + part;
+    }
+    return zh;
+  }
+
+  function figures(text) {
+    const s = text.normalize('NFKC').replace(/(\d),(?=\d{3}\b)/g, '$1').replace(/(\d)[-–](?=\d)/g,'$1 ')
+      .replace(/(\d)\s*(?:percent\b|%)/gi, '$1%').replace(/百分之\s*(\d+(?:\.\d+)?)/g, '$1%');
+    return (s.match(/[+-]?\d+(?:\.\d+)?%?/g) || []).map(n =>
+      n.replace(/^([+-]?)0+(?=\d)/, '$1').replace(/(\.\d*?)0+(?=%?$)/, '$1').replace(/\.(?=%?$)/, ''));
+  }
+  function numberConflict(en, zh) {
+    const a = figures(en), b = figures(zh);
+    if (!a.length) return false;
+    // 只拒绝明确不一致的阿拉伯数字。汉字计数、单位换算、分句重排不作强推断。
+    if (/(?:million|billion|trillion|thousand|hundred)\b/i.test(en) || /[千万亿]|百分之[零〇一二三四五六七八九十两百]/.test(zh)) return false;
+    if (!b.length) return !/[零〇一二三四五六七八九十两百]/.test(zh);
+    return a.length === b.length && a.sort().join('|') !== b.sort().join('|');
+  }
+
   function finishOutput(text, items, zh) {
-    if (!Object.values(zh).some(Boolean)) throw new AIError('返回的格式不对', 0);
-    let meta = { items: [], terms: [] };
-    const tail = text.split('###')[1] || '';
-    const jm = tail.match(/\{[\s\S]*\}/);
-    if (jm) { try { meta = JSON.parse(jm[0]); } catch (e) { /* JSON 坏了就只用中文 */ } }
-    const byId = {}; (meta.items || []).forEach(it => { byId[String(it.id).replace(/[<>]/g, '')] = it; });
-    return {
-      items: items.map(i => ({ id: i.id, zh: zh[i.id] || '', en_fixed: byId[i.id]?.en_fixed || i.en, important: !!byId[i.id]?.important })),
-      terms: (meta.terms || []).map(t => ({ en: t.en, zh: String(t.zh || '').replace(/[（(][^）)]*[）)]/g, '').trim() })),
-    };
+    let meta = {};
+    const jm = text.split('###')[1]?.match(/\{[\s\S]*\}/);
+    if (jm) { try { meta = JSON.parse(jm[0]); } catch (e) { /* 元数据损坏不影响译文 */ } }
+    const byId = {};
+    if (Array.isArray(meta.items)) for (const it of meta.items) if (it?.id) byId[String(it.id).replace(/[<>]/g, '')] = it;
+    const translated = [];
+    let badNumber = false;
+    for (const {id, en} of items) {
+      if (!zh[id]) continue; // 缺句不能伪装成成功，让上层保留「补翻」
+      if (numberConflict(en, zh[id])) { badNumber = true; continue; }
+      const info = byId[id], fixed = info?.en_fixed;
+      const safe = typeof fixed === 'string' && fixed.trim() && figures(fixed).join('|') === figures(en).join('|');
+      translated.push({ id, zh: zh[id], en_fixed: safe ? fixed : en, important: info?.important === true });
+    }
+    if (!translated.length) {
+      const e = new AIError(badNumber ? '译文里的数字与原文不一致，请核对或补翻。' : '没有收到对应的译文，请稍后补翻。', 0);
+      e.invalidTranslation = true;
+      throw e;
+    }
+    const terms = Array.isArray(meta.terms) ? meta.terms.filter(t => typeof t?.en === 'string' && typeof t.zh === 'string') : [];
+    return { items: translated, terms: terms.map(t => ({ en: t.en.trim(), zh: t.zh.replace(/[（(][^）)]*[）)]/g, '').trim() })) };
   }
 
   /* Chrome 内置翻译（电脑本机运行，免费、不限次数）。第一次要下载英译中模型，必须在点击里触发 */
@@ -427,17 +503,24 @@ const AI = (() => {
      免费模式用 Chrome 内置翻译；DeepSeek 模式更准 */
   async function translateDraft(opts) {
     const mode = Settings.load().draftMode || 'free';
+    if (mode === 'off') return '';
     if (mode === 'free') {
       if (!localT) return '';
       const zh = await localT.translate(opts.text);
       opts.onPartial && opts.onPartial(zh);
       return zh;
     }
-    return translateDraftDeepseek(opts);
+    if (mode !== 'deepseek') return '';
+    const ctl = new AbortController(), cancel = () => ctl.abort();
+    if (opts.signal?.aborted) cancel();
+    opts.signal?.addEventListener('abort', cancel);
+    const timer = setTimeout(cancel, 5000);
+    try { return await translateDraftDeepseek({ ...opts, signal: ctl.signal }); }
+    finally { clearTimeout(timer); opts.signal?.removeEventListener('abort', cancel); }
   }
   async function translateDraftDeepseek({ text, context, glossary, courseName, signal, onPartial }) {
     const key = needKey('deepseek');
-    const gl = Object.entries(glossary || {}).slice(-30).map(([en, zh]) => `${en}=${zh}`).join('；');
+    const gl = pickGlossary(glossary, text, 24).map(([en, zh]) => `${en}=${zh}`).join('；');
     const ctx = (context || []).slice(-2).map(c => c.zh).join(' ');
     // 固定的说明放在最前面，DeepSeek 会缓存这一段，重复请求更便宜更快
     const prompt = `你在给大学课堂做实时中文字幕的“草稿”。讲者这句话还没说完，只把已经说出来的英文翻成通顺的中文，不要补全后半句，不要解释，不要加引号，只输出中文。数字、金额、人名、课程代码照抄。
@@ -451,16 +534,12 @@ const AI = (() => {
       body: JSON.stringify({ model: Settings.load().deepseekModel || 'deepseek-flash', messages: [{ role: 'user', content: prompt }], stream: true, stream_options: { include_usage: true }, temperature: 0.2, max_tokens: 200, thinking: { type: 'disabled' } }),
     });
     if (!res.ok) throw new AIError(friendly('DeepSeek', res.status, await res.text()), res.status);
-    const reader = res.body.getReader(); const dec = new TextDecoder();
-    let buf = '', out = '';
-    while (true) {
-      const { value, done } = await reader.read(); if (done) break;
-      buf += dec.decode(value, { stream: true }); const lines = buf.split('\n'); buf = lines.pop();
-      for (const l of lines) {
-        const t = l.trim(); if (!t.startsWith('data:')) continue; const d = t.slice(5).trim(); if (d === '[DONE]') continue;
-        try { const j = JSON.parse(d); if (j.usage) recordDs(j.usage, 'draft'); const c = j.choices?.[0]?.delta?.content; if (c) { out += c; onPartial && onPartial(out.trim()); } } catch (e) {}
-      }
-    }
+    let out = '';
+    await readTranslationStream(res, j => {
+      if (j.usage) recordDs(j.usage, 'draft');
+      const c = j.choices?.[0]?.delta?.content;
+      if (c) { out += c; onPartial?.(out.trim()); }
+    });
     return out.trim();
   }
 
@@ -478,7 +557,7 @@ const AI = (() => {
 3. 数字、金额、百分比、日期、公式、人名、公司名照原样。
 4. 识别可能把专业词听错（如 "the bit"→"debit"），结合课程词和前文改正，改过的才写 en_fixed。
 5. 讲到考试、作业、截止日期、评分、"this is important" 时 important=true。
-6. 只是语气词或半句的，中文可以很短或留空。`;
+6. 每个编号单独翻译，不合并、不漏句。半句只译已说部分，不补写。保留原文的阿拉伯数字和百分号，英文纠错也不得改数字。`;
   function pickGlossary(glossary, text, max) {
     const all = Object.entries(glossary || {});
     const low = text.toLowerCase();
@@ -486,14 +565,16 @@ const AI = (() => {
     const recent = all.slice(-6).filter(e => !hit.includes(e));
     return [...hit.slice(-max), ...recent].slice(0, max + 6);
   }
-  function translatePrompt({ items, context, glossary, courseName, vocab, lean }) {
+  function translatePrompt({ items, context = [], glossary, courseName, vocab, lean }) {
     const text = items.map(i => `<${i.id}> ${i.en}`).join('\n');
     const ctxList = lean ? context.slice(-2) : context;
     const ctx = ctxList.map(c => `EN: ${c.en}\n中: ${c.zh}`).join('\n');
     const gl = pickGlossary(glossary, text + ' ' + ctxList.map(c => c.en).join(' '), lean ? 12 : 30).map(([en, zh]) => `${en} = ${zh}`).join('\n');
-    const low = text.toLowerCase();
-    const vs = (vocab || []).filter(v => low.includes(v.toLowerCase().split(' ')[0]));
-    const vv = (lean ? [...vs, ...(vocab || [])] : (vocab || [])).filter((v, i, a) => a.indexOf(v) === i).slice(0, lean ? 12 : 25);
+    const low = items.map(i => i.en).join(' ').toLowerCase();
+    const words = (vocab || []).filter(v => typeof v === 'string' && v.trim());
+    const matches = words.filter(v => low.includes(v.toLowerCase()));
+    const related = words.filter(v => low.includes(v.toLowerCase().split(' ')[0]));
+    const vv = [...new Set([...matches, ...related, ...words])].slice(0, lean ? 12 : 25);
     return `${TR_RULES}
 
 课程：${courseName || '（未指定）'}

@@ -2931,7 +2931,10 @@ const SelPop = (() => {
     try {
       const r = await AI.translateBatch({ items: [{ id: 's0', en: t.slice(0, 1500) }], context: [], glossary: {}, courseName: '', vocab: [], lean: true });
       const zh = (r.items[0] || {}).zh; if (zh) return zh;
-    } catch (e) {}
+    } catch (e) {
+      if (AI.translateProvider() === 'deepseek' || (Settings.load().draftMode || 'free') !== 'free') throw e;
+    }
+    if ((Settings.load().draftMode || 'free') !== 'free') throw new Error('这次没有返回译文');
     const local = await AI.translateDraft({ text: t.slice(0, 1500), context: [], glossary: {}, courseName: '' }).catch(() => '');
     if (local) return local;
     throw new Error('免费翻译暂时都用不了');
@@ -3117,7 +3120,7 @@ async function renderDesk(noteId) {
           <div class="dbody" id="dk-mid"></div>
         </section>
         <section class="dcol" data-col="right">
-          <div class="dhead tabs" id="dk-rtabs"><button data-r="chat">问 AI</button><button data-r="live">${Settings.load().liveEnglishOnly !== false ? '录音转写' : '实时翻译'}</button><span class="grow"></span><button class="dk-min" id="dk-rmin" title="收成一个圆按钮" aria-label="把 AI 栏收起来">—</button></div>
+          <div class="dhead tabs" id="dk-rtabs"><button data-r="chat">问 AI</button><button data-r="live">录音 / 同传</button><span class="grow"></span><button class="dk-min" id="dk-rmin" title="收成一个圆按钮" aria-label="把 AI 栏收起来">—</button></div>
           <div class="dbody" id="dk-right"></div>
         </section>
       </div>
@@ -3356,7 +3359,6 @@ async function resumable(list) {
   return Date.now() - end < RESUME_WITHIN ? r : null;
 }
 /* 工作台右栏：实时转写翻译（和「课堂录音」页共用 liveUI） */
-document.addEventListener('visibilitychange', () => $('#dk-right #l-clock')?._syncClock?.());
 function deskLive(note, course, el) {
   const s = Settings.load();
   const sess = State.live;
@@ -3370,7 +3372,7 @@ function deskLive(note, course, el) {
         <button class="recbtn" id="dk-start" aria-label="开始录音"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg></button>
         <div><strong>开始录音</strong><div class="hint">${enOnly ? '录完后可以用原文整理笔记' : '实时转写英文 + 中文字幕'}<span id="dk-startmode"></span></div></div>
       </div>
-      <label class="switch small" style="margin-top:10px"><input type="checkbox" id="dk-enonly" ${enOnly ? 'checked' : ''}>只保留转写原文，不生成中文翻译</label>
+      ${interpretationSetup('dk')}
       ${speechControls('dk', true)}
       ${audioSourcePickerHTML('dk-asrc')}
       ${!s.geminiKey ? '<div class="banner"><div class="grow">还没填 Gemini API key</div><a class="btn small primary" href="#settings~ai">去设置</a></div>' : ''}
@@ -3381,7 +3383,7 @@ function deskLive(note, course, el) {
       deskLive(note,course,el);
       if ($('#dk-speech',el)) { $('#dk-speech',el).value = mode; $('#dk-terms',el).value = terms; }
     };
-    $('#dk-enonly',el).onchange = e => { Settings.save({ liveEnglishOnly:e.target.checked }); redraw(); };
+    bindInterpretation(el,'dk',redraw);
     bindAudioSourcePicker(el,'dk-asrc',redraw);
     (async () => {
       const list = await noteSessions(note);
@@ -3390,32 +3392,25 @@ function deskLive(note, course, el) {
       const sm = $('#dk-startmode', el); if (sm) sm.textContent = cont ? '；会接着刚才那段继续录' : list.length ? '；这是新的一段，之前的都留着' : '';
       host.innerHTML = list.length ? `<div class="hint" style="margin:14px 0 6px">${list.length > 1 ? `这份笔记录过 ${list.length} 段（都还在）。` : '这份笔记录过音。'}${cont ? '最近那段刚录不久，再点开始会<b>接着它继续录</b>：' : '再点开始会<b>新开一段</b>，问 AI 和整理笔记时每一段都会读：'}</div>${list.slice().reverse().map((x, i) => `<a class="dk-prev-item" href="#session-${x.id}"><span class="grow">第 ${list.length - i} 段 · ${fmtTime(x.duration)} · ${(x.segments || []).length} 句</span><span class="hint">${fmtDate(x.startedAt)}</span></a>`).join('')}` : '';
     })();
-    $('#dk-start', el).onclick = async () => {
-      if (needsMic() && await micState() === 'denied') { micHelp(() => $('#dk-start', el).click()); return; }
-      if ((Settings.load().liveEnglishOnly !== false) === false && (Settings.load().draftMode || 'free') === 'free') AI.prepareLocalTranslator();
-      const btn = $('#dk-start', el); btn.disabled = true;
+    const btn = $('#dk-start',el);
+    bindRecordingStart(btn,async () => {
       // 刚录过（3 小时内）就接着那一段录，否则新开一段
-      let live;
-      try {
-        const resume = await resumable(await noteSessions(note));
-        if (!btn.isConnected || State.live) { btn.disabled = false; return; }
-        live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
-        configureSpeech(live,'dk',el);
-        live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
-        await live.start(); live.noteId = note.id; State.live = live;
-        // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
-        // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
-        try { const fresh = await DB.get('notes', note.id) || note; await linkSession(fresh, live.record.id); Object.assign(note, fresh); } catch (e) {}
-        renderSide(); deskLive(note, course, el);
-      }
-      catch (e) {
-        btn.disabled = false;
-        if (e.name === 'SysAudioError') toast(sysAudioHelp(e), 9000);
-        else if (e.name === 'NotAllowedError' || /permission|denied/i.test(String(e.message || ''))) micHelp(() => $('#dk-start', el).click());
-        else toast(e.name === 'NotFoundError' ? '没找到麦克风。检查麦克风有没有接好，或在「设置」里换一个麦克风。' : e.message, 6000);
-        try { live?.capture?.stop(); } catch (x) {}
-      }
-    };
+      const resume = await resumable(await noteSessions(note));
+      if (!btn.isConnected) return;
+      const live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+      configureSpeech(live,'dk',el);
+      live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
+      try { await live.start(); }
+      catch (e) { live.capture?.stop(); throw e; }
+      live.noteId = note.id;
+      State.live = live;
+      // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
+      // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
+      try { const fresh = await DB.get('notes', note.id) || note; await linkSession(fresh, live.record.id); Object.assign(note, fresh); } catch (e) {}
+      renderSide();
+      if (btn.isConnected) deskLive(note,course,el);
+      else toast('录音已开始，可从「课堂录音」查看和停止。');
+    });
     return;
   }
   el.innerHTML = `
@@ -3424,6 +3419,7 @@ function deskLive(note, course, el) {
       <div class="clock" id="l-clock">0:00</div><span class="pill" id="l-status">实时转写中</span><div class="level"><i id="l-level"></i></div>
       <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="课后会用中文重新讲这一段">❓ 没听懂</button>
     </div>
+    ${interpretationBar(sess)}
     <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
     <div class="banner" id="l-err" hidden></div>
     <div class="captions dk-caps" id="captions"></div>

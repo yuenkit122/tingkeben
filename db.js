@@ -256,7 +256,7 @@ const Settings = (() => {
     translatePace: 'balanced',
     autoStudy: false,
     autoDiff: true,
-    liveEnglishOnly: true, // 默认只转写英文：录音的用途是课后整理笔记，中文实时翻译有自己的软件
+    liveEnglishOnly: true, // 仅听写不调用翻译。用户主动选择同传后，在本机记住该选择
     micId: '',
     r2Account: '', r2KeyId: '', r2Secret: '', r2Bucket: 'tingkeben',
     cloudUrl: '', cloudToken: '', cloudUser: '', cloudRole: '',

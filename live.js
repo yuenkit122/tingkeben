@@ -495,6 +495,9 @@ class LiveSession {
   constructor({ course, onUpdate, onInterim, onStatus, onError, onLevel, onQuiet, resume }) {
     Object.assign(this, { course, onUpdate, onInterim, onStatus, onError, onLevel, onQuiet, resume });
     this.segments = [];
+    this.originalOnly = liveEnglishOnly();
+    this.pace = Settings.load().translatePace || 'balanced';
+    this.inFlight = 0;
     this.glossary = {};
     this.buffer = ''; this.bufferStart = null; this.flushTimer = null;
     this.translating = false; this.tq = [];
@@ -530,13 +533,18 @@ class LiveSession {
     if (this.resume && this.resume.id) {
       const r = this.resume;
       this.segments = (r.segments || []).map(x => Object.assign({}, x));
-      this.record = Object.assign({}, r, { segments: r.segments || [], highlights: r.highlights || [], confused: r.confused || [], glossary: r.glossary || {}, hasAudio: r.hasAudio || s.saveAudio, resumedAt: (r.resumedAt || []).concat(Date.now()), endedAt: 0 });
+      this.record = Object.assign({}, r, { audioSource: audioSource(), transcriptionMode:this.mode, segments: r.segments || [], highlights: r.highlights || [], confused: r.confused || [], glossary: r.glossary || {}, hasAudio: r.hasAudio || s.saveAudio, resumedAt: (r.resumedAt || []).concat(Date.now()), endedAt: 0 });
       Object.assign(this.glossary, r.glossary || {});
       const prev = Math.max(r.duration || 0, ...this.segments.map(g => g.t || 0));
       this.previousSamples = Math.round(prev * 16000);
-      // 接在已有音频块的最大序号后面（不能按条数算：中间有一块没存上时，条数比序号小，会把最后一块覆盖掉）
-      // 上次停的时候还没翻完的句子：翻译模式下重新排队，只录英文就直接算完成（以前一直卡在「翻译中」）
-      for (const g of this.segments) if (g.status && g.status !== 'done' && g.status !== 'failed') { if (liveEnglishOnly()) g.status = 'done'; else { g.status = 'pending'; g.queuedAt = 0; this.tq.push(g); } }
+      // 续录时保留补翻能力，尤其不能把上次未写完的流式译文当成定稿。
+      for (const g of this.segments) {
+        if (!g.status || g.status === 'done' || g.status === 'failed') continue;
+        g.zh = '';
+        if (this.originalOnly) g.status = 'failed';
+        else { g.status = 'pending'; g.queuedAt = 0; this.tq.push(g); }
+      }
+      this.record.segments = this.segments.map(g => ({...g}));
       // 读不到旧块时不能从 0 开始写，否则会覆盖开头的音频。
       if (s.saveAudio) {
         const chunks = await DB.byIndex('audio', 'sessionId', r.id);
@@ -567,6 +575,7 @@ class LiveSession {
     const onLost = async which => {
       if (this.stopped || this.reopening) return;
       this.reopening = true;
+      this.voiceDeviceChange?.();
       this.onError && this.onError(which === 'system' ? '电脑声音采集断开了，正在重新打开…' : '麦克风断开了（耳机没电 / 拔掉了？），正在重新打开…');
       try { this.capture.stop(); } catch (e) {}
       await new Promise(r => setTimeout(r, 800));
@@ -575,7 +584,7 @@ class LiveSession {
         const cap = new AudioCapture(onChunk, onLost);
         await cap.start();
         if (this.stopped) { cap.stop(); return; }
-        this.capture = cap;
+        this.capture = cap; this.record.audioSource = cap.source;
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '重新接上了，继续录。中间断开的那几秒没有录到。');
       } catch (e) {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '断开后重新打不开：' + (e.message || e) + '。现在没有在录音，请停止后再重新开始。');
@@ -584,6 +593,7 @@ class LiveSession {
     };
     this.capture = new AudioCapture(onChunk, onLost);
     await this.capture.start();
+    this.record.audioSource = this.capture.source || this.record.audioSource;
     try {
       await DB.put('sessions', this.record);
     } catch (e) {
@@ -612,7 +622,7 @@ class LiveSession {
     window.addEventListener('pagehide', this._flush);
     this.lastTextAt = Date.now(); this.loudNoText = 0; this.lastKickAt = 0;
     this.watchQuiet();
-    this.watchSegments();
+    this.lastLoudAt = Date.now();
     if (this.tq.length) this.pump();
   }
   elapsed() { return Math.round(((this.previousSamples || 0) + (this.newSamples || 0)) / 16000); }
@@ -651,18 +661,21 @@ class LiveSession {
        · 定稿（Gemini 在停顿后给的 final）自带标点 → 直接在 . ? ! 处切
        · 一直不停口：讲满 14 秒、攒够 26 个词才在逗号处切一段，不硬切
      翻译模式（关掉「只录英文」）还是走原来的快速切分。 */
+  // 有待断句的原文才预约一次。说话时按最新音量推迟，不再整节课每 200ms 唤醒。
   watchSegments() {
-    clearInterval(this.segTimer);
-    this.lastLoudAt = Date.now();
-    this.segTimer = setInterval(() => {
-      if (this.stopped) { clearInterval(this.segTimer); return; }
-      if (!liveEnglishOnly() || !this.turn) return;
+    if (this.segTimer || this.stopped || !this.turn || !this.originalOnly) return;
+    const delay = Math.max(0, (this.lastLoudAt || Date.now()) + 700 - Date.now());
+    this.segTimer = setTimeout(() => {
+      this.segTimer = null;
+      if (!this.turn || this.stopped) return;
       const pending = splitWords(this.turn.text).length - this.turn.committed;
       if (pending < 3) return;
-      const quietFor = Date.now() - (this.lastLoudAt || 0);
-      if (quietFor >= 700) { this.cutNatural('pause'); this.showDraft(); return; }
-      if (pending >= 26 && Date.now() - (this.turn.startAt || Date.now()) > 14000) { this.cutNatural('long'); this.showDraft(); }
-    }, 200);
+      if (Date.now() - (this.lastLoudAt || 0) >= 700) {
+        this.cutNatural('pause'); this.showDraft(); return;
+      }
+      if (pending >= 26 && Date.now() - this.turn.startAt >= 14000) { this.cutNatural('long'); this.showDraft(); }
+      this.watchSegments();
+    }, delay);
   }
   /* 定稿里自带标点：按句子切开，碎句并到前一句 */
   commitSentenceWords(words, from) {
@@ -715,7 +728,7 @@ class LiveSession {
     if (this.turn.text === t) return;
     this.turn.text = t;
     clearTimeout(this.stableTimer);
-    if (liveEnglishOnly()) {
+    if (this.originalOnly) {
       // 后面已有下一个词时，先显示完整句子，后续定稿仍能修正数字和术语。
       const words = splitWords(t);
       for (let i = this.turn.committed; i < words.length - 1; i++) {
@@ -724,6 +737,7 @@ class LiveSession {
         }
       }
       this.showDraft();
+      if (words.length - this.turn.committed >= 3) this.watchSegments();
       this.stableTimer = setTimeout(() => { if (this.turn) { this.cutNatural('pause'); this.showDraft(); } }, 950);
       return;
     }
@@ -774,15 +788,15 @@ class LiveSession {
     const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;   // 时间只往后走，不倒退
     const seg = { id: DB.uid('g_'), t: Math.max(lastT, at != null ? at : this.elapsed() - Math.round(ws.length * 0.35) - 1, 0), en: text, zh: '', status: 'pending', important: EMPHASIS.test(text) };
     if (text !== original) seg.raw = original;
+    // 只沿用与本句相符的临时字幕，不能把上一句的意思挪到下一句。
+    if (!this.originalOnly && this.draftZh && this.draftFor === text) seg.zhDraft = this.draftZh;
     this.draftVer = (this.draftVer || 0) + 1; this.draftZh = ''; this.draftFor = '';
     // 只录英文：这句直接算完成，不排队翻译、不花任何额度
     // 也要存盘：以前只有翻译完才存，「只录英文」（默认）下整节课的文字都只在内存里，中途闪退 / 刷新就全没了，只有点了「停止」才写进去
-    if (liveEnglishOnly()) { seg.status = 'done'; this.segments.push(seg); this.emit(); this.scheduleSave(); return; }
-    // 草稿基本就是这一句的话，先把草稿中文挂上，正式翻译出来前不会空白
-    const dw = splitWords(this.draftFor || '').length;
-    if (this.draftZh && dw && ws.length >= dw * 0.75 && ws.length <= dw * 1.6) seg.zhDraft = this.draftZh;
+    if (this.originalOnly) { seg.status = 'done'; this.segments.push(seg); this.emit(); this.scheduleSave(); return; }
     this.segments.push(seg);
     seg.queuedAt = Date.now();
+    if (this.voiceToken) seg.voiceToken = this.voiceToken;
     this.tq.push(seg);
     this.scheduleSave(); // 翻译可能一直没返回，先保存已经听到的原文
     this.emit();
@@ -792,7 +806,7 @@ class LiveSession {
   onFinalText(t) {
     t = (t || '').trim();
     if (!t || !/[\p{L}\p{N}]/u.test(t)) return;
-    clearTimeout(this.stableTimer);
+    clearTimeout(this.stableTimer); clearTimeout(this.segTimer); this.segTimer = null;
     this.heard(); this.lastTextAt = Date.now(); this.loudNoText = 0;
     const words = splitWords(t), turn = this.turn;
     this.turn = null;
@@ -820,8 +834,7 @@ class LiveSession {
     }
     const rest = words.slice(start);
     const at = replaced[0]?.t ?? (start ? undefined : turn?.at);
-    if (liveEnglishOnly()) this.commitSentenceWords(rest,at);
-    else this.commitWords(rest,at);
+    this.commitSentenceWords(rest,at);
     if (replaced.length) {
       for (let i=0; i<replaced.length; i++) {
         const seg = this.segments[Math.min(first+i,this.segments.length-1)];
@@ -832,18 +845,47 @@ class LiveSession {
       }
       this.emit(first); this.scheduleSave();
     }
+    if (turn && this.voiceToken) {
+      for (let i = turn.first; i < this.segments.length; i++) this.speakFinal(this.segments[i]);
+    }
     this.showDraft();
+  }
+  stopVoice() {
+    if (this.voiceDeviceChange) {
+      navigator.mediaDevices?.removeEventListener?.('devicechange',this.voiceDeviceChange);
+      this.voiceDeviceChange = null;
+    }
+    if (this.voiceToken) { this.voiceToken = null; Interpreter.stop(); }
+  }
+  speakFinal(seg) {
+    if (!this.voiceToken || seg.voiceToken !== this.voiceToken || !seg.zh || seg.status !== 'done' || seg.superseded || this.stopped) return;
+    delete seg.voiceToken;
+    if (Date.now() - seg.queuedAt < 20000) Interpreter.speak(seg.zh);
+  }
+  recent(limit) {
+    const out = [];
+    for (let i = this.segments.length - 1; i >= 0 && out.length < limit; i--) {
+      const {en,zh,status,gap} = this.segments[i];
+      if (gap) break;
+      if (status === 'done' && zh) out.unshift({en,zh});
+    }
+    return out;
   }
   /* 草稿字幕：还没说完的这半句，英文实时显示，中文大约每秒更新一次（灰色），整句定下来后换成正式翻译 */
   showDraft() {
     const en = this.turn ? this.correct(splitWords(this.turn.text).slice(this.turn.committed).join(' ')) : '';
-    if (en !== this.draftEn) { this.draftEn = en; if (!en) { this.draftZh = ''; this.draftVer = (this.draftVer || 0) + 1; } }
+    if (en !== this.draftEn) {
+      this.draftEn = en;
+      if (!en || (this.draftFor && !en.startsWith(this.draftFor))) {
+        this.draftZh = ''; this.draftFor = ''; this.draftVer = (this.draftVer || 0) + 1;
+      }
+    }
     this.paintDraft();
     this.kickDraft();
   }
   paintDraft() { this.onInterim && this.onInterim({ en: this.draftEn || '', zh: this.draftZh || '' }); }
   draftOn() {
-    if (liveEnglishOnly()) return false;
+    if (this.originalOnly || this.pace === 'saver' || (typeof document !== 'undefined' && document.hidden)) return false;
     const s = Settings.load(), mode = s.draftMode || 'free';
     if (mode === 'off') return false;
     if (mode === 'free') return AI.localReady();
@@ -859,7 +901,7 @@ class LiveSession {
     this.draftBusy = true; this.draftLast = Date.now(); this.draftFor = en;
     const ver = this.draftVer = (this.draftVer || 0) + 1;
     try {
-      const ctx = this.segments.filter(s => s.status === 'done').slice(-2).map(s => ({ en: s.en, zh: s.zh }));
+      const ctx = this.recent(2);
       const full = await AI.translateDraft({
         text: en, context: ctx, glossary: this.glossary, courseName: this.course?.name,
         // 新草稿还没比旧的长时先不换，避免字幕“缩回去再长出来”地闪
@@ -877,28 +919,37 @@ class LiveSession {
     this.onFinalText(this.turn.text);
     if (this.turn) { this.turn = null; this.showDraft(); }
   }
-  /* 翻译节奏：两次请求之间至少隔 gap 毫秒（免费版默认 6 秒 ≈ 每分钟 10 次），
-     等待期间新来的句子合并进同一次请求；遇到 429 自动放慢。 */
+  // 新句子和停止录音都能提前唤醒组批。API 限流的硬间隔则不能提前跳过。
+  waitBatch(ms) {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => this.wakeBatch?.(), ms);
+      this.wakeBatch = () => { clearTimeout(timer); this.wakeBatch = null; resolve(); };
+    });
+  }
   async pump() {
-    if (this.translating) return;
+    if (this.translating) { this.wakeBatch?.(); return; }
     this.translating = true;
     // 组批等待、上下文和速率限制见 PACE。
-    const P = PACE[Settings.load().translatePace] || PACE.balanced;
+    const P = PACE[this.pace] || PACE.balanced;
     const minGap = P.gap;
     if (this.gap == null || this.gap < minGap) this.gap = minGap;
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-    while (this.tq.length) {
-      const wait = (this.lastCall || 0) + this.gap - Date.now();
-      if (wait > 0) await sleep(wait);
+    while (this.tq.length && !this.closed) {
+      if (this.stopped && this.rateLimited) {
+        for (const g of this.tq.splice(0)) g.status = 'failed';
+        break;
+      }
+      const wait = this.lastCall == null ? 0 : this.lastCall + this.gap - Date.now();
+      if (wait > 0) { await this.waitBatch(wait); continue; }
       if (this.closed || !this.tq.length) break; // 停止时可能已清空待翻译队列
       // 句子还不够一批、也没等太久：再等等，让后面的句子一起翻（停止录音时不等）
       const age = Date.now() - (this.tq[0].queuedAt || 0);
-      if (!this.stopped && this.tq.length < P.min && age < P.hold) { await sleep(Math.min(250, P.hold - age)); continue; }
+      if (!this.stopped && this.tq.length < P.min && age < P.hold) { await this.waitBatch(P.hold - age); continue; }
       const batch = this.tq.splice(0, P.max);
+      this.inFlight = batch.length;
       const originals = batch.map(g => g.en);
       batch.forEach(s => { s.status = 'translating'; });
       this.emit();
-      const done = this.segments.filter(s => s.status === 'done').slice(-P.ctx).map(s => ({ en: s.en, zh: s.zh }));
+      const done = this.recent(P.ctx);
       this.lastCall = Date.now();
       let lastPaint = 0;
       try {
@@ -908,7 +959,7 @@ class LiveSession {
           // 流式：中文一边出来一边显示
           onPartial: zh => {
             if (this.closed) return;
-            batch.forEach((seg, i) => { if (zh['s' + i]) { seg.zh = zh['s' + i]; seg.status = 'streaming'; } });
+            batch.forEach((seg, i) => { if (!seg.superseded && zh['s' + i]) { seg.zh = zh['s' + i]; seg.status = 'streaming'; } });
             if (Date.now() - lastPaint > 120) { lastPaint = Date.now(); this.emit(); }
           },
         });
@@ -916,7 +967,8 @@ class LiveSession {
         (r.items || []).forEach(it => { byId[String(it.id).replace(/[<>]/g, '')] = it; });
         batch.forEach((seg, i) => {
           const it = byId['s' + i];
-          if (!it) { seg.status = 'failed'; seg.error = '这一句没有返回翻译'; return; }
+          if (seg.superseded) return;
+          if (!it?.zh?.trim()) { seg.zh = ''; seg.status = 'failed'; seg.error = '这一句没有返回翻译'; return; }
           seg.zh = (it.zh || '').trim();
           // 逐字模式保留识别定稿。用户配置的替换也不能被翻译模型的建议改回去。
           if (this.mode !== 'VERBATIM' && originals[i] === seg.en && !seg.raw && it.en_fixed?.trim() && it.en_fixed.trim() !== seg.en) {
@@ -925,11 +977,17 @@ class LiveSession {
           seg.important = seg.important || !!it.important;
           seg.by = r.provider;
           seg.status = 'done';
+          this.lastTranslationMs = Date.now() - this.lastCall;
+          // 草稿里的句子先出字幕，等转写定稿核对数字、术语后才播音。
+          if (!this.turn || (seg.voiceToken && this.segments.indexOf(seg) < this.turn.first)) this.speakFinal(seg);
         });
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
-        this.gap = Math.max(minGap, this.gap * 0.9);
+        if (this.rateLimited) { this.rateLimited = false; this.onStatus?.(this.connectionStatus || 'live'); }
+        this.gap = Math.max(minGap, this.gap < 200 ? 0 : this.gap * 0.9);
       } catch (e) {
-        if (e.status === 429 && !this.closed) {
+        batch.forEach(g => { g.zh = ''; });
+        if (e.status === 429 && !this.closed && !this.stopped) {
+          this.rateLimited = true;
           // 额度到了：放慢节奏，把这批放回队列稍后再翻
           this.gap = Math.min(Math.max(this.gap, 3000) * 2, 60000);
           batch.forEach(s => { s.status = 'pending'; });
@@ -946,6 +1004,7 @@ class LiveSession {
           if (e.status === 401 || e.status === 403) this.onError && this.onError(e.message);
         }
       }
+      this.inFlight = 0;
       if (this.closed) await this.patchSaved(batch, originals);
       else { this.emit(); this.scheduleSave(); }
     }
@@ -969,14 +1028,16 @@ class LiveSession {
   }
   async retry(segId) {
     const seg = this.segments.find(s => s.id === segId);
-    if (!seg) return;
-    if (liveEnglishOnly()) { seg.status = 'done'; seg.zh = ''; this.emit(); return; }
+    if (!seg || seg.status !== 'failed' || this.stopped) return;
+    if (this.originalOnly) { this.onError?.('当前仅听写，停止录音后可在回看页补翻。'); return; }
     seg.status = 'pending'; seg.queuedAt = 0; this.tq.push(seg); this.emit(); this.pump();
   }
   /* 没听懂：记下时间和前后几句，课后让 AI 用中文重讲 */
   confused() {
     const t = this.elapsed();
-    const near = this.segments.filter(g => g.t >= t - 45).map(g => g.en).join(' ') + (this.draftEn ? ' ' + this.draftEn : '');
+    let first = this.segments.length;
+    while (first && this.segments[first-1].t >= t-45) first--;
+    const near = this.segments.slice(first).map(g => g.en).join(' ') + (this.draftEn ? ' ' + this.draftEn : '');
     (this.record.confused = this.record.confused || []).push({ t, near: near.slice(-1200) });
     const last = this.segments[this.segments.length - 1]; if (last) last.confused = true;
     this.emit(); this.scheduleSave();
@@ -1034,7 +1095,9 @@ class LiveSession {
     return this.stopPromise;
   }
   async finish() {
-    this.stopped = true; clearTimeout(this.draftTimer); clearInterval(this.quietTimer); clearInterval(this.segTimer);
+    this.stopped = true; clearTimeout(this.draftTimer); clearInterval(this.quietTimer); clearTimeout(this.segTimer);
+    this.stopVoice();
+    this.wakeBatch?.();
     clearTimeout(this.saveTimer); this.saveTimer = null;
     this.capture && this.capture.stop();
     this.endSec = this.elapsed();   // 时长在停止采集这一刻定下来。以前等转写、等翻译收尾的那二十几秒也算进时长，接着录时时间轴就往后错
@@ -1052,7 +1115,12 @@ class LiveSession {
     while ((this.translating || this.tq.length) && Date.now() < until) await new Promise(r => setTimeout(r, 300));
     // 20 秒还没翻完的句子不再在后台接着翻（录音回看页有「补翻」）。以前翻译循环停了以后还一直跑，
     // 每翻完一批就把内存里这份旧记录整条写回去：时长越写越长，你在回看页改的标题、转写也会被盖掉。
-    this.tq.forEach(g => { g.status = 'pending'; }); this.tq.length = 0;
+    this.tq.length = 0;
+    this.wakeBatch?.();
+    // 正在等待翻译的半截文字不能在回看页伪装成最终译文。稍后返回仍可安全补写。
+    for (const g of this.segments) if (g.status && g.status !== 'done' && g.status !== 'failed') {
+      g.status = 'failed'; g.zh = '';
+    }
     if (this._vis) document.removeEventListener('visibilitychange', this._vis);
     if (this._flush) window.removeEventListener('pagehide', this._flush);
     // 包括停止前自动分块或切后台触发的写入，全部完成后才能进入回放或续录。

@@ -190,12 +190,13 @@ const DeskHome = (() => {
     });
   }
   // 只更新时效性文字，不让定时器重画课件、笔记或打断正在操作的菜单。
-  let refreshTime;
+  let refreshTime, homeTimer;
   function tick() {
+    clearTimeout(homeTimer);
     if (document.hidden || !$('#spotlight')) { if (!$('#spotlight')) refreshTime = null; return; }
     refreshTime?.();
+    homeTimer = setTimeout(tick,30000);
   }
-  setInterval(tick, 30000);
   document.addEventListener('visibilitychange', tick);
 
   async function render() {
@@ -245,8 +246,13 @@ const DeskHome = (() => {
         bindStudy(banner);
         $('#sched-list',banner).onclick = scheduleModal;
       }
-      $$('.remaining',view).forEach(el => { el.textContent = Deadlines.left(Number(el.dataset.due)); });
+      $$('.remaining',view).forEach(el => {
+        const t = Deadlines.left(Number(el.dataset.due));
+        if (el.textContent !== t) el.textContent = t;
+      });
     };
+    clearTimeout(homeTimer);
+    if (!document.hidden) homeTimer = setTimeout(tick,30000);
     vocabulary(courses, $('#ls-w'), byCourse);
     const todo = $('#todo-notes');
     if (todo) todo.onclick = () => find('待办');

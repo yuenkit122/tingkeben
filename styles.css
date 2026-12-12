@@ -2917,3 +2917,35 @@ h1 .ren-x:hover { opacity: 1; }
   .live-sheet #interim { padding:6px 14px 10px; }
   .live-sheet .cap { padding:8px 12px; gap:7px; grid-template-columns:minmax(40px,max-content) minmax(0,1fr); }
 }
+
+/* 同传选项和字幕条在完整录音页和工作台中共用，宽度跟随所在栏。 */
+.interpret-setup,.interpret-bar { display:flex; align-items:center; gap:9px 12px; flex-wrap:wrap; min-width:0; }
+.interpret-setup .hint { flex-basis:100%; line-height:1.55; }
+.interpret-modes { display:flex; padding:3px; background:var(--paper-2); border:1px solid var(--line); border-radius:12px; }
+.interpret-modes .btn { flex:auto; border:0; background:transparent; box-shadow:none; color:var(--muted); min-height:36px; padding:4px 17px; }
+.interpret-modes .btn[aria-pressed="true"],.interpret-bar .btn[aria-pressed="true"] { background:var(--accent); color:var(--accent-ink); }
+.interpret-setup select,.interpret-bar select { width:auto; min-height:38px; max-width:100%; padding-block:5px; font-size:14px; }
+.interpret-bar { padding:0 4px; font-size:14px; flex-shrink:0; }
+.interpret-bar .btn { min-height:38px; }
+.interpret-name { color:var(--accent); font-weight:650; }
+#dk-right .interpret-setup { margin-top:12px; }
+#dk-right .interpret-modes, #dk-right .interpret-setup select { width:100%; }
+#dk-right .interpret-bar { padding:7px 0; gap:5px; }
+.interpret-bar .hint { font-size:12px; font-variant-numeric:tabular-nums; }
+#dk-right .interpret-bar .interpret-name { display:none; }
+.captions.only-zh .en:only-child { display:block; }
+#captions .caret,#interim .caret { animation:none; }
+@media(max-width:680px) {
+  .interpret-modes,.interpret-setup select { width:100%; }
+  .interpret-bar { gap:5px; font-size:13px; padding:0; }
+  .interpret-bar :is(select,.btn) { font-size:13px; min-height:36px; padding:4px 8px; }
+}
+.rec-start-row > div { flex:1 1 150px; }
+@media(max-width:600px) {
+  .live-top .live-course { flex:1 1 100%; display:flex; gap:6px; align-items:center; }
+  .live-top .live-course strong { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:14px; }
+  .live-top .live-course .hint { white-space:nowrap; flex-shrink:0; font-size:11px; }
+  .live-top #l-confused { font-size:13px; }
+  .live-top #l-mark { font-size:13px; }
+  .live-top #l-plus,.live-top #l-minus { min-width:32px; padding:0 6px; }
+}
