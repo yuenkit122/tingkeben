@@ -1,6 +1,6 @@
 /* 听课本 — 课堂笔记本的感觉：纸面白、墨水蓝、荧光笔黄。
    布局：宽屏左侧边栏 + 内容区；窄屏（手机/iPad 分屏）底部标签栏。
-   主题：固定浅色（不跟随系统的深色模式，看纸页就该是亮的）。 */
+   主题可跟随系统，深色和触控适配见后面的分区。 */
 :root {
   --paper: #FAFAF7;
   --paper-2: #F4F5F0;
@@ -2522,6 +2522,10 @@ h1 .ren-x:hover { opacity: 1; }
   .tabbar a.on { font-weight: 650; }
   .study-home { min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 24px; padding-block: 6px 18px; }
   .study-home button, .find-filters button, .found { cursor: pointer; }
+  #undo-deadline { color: #c4dbff; font-weight: 650; background: none; border: 0; padding: 6px 10px; cursor: pointer; }
+  .wrap[data-page="note"] .head h1, .wrap[data-page="session"] .head h1, .modal h2 { overflow-wrap: anywhere; }
+  .agenda-column .hint-strip .grow { min-width: 85px; }
+  .wrap[data-page="settings"] .hint { overflow-wrap: anywhere; }
   .study-home :is(h1,h2,h3,p), .subject-name h1 { margin: 0; overflow-wrap: anywhere; }
   .study-home small, .found small { color: var(--muted); font-size: 12.5px; line-height: 1.5; display: block; }
   .home-top, .block-title, .find-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -2716,7 +2720,7 @@ h1 .ren-x:hover { opacity: 1; }
   .due-row { gap: 6px; }
   .campus::before { background-size: 100% auto; }
 }
-@media screen and (min-width:761px) and (max-width:1060px), screen and (max-width:760px) {
+@media screen and (max-width:1060px) {
   .home-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: auto; }
   .agenda-column { grid-area: auto; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 12px; }
   .agenda-column .hint-strip { grid-column: 1 / -1; }
@@ -2817,11 +2821,14 @@ h1 .ren-x:hover { opacity: 1; }
   .course-heading .row > a svg { display: none; }
   .course-heading .row > .more:nth-child(2) .more-menu { right: auto; left: -36px; }
   .settings .set-cat .pill { font-size: 11px; }
+  .wrap[data-page="session"] .head .row .btn { max-width: 100%; white-space: normal; }
+  .modal .row .btn.danger, .modal .btn.danger { max-width: 100%; white-space: normal; }
 }
 @media screen and (max-width:370px) {
   .study-home .home-top .btn { padding: 0 7px; font-size: 12px; }
   .home-top .find-open { padding: 0 7px; }
   .home-top h1 { font-size: 18px; }
+  .study-home .home-top { gap: 5px; }
   .course-heading .row :is(.btn,summary.btn) { padding: 0 6px; font-size: 12px; }
   .file-actions { flex-wrap: wrap; }
   #filter-files { flex-basis: 100%; max-width: none; }

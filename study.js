@@ -2987,8 +2987,23 @@ document.addEventListener('tkb-ask', async e => {
    ====================================================================== */
 const Deadlines = (() => {
   const KEY = 'tingkeben.deadlines';
-  const load = () => { try { return JSON.parse(localStorage.getItem(KEY) || '{"items":[]}'); } catch (e) { return { items: [] }; } };
-  const save = d => { try { localStorage.setItem(KEY, JSON.stringify(d)); } catch (e) {} };
+  function load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(KEY));
+      if (Array.isArray(d?.items)) return d;
+    } catch (e) {}
+    return { items: [] };
+  }
+  function save(d) {
+    try { localStorage.setItem(KEY, JSON.stringify(d)); return true; }
+    catch (e) { toast('未能保存截止日期，请检查浏览器存储空间'); return false; }
+  }
+  function mark(id, done) {
+    const d = load(), item = d.items.find(x => x.id === id);
+    if (!item) return false;
+    item.done = done;
+    return save(d);
+  }
   async function refresh(silent) {
     if (!Ext.version()) { if (!silent) toast('要先装「听课本助手」扩展，才能读 Moodle 的截止日期'); return false; }
     try {
@@ -2996,7 +3011,7 @@ const Deadlines = (() => {
       const d = load();
       const manual = d.items.filter(x => x.manual);
       const doneIds = new Set(d.items.filter(x => x.done).map(x => x.id));
-      d.items = [...manual, ...ev.map(e => ({ ...e, id: 'm' + e.id, done: doneIds.has('m' + e.id) }))]; d.at = Date.now(); save(d);
+      d.items = [...manual, ...ev.map(e => ({ ...e, id: 'm' + e.id, done: doneIds.has('m' + e.id) }))]; d.at = Date.now(); if (!save(d)) return false;
       if (!silent) toast(`更新了 ${ev.length} 个截止日期`);
       return true;
     } catch (e) {
@@ -3024,13 +3039,13 @@ const Deadlines = (() => {
         if (t <= Date.now()) { toast('请选择将来的截止时间'); return; }
         const courseId = $('#dl-c', box).value;
         const course = State.courses.find(c => c.id === courseId);
-        const d = load(); d.items.push({ id: DB.uid('d_'), name, courseId, course: course ? course.name : '', due: t, manual: true }); save(d);
+        const d = load(); d.items.push({ id: DB.uid('d_'), name, courseId, course: course ? course.name : '', due: t, manual: true }); if (!save(d)) return;
         close(); after && after();
       };
     });
   }
   function remove(id) { const d = load(); d.items = d.items.filter(x => x.id !== id); save(d); }
-  return { load, refresh, upcoming, left, addModal, remove };
+  return { load, refresh, upcoming, left, addModal, remove, mark };
 })();
 
 /* ======================================================================

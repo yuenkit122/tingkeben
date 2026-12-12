@@ -68,11 +68,11 @@ const DeskHome = (() => {
     const course = (note && State.courses.find(x => x.id === note.courseId)) || State.courses[0];
     const when = n && Schedule.when(n);
     const label = n ? (n.live ? '正在上课' : '下一节课') : note ? '继续学习' : '最近添加';
-    const name = n ? Schedule.courseName(n.entry) : note ? note.title : State.courses[State.courses.length - 1].name;
+    const name = n ? Schedule.courseName(n.entry) : note ? note.title : State.courses[State.courses.length - 1]?.name || '';
     const info = n ? (c ? [when + '–' + n.entry.end, n.entry.room, n.inMs < 3600e3 && Schedule.countdown(n)].filter(Boolean).join('  ·  ') : '课程已移除，请在课表中重新安排。')
       : note ? course.name : '导入课件，或直接开始一份课堂笔记。';
     const primary = n ? (c ? `<button class="btn primary" data-study="${esc(c.id)}">${ICON.mic}进入课堂</button>` : '')
-      : `<a class="btn primary" href="#${note ? 'note-' + esc(note.id) : 'course-' + esc(State.courses[State.courses.length - 1].id)}">${note ? '打开笔记' : '进入课程'}${icon('arrow')}</a>`;
+      : `<a class="btn primary" href="#${note ? 'note-' + esc(note.id) : 'course-' + esc(State.courses[State.courses.length - 1]?.id)}">${note ? '打开笔记' : '进入课程'}${icon('arrow')}</a>`;
     return `<section class="campus"><div class="campus-copy">
       <small>${n ? icon('clock') : ICON.book}${label}</small>
       <h2 title="${esc(name)}">${esc(name)}</h2><p>${esc(info)}</p>
@@ -90,7 +90,7 @@ const DeskHome = (() => {
       return `<div class="due-row${d.due - Date.now() < 3 * 86400e3 ? ' urgent' : ''}">
         <time datetime="${date.toISOString()}">${date.getMonth()+1}月<b>${date.getDate()}</b></time>
         <div>${/^https?:\/\//i.test(d.url) ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.name)}</a>` : `<b>${esc(d.name)}</b>`}
-        <small>${esc(meta.join(' · '))}</small><small class="remaining">${Deadlines.left(d.due)}</small></div>
+        <small>${esc(meta.join(' · '))}</small><small class="remaining" data-due="${Number(d.due)}">${Deadlines.left(d.due)}</small></div>
         <button class="done-task" data-dl-done="${esc(d.id)}" aria-label="完成 ${esc(d.name)}" title="标记完成">${icon('tick')}</button>
         ${d.manual ? `<button data-dl-del="${esc(d.id)}" aria-label="删除 ${esc(d.name)}" title="删除">${icon('x')}</button>` : ''}
       </div>`;
@@ -152,6 +152,15 @@ const DeskHome = (() => {
       if (c) openClassroom(c); else toast('找不到这门课，请检查课表');
     });
   }
+  // 只更新时效性文字，不让定时器重画课件、笔记或打断正在操作的菜单。
+  let refreshTime;
+  function tick() {
+    if (document.hidden || !$('#spotlight')) { if (!$('#spotlight')) refreshTime = null; return; }
+    refreshTime?.();
+  }
+  setInterval(tick, 30000);
+  document.addEventListener('visibilitychange', tick);
+
   async function render() {
     const id = ++renderId, hash = location.hash, courses = State.courses;
     const date = new Date().toLocaleDateString('zh-CN', {month:'long',day:'numeric',weekday:'long'});
@@ -188,6 +197,19 @@ const DeskHome = (() => {
     }
     bindStudy(view);
     $('#sched-list').onclick = scheduleModal;
+    const banner = $('#spotlight');
+    const last = recent.map(({id,courseId,title,status}) => ({id,courseId,title,status}));
+    let html = spotlight(last);
+    refreshTime = () => {
+      if (!banner.isConnected) return;
+      const next = spotlight(last);
+      if (html !== next && !banner.contains(document.activeElement)) {
+        banner.innerHTML = html = next;
+        bindStudy(banner);
+        $('#sched-list',banner).onclick = scheduleModal;
+      }
+      $$('.remaining',view).forEach(el => { el.textContent = Deadlines.left(Number(el.dataset.due)); });
+    };
     vocabulary(courses, $('#ls-w'), byCourse);
     const todo = $('#todo-notes');
     if (todo) todo.onclick = () => find('待办');
@@ -199,12 +221,17 @@ const DeskHome = (() => {
     $('#dl-add').onclick = () => Deadlines.addModal(render);
     $$('[data-dl-del]', view).forEach(b => confirmClick(b, '删除', () => { Deadlines.remove(b.dataset.dlDel); render(); }));
     $$('[data-dl-done]', view).forEach(b => b.onclick = () => {
-      const d = Deadlines.load(), item = d.items.find(x => x.id === b.dataset.dlDone);
-      if (!item) return;
-      item.done = true;
-      try { localStorage.setItem('tingkeben.deadlines', JSON.stringify(d)); }
-      catch (e) { toast('未能保存，请检查本机存储空间'); return; }
-      toast('已标记完成', 1500); render();
+      if (!Deadlines.mark(b.dataset.dlDone, true)) return;
+      toast('已标记完成', 6000);
+      const undo = document.createElement('button');
+      undo.textContent = '撤销'; undo.id = 'undo-deadline';
+      undo.onclick = () => {
+        if (!Deadlines.mark(b.dataset.dlDone, false)) return;
+        toast('已恢复截止日期');
+        if ($('.study-home')) render();
+      };
+      $('#toast').appendChild(undo);
+      render();
     });
     const hint = $('[data-hint]', view);
     if (hint) {
@@ -250,7 +277,15 @@ const DeskHome = (() => {
           const b = e.target.closest('[data-result]');
           if (!b) return;
           const x = matches[b.dataset.result];
-          if (x.url) { close(); Nav.go(x.url); return; }
+          if (x.url) {
+            close();
+            if (x.type === '待办') {
+              const openTodo = () => { const section = $('.todo-card'); if (section) { section.open = true; section.scrollIntoView({block:'nearest'}); } };
+              if (location.hash === '#' + x.url) openTodo();
+              else { Nav.setTab(x.url); await route(); openTodo(); }
+            } else Nav.go(x.url);
+            return;
+          }
           const f = await DB.get('files', x.id);
           if (!q.isConnected) return;
           if (!f) { toast('课件已移除，请重新搜索'); return; }
@@ -260,7 +295,7 @@ const DeskHome = (() => {
           else Nav.go('course-' + f.courseId);
         };
       }
-      q.oninput = () => { pendingKey = null; clearTimeout(timer); limit = 40; timer = setTimeout(paint, 80); };
+      q.oninput = () => { results.scrollTop = 0; pendingKey = null; clearTimeout(timer); limit = 40; timer = setTimeout(paint, 80); };
       q.onkeydown = e => {
         if (e.isComposing) return;
         if (e.key === 'Enter' || e.key === 'ArrowDown') {

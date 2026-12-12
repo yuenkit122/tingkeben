@@ -269,12 +269,11 @@ function homeHint(k) {
   try { done = JSON.parse(localStorage.getItem('tingkeben.hints') || '{}'); } catch (e) {}
   const items = [];
   if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
-  if (!k.notes || !k.gemini) items.push({ id: 'key', t: '配置课堂转写', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
+  if (!k.notes || !k.gemini) items.push({ id: 'key', t: 'AI 服务设置', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
   if (!Sync.ready()) items.push({ id: 'sync', t: '云同步没开', s: '登录之后 Mac 和 iPad 的课程、笔记、录音会自动对上（没登录也能正常用）。', cta: '登录', act: 'login' });
-  const pick = items.find(x => !done[x.id]);
+  const pick = items.find(x => !done?.[x.id]);
   if (!pick) return '';
   return `<div class="hint-strip" data-hint="${pick.id}">
-
     <div class="grow"><b>${esc(pick.t)}</b> <span class="hint">${esc(pick.s)}</span></div>
     ${pick.href ? `<a class="btn small primary" href="${pick.href}">${esc(pick.cta)}</a>` : `<button class="btn small primary" data-hint-act="${pick.act}">${esc(pick.cta)}</button>`}
     <button class="btn small ghost" data-hint-x aria-label="不再提示">✕</button>
@@ -730,6 +729,7 @@ function openLink(f) {
 
 async function importFiles(course, list) {
   if (!list.length) return;
+  State.fileFilter = null;
   try { navigator.storage?.persist?.(); } catch (e) {}
   const items = [];
   for (const f of list) {
@@ -741,7 +741,13 @@ async function importFiles(course, list) {
   }
   if (!items.length) { toast('没有找到能读取的课件'); return; }
   toast(`导入 ${items.length} 个文件，正在读取文字…`);
-  const recs = await ingest(course, items);
+  let recs;
+  try { recs = await ingest(course, items); }
+  catch (e) {
+    refreshIfOn(course.id);
+    toast('导入中断，请检查本机存储空间。已保存的课件仍在列表中。', 6000);
+    return;
+  }
   const scanned = recs.filter(r => r.status === 'scanned').length;
   const errors = recs.filter(r => r.status === 'error').length;
   const result = [`已读取 ${recs.length - scanned - errors} 份课件`];
@@ -1176,7 +1182,6 @@ async function ocrFile(course, f, { silent = false } = {}) {
     f.text = r.text; if (r.pages) f.pages = r.pages;
     f.status = 'ready'; f.error = '';
     f.kind = (f.module && f.kind) || Extract.classify(f.name, f.folder, f.text);
-
   } catch (e) { f.status = 'error'; f.error = e.message; if (!silent) toast(e.message, 5000); }
   delete f.ocrProgress; OcrProg.delete(f.id);
   const saved = await DB.patch('files', f.id, cur => {
