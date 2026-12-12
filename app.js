@@ -743,7 +743,11 @@ async function importFiles(course, list) {
   toast(`导入 ${items.length} 个文件，正在读取文字…`);
   const recs = await ingest(course, items);
   const scanned = recs.filter(r => r.status === 'scanned').length;
-  toast(scanned ? `读取完成。${scanned} 个是扫描件，正在自动用 AI 识图读出文字（后台跑）。` : '课件读取完成，勾选后就能生成笔记', 4000);
+  const errors = recs.filter(r => r.status === 'error').length;
+  const result = [`已读取 ${recs.length - scanned - errors} 份课件`];
+  if (scanned) result.push(`${scanned} 份扫描件` + (keysReady().gemini || keysReady().notes ? '已排队识图' : '需要先设置 AI 识图'));
+  if (errors) result.push(`${errors} 份读取失败，请查看课件列表`);
+  toast(result.join('，'), 4500);
   // 顺手判断每份课件的难度：简单 / 中等 / 困难（后台跑）
   Learn.diffAuto(recs, course.name);
   return recs;
@@ -1155,7 +1159,9 @@ function refreshIfOn(courseId) {
 /* 识图进度只放内存（不值得为它写库、触发同步）：课程页重画时从这里取，所以进度能显示出来 */
 const OcrProg = new Map();
 async function ocrFile(course, f, { silent = false } = {}) {
-  f.status = 'ocr'; f.ocrProgress = ''; await DB.put('files', f); refreshIfOn(course.id);
+  const original = await DB.patch('files', f.id, cur => { cur.status = 'ocr'; cur.ocrProgress = ''; });
+  if (!original) return;
+  f = original; refreshIfOn(course.id);
   try {
     const mime = f.type || Extract.MIME[Extract.ext(f.name)];
     let blob = await DB.getBlob(f.id);
@@ -1170,11 +1176,16 @@ async function ocrFile(course, f, { silent = false } = {}) {
     f.text = r.text; if (r.pages) f.pages = r.pages;
     f.status = 'ready'; f.error = '';
     f.kind = (f.module && f.kind) || Extract.classify(f.name, f.folder, f.text);
-    toast('识图完成：' + f.name);
+
   } catch (e) { f.status = 'error'; f.error = e.message; if (!silent) toast(e.message, 5000); }
   delete f.ocrProgress; OcrProg.delete(f.id);
-  await DB.put('files', f); refreshIfOn(course.id);
-  if (f.status === 'ready') Learn.diffAuto([f]);
+  const saved = await DB.patch('files', f.id, cur => {
+    if ((cur.blobAt || 0) !== (f.blobAt || 0)) return false;
+    delete cur.ocrProgress;
+    for (const k of ['status','text','pages','error','kind']) if (k in f) cur[k] = f[k];
+  });
+  refreshIfOn(course.id);
+  if (saved?.status === 'ready') { toast('识图完成：' + saved.name); Learn.diffAuto([saved]); }
 }
 
 /* 没读到文字的课件（扫描版 PDF、照片、全是图的 PPT）：导入后自动排队识图，一次一个，不用再手点。
@@ -1379,10 +1390,11 @@ async function appendFromFiles(note, course, fileIds, after) {
     // 记上这段属于哪份课件，笔记页左边选这份课件时右边才只显示它
     if (src.length === 1 && !/^##\s*📄/m.test(add)) add = `## 📄 课件：${src[0].name}\n\n` + add;
     if (!add) throw new Error('DeepSeek 没有返回内容');
-    const n = await DB.get('notes', note.id) || note;
-    n.aiFiles = [...new Set([...aiFilesOf(n), ...src.map(f => f.id)])];
-    Board.appendMd(n, add);
-    await DB.put('notes', n);
+    const saved = await DB.patch('notes', note.id, n => {
+      n.aiFiles = [...new Set([...aiFilesOf(n), ...src.map(f => f.id)])];
+      Board.appendMd(n, add);
+    });
+    if (!saved) throw new Error('笔记已被删除');
     job.done();
     toast(`新课件的笔记已经接在后面了（${src.length} 份）`, 3000);
     if (location.hash.slice(1).startsWith('note-' + note.id) || location.hash.slice(1) === 'desk-' + note.id) { after ? after() : route(); }
@@ -1640,9 +1652,14 @@ async function insertFromClass(note, course, sel, after) {
     const pick = new Set(sel.files), byFile = pick.size && blocks.some(b => b.f);
     const list = blocks.map((b, k) => ({ i: k + 1, b })).filter(x => !byFile || !x.b.f || pick.has(x.b.f));
     if (!list.length) throw new Error('勾上的课件在这份笔记里还没有内容');
-    const noteTxt = list.map(x => `[#${x.i}]\n${String(x.b.text || '').trim().slice(0, 3000)}`).join('\n\n').slice(0, 80000);
+    const noteFull = list.map(x => `[#${x.i}]\n${String(x.b.text || '').trim().slice(0, 3000)}`).join('\n\n');
+    const noteTxt = noteFull.slice(0, 80000);
     const refs = (await Promise.all(sel.files.filter(id => sel.ai.has(id)).map(id => DB.get('files', id)))).filter(f => f && (f.text || '').trim());
-    const refTxt = refs.map(f => `===== ${f.name} =====\n${f.text.slice(0, 60000)}`).join('\n\n').slice(0, 150000);
+    const refFull = refs.map(f => `===== ${f.name} =====\n${f.text.slice(0, 60000)}`).join('\n\n');
+    const refTxt = refFull.slice(0, 150000);
+    const limited = noteFull.length > noteTxt.length || refFull.length > refTxt.length ||
+      list.some(x => String(x.b.text || '').trim().length > 3000) || refs.some(f => f.text.length > 60000);
+    if (limited) toast('材料较长，AI 只参考部分笔记或课件。原文会完整保留。', 6500);
     const marks = sessions.flatMap(x => (x.highlights || []).map(h => `[${x.title} ${fmtTime(h.t)}] ${h.near || ''}`));
     const cfs = sessions.flatMap(x => (x.confused || []).map(c => `[${x.title} ${fmtTime(c.t)}] ${c.near || ''}`));
     // 录音全部带上；实在太长时省掉的是最早的句子，并且会在文字里告诉 AI（以前是只留开头 18 万字，刚录的那节课反而被砍掉）
@@ -1653,11 +1670,12 @@ async function insertFromClass(note, course, sel, after) {
     const ins = parseInserts(out, list);
     if (!ins.length) { toast('对照下来，笔记里都已经有了，没有要补的', 4000); return; }
     await flush();
-    const n = await DB.get('notes', note.id) || note;
-    const wb = Board.world(n).blocks;
-    Board.insertMd(n, ins.map(x => { const at = x.p == null ? 0 : wb.findIndex(b => b.p === x.p) + 1; return { i: at > 0 || x.p == null ? at : wb.length, md: x.md }; }));
-    n.recapAt = Date.now();
-    await DB.put('notes', n);
+    const saved = await DB.patch('notes', note.id, n => {
+      const wb = Board.world(n).blocks;
+      Board.insertMd(n, ins.map(x => { const at = x.p == null ? 0 : wb.findIndex(b => b.p === x.p) + 1; return { i: at > 0 || x.p == null ? at : wb.length, md: x.md }; }));
+      n.recapAt = Date.now();
+    });
+    if (!saved) throw new Error('笔记已被删除');
     toast(`笔记优化好了：插进去 ${ins.length} 段课堂补充`, 3000);
     if (location.hash.slice(1).startsWith('note-' + note.id) || location.hash.slice(1) === 'desk-' + note.id) { after ? after() : route(); }
   } catch (e) { toast('优化笔记失败：' + e.message, 6000); }
@@ -1956,9 +1974,11 @@ async function renderRecap(note, course, pane, id, rerender) {
         onThinking: t => job.len(t.length).sub(`已思考 ${t.length} 字`),
         onText: t => { if (!txt) job.phase('正在写复盘', .3, .98, { expectLen: 7000 }); txt = t; job.len(t.length).sub(`已写 ${t.length} 字`); const el = pane.isConnected && $('#rc-body', pane); if (el) el.innerHTML = md(t); },
       });
-      const n = await DB.get('notes', id) || note;
-      n.recap = String(out || '').trim(); n.recapAt = Date.now(); n.recapSig = recapSig(n);
-      await DB.put('notes', n); Object.assign(note, { recap: n.recap, recapAt: n.recapAt, recapSig: n.recapSig });
+      const n = await DB.patch('notes', id, cur => {
+        cur.recap = String(out || '').trim(); cur.recapAt = Date.now(); cur.recapSig = recapSig(note);
+      });
+      if (!n) throw new Error('笔记已被删除');
+      Object.assign(note, { recap: n.recap, recapAt: n.recapAt, recapSig: n.recapSig });
       toast('复盘整理好了：' + note.title);
     })().catch(e => toast('复盘失败：' + e.message, 6000)).finally(() => { job.done(); recapRunning.delete(id); again(); });
     recapRunning.set(id, run);
@@ -2435,6 +2455,8 @@ async function renderSession(id) {
   const s = await DB.get('sessions', id);
   if (!s) { Nav.replace('home'); return; }
   const course = s.courseId ? await DB.get('courses', s.courseId) : null;
+  if (location.hash.slice(1) !== 'session-' + id) return;
+  s.segments = s.segments || []; s.highlights = s.highlights || [];
   const failed = s.segments.filter(g => g.status !== 'done').length;
   const view_ = Settings.load().captionView;
   view.innerHTML = `
@@ -2644,7 +2666,7 @@ async function renderSession(id) {
     }
     await DB.put('sessions', s); renderSession(id);
   };
-  confirmClick($('#s-del'), '确认删除', async () => { await deleteSession(s.id); Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
+  confirmClick($('#s-del'), '确认删除', async () => { if (await deleteSession(s.id)) Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
   const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; s.courseId = mv.value; await DB.put('sessions', s); toast('已放进课程'); renderSession(id); };
 }
 
@@ -3625,8 +3647,8 @@ async function splashChecks() {
   const files = await DB.all('files').catch(() => []);
 
   steps.push(['本地数据库', async () => {
-    const [c, n, ss] = await Promise.all([DB.all('courses'), DB.all('notes'), DB.all('sessions')]);
-    return { ok: true, text: `${c.length} 门课 · ${files.length} 份课件 · ${n.length} 份笔记 · ${ss.length} 段录音` };
+    const [c, n, ss] = await Promise.all(['courses','notes','sessions'].map(st => DB.count(st)));
+    return { ok: true, text: `${c} 门课 · ${files.length} 份课件 · ${n} 份笔记 · ${ss} 段录音` };
   }]);
   steps.push(['课件原文件', async () => {
     const have = await DB.blobIds();
@@ -3728,6 +3750,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') document.que
 
 /* ---------- 删除：课程卡片、笔记列表、课程页、笔记页都能直接删（点两次确认，防手滑） ---------- */
 async function deleteCourse(id) {
+  if (State.live?.course?.id === id || State.live?.record?.courseId === id) { toast('这门课正在录音，请先停止录音'); return; }
   for (const st of ['files', 'notes', 'sessions']) {
     const items = await DB.byIndex(st, 'courseId', id);
     for (const it of items) { if (st === 'sessions') await DB.delByIndex('audio', 'sessionId', it.id); await DB.del(st, it.id); }
@@ -3739,6 +3762,7 @@ async function deleteCourse(id) {
   if (location.hash.slice(1).includes(id) || location.hash.slice(1) === 'home' || !location.hash) { Nav.replace('home'); } else route();
 }
 async function deleteNote(id) {
+  if (State.live?.noteId === id) { toast('这份笔记正在录音，请先停止录音'); return; }
   const n = await DB.get('notes', id);
   await DB.del('notes', id);
   toast('笔记已删除');

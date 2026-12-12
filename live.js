@@ -419,19 +419,26 @@ class LiveSession {
       startedAt: Date.now(), duration: 0, segments: [], highlights: [], confused: [], glossary: {}, hasAudio: s.saveAudio, audioSource: audioSource(),
     };
     if (this.seedGlossary) Object.assign(this.glossary, this.seedGlossary);
-    this.t0 = Date.now();
+    // 录音和回放共用 16 kHz 的采样时间轴。切后台、授权等待和麦克风重连不产生音频。
+    this.previousSamples = 0;
+    this.newSamples = 0;
     // 接着上一段录：同一条录音记录，时间轴从上次结束的地方往后走，录音文件按顺序接在后面（不再分成新的一段）
     if (this.resume && this.resume.id) {
       const r = this.resume;
       this.segments = (r.segments || []).map(x => Object.assign({}, x));
       this.record = Object.assign({}, r, { segments: r.segments || [], highlights: r.highlights || [], confused: r.confused || [], glossary: r.glossary || {}, hasAudio: r.hasAudio || s.saveAudio, resumedAt: (r.resumedAt || []).concat(Date.now()), endedAt: 0 });
       Object.assign(this.glossary, r.glossary || {});
-      const prev = Math.max(r.duration || 0, ...this.segments.map(g => (g.t || 0) + 5), 0);
-      this.t0 = Date.now() - prev * 1000;
+      const prev = Math.max(r.duration || 0, ...this.segments.map(g => g.t || 0));
+      this.previousSamples = Math.round(prev * 16000);
       // 接在已有音频块的最大序号后面（不能按条数算：中间有一块没存上时，条数比序号小，会把最后一块覆盖掉）
       // 上次停的时候还没翻完的句子：翻译模式下重新排队，只录英文就直接算完成（以前一直卡在「翻译中」）
       for (const g of this.segments) if (g.status && g.status !== 'done' && g.status !== 'failed') { if (liveEnglishOnly()) g.status = 'done'; else { g.status = 'pending'; g.queuedAt = 0; this.tq.push(g); } }
-      try { this.audioIdx = (await DB.byIndex('audio', 'sessionId', r.id)).reduce((m, a) => Math.max(m, (a.idx || 0) + 1), 0); } catch (e) {}
+      // 读不到旧块时不能从 0 开始写，否则会覆盖开头的音频。
+      if (s.saveAudio) {
+        const chunks = await DB.byIndex('audio', 'sessionId', r.id);
+        this.audioIdx = chunks.reduce((m, a) => Math.max(m, (a.idx || 0) + 1), 0);
+        if (chunks.length) this.previousSamples = chunks.reduce((sum, a) => sum + a.blob.size / 2, 0);
+      }
     }
     this.transcriber = new LiveTranscriber({
       vocab: this.vocab,
@@ -442,6 +449,8 @@ class LiveSession {
       onGap: secs => this.markGap(secs),
     });
     const onChunk = (pcm, rms) => {
+      if (this.stopped) return;
+      this.newSamples += pcm.length;
       this.transcriber.sendAudio(pcm);
       this.onLevel && this.onLevel(rms);
       if (rms > 0.02) this.loudNoText = (this.loudNoText || 0) + 1;   // 明显有人在说话、却一直没出字的时长（每块 0.1 秒）
@@ -470,12 +479,21 @@ class LiveSession {
     };
     this.capture = new AudioCapture(onChunk, onLost);
     await this.capture.start();
+    try {
+      await DB.put('sessions', this.record);
+    } catch (e) {
+      this.stopped = true; this.capture.stop();
+      throw new Error('无法保存录音，请检查本机剩余空间后重试');
+    }
     this.transcriber.start();
     try { this.wake = await navigator.wakeLock?.request('screen'); } catch (e) { /* 不支持就算了 */ }
     // 切走再回来：屏幕常亮会被系统收回，音频也可能被暂停，回来时都补上（iPad 上最常见）
     // 切到后台 / 页面要关掉时：还有没存的转写（等着 1.5 秒后存的那次）就马上存，免得被系统挂起或关窗时丢掉最后几句
     this._flush = () => {
-      if (this.stopped || this.closed || !this.saveTimer) return;
+      if (this.stopped || this.closed) return;
+      const hasAudio = this.audioChunks.length > 0;
+      if (hasAudio) this.flushAudio();
+      if (!this.saveTimer && !hasAudio) return;
       clearTimeout(this.saveTimer); this.saveTimer = null;
       this.save().catch(() => {});   // 尽力而为；真存不进去，下一次定时存盘会照常提示
     };
@@ -490,10 +508,9 @@ class LiveSession {
     this.lastTextAt = Date.now(); this.loudNoText = 0; this.lastKickAt = 0;
     this.watchQuiet();
     this.watchSegments();
-    await DB.put('sessions', this.record);
     if (this.tq.length) this.pump();
   }
-  elapsed() { return Math.round((Date.now() - this.t0) / 1000); }
+  elapsed() { return Math.round(((this.previousSamples || 0) + (this.newSamples || 0)) / 16000); }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
      下课了忘了点停止、或者麦克风被系统静音，会一直录下去——两个半小时的空录音很常见。
      这里不自动停（自动停了万一只是老师在看视频就更糟），只到点提醒一次，人来决定。 */
@@ -781,9 +798,9 @@ class LiveSession {
   /* 已经收尾以后才翻完的句子：读库里最新的那条，只改这几句（不动标题、分段等后来改过的东西） */
   async patchSaved(batch) {
     try {
-      const rec = await DB.get('sessions', this.record.id); if (!rec) return;
-      for (const g of batch) { const x = (rec.segments || []).find(y => y.id === g.id); if (x) Object.assign(x, { en: g.en, zh: g.zh, raw: g.raw, important: g.important, by: g.by, status: g.status }); }
-      await DB.put('sessions', rec);
+      await DB.patch('sessions', this.record.id, rec => {
+        for (const g of batch) { const x = (rec.segments || []).find(y => y.id === g.id); if (x) Object.assign(x, { en: g.en, zh: g.zh, raw: g.raw, important: g.important, by: g.by, status: g.status }); }
+      });
     } catch (e) {}
   }
   async retry(segId) {
@@ -865,7 +882,7 @@ class LiveSession {
     clearTimeout(this.saveTimer); this.saveTimer = null;
     try { await this.save(); } catch (e) { this.saveError = e; }
     this.closed = true;   // 之后这个对象不再整条写库
-    try { AI.Costs.add('live', { sec: this.elapsed(), sessions: 1 }); } catch (e) {}
+    try { AI.Costs.add('live', { sec: Math.round(this.newSamples / 16000), sessions: 1 }); } catch (e) {}
     try { this.wake && this.wake.release(); } catch (e) {}
     return this.record;
   }

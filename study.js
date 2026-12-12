@@ -3055,6 +3055,7 @@ async function renderDesk(noteId) {
   const own = new Set(note.sourceFileIds || []);
   const files = sortFiles((await DB.byIndex('files', 'courseId', note.courseId)).filter(f => own.size ? own.has(f.id) : (f.status === 'ready' || isPdf(f))));
   const notes = (await DB.byIndex('notes', 'courseId', note.courseId)).sort((a, b) => b.createdAt - a.createdAt);
+  if (location.hash.slice(1) !== 'desk-' + noteId) return;
   const P = DeskPref.get();
   // 空白工作台（还没加课件）：左栏先空着，等你在下拉框里选一份再加进来
   let fileId = !own.size ? '' : note.deskFile && files.some(f => f.id === note.deskFile) ? note.deskFile : (note.sourceFileIds || []).find(id => files.some(f => f.id === id)) || (files[0] && files[0].id);
@@ -3303,9 +3304,12 @@ function liveFor(course) {
    隔了一天 / 一周的下一节课，新开一段。导入的文稿不接。
    以前不管隔多久都接在最近那段后面，几周的课挤成一条越来越长的录音，标题和日期还是第一周的。 */
 const RESUME_WITHIN = 3 * 3600 * 1000;
-function resumable(list) {
+async function resumable(list) {
   const r = list[list.length - 1];
   if (!r || r.imported || r.source === 'import') return null;
+  // 在其他设备上只有转写，或保存音频开关变了，单独开一段，避免文字时间轴和回放错位。
+  if (!!r.hasAudio !== !!Settings.load().saveAudio) return null;
+  if (r.hasAudio && !await DB.count('audio', 'sessionId', r.id)) return null;
   const lastStart = Math.max(r.startedAt || 0, ...(r.resumedAt || []));
   // endedAt 只在正常点了停止时才写；比最后一次开始还早，说明后来又接着录过、没正常收尾（刷新 / 闪退），不能信它
   const end = r.endedAt && r.endedAt >= lastStart ? r.endedAt : Math.max(lastStart, (r.startedAt || 0) + (r.duration || 0) * 1000);
@@ -3335,7 +3339,7 @@ function deskLive(note, course, el) {
     (async () => {
       const list = await noteSessions(note);
       const host = $('#dk-prev', el); if (!host) return;
-      const cont = resumable(list);
+      const cont = await resumable(list);
       const sm = $('#dk-startmode', el); if (sm) sm.textContent = cont ? '；会接着刚才那段继续录' : list.length ? '；这是新的一段，之前的都留着' : '';
       host.innerHTML = list.length ? `<div class="hint" style="margin:14px 0 6px">${list.length > 1 ? `这份笔记录过 ${list.length} 段（都还在）。` : '这份笔记录过音。'}${cont ? '最近那段刚录不久，再点开始会<b>接着它继续录</b>：' : '再点开始会<b>新开一段</b>，问 AI 和整理笔记时每一段都会读：'}</div>${list.slice().reverse().map((x, i) => `<a class="dk-prev-item" href="#session-${x.id}"><span class="grow">第 ${list.length - i} 段 · ${fmtTime(x.duration)} · ${(x.segments || []).length} 句</span><span class="hint">${fmtDate(x.startedAt)}</span></a>`).join('')}` : '';
     })();
@@ -3344,10 +3348,12 @@ function deskLive(note, course, el) {
       if ((Settings.load().liveEnglishOnly !== false) === false && (Settings.load().draftMode || 'free') === 'free') AI.prepareLocalTranslator();
       const btn = $('#dk-start', el); btn.disabled = true;
       // 刚录过（3 小时内）就接着那一段录，否则新开一段
-      const resume = resumable(await noteSessions(note));
-      const live = new LiveSession({ course, resume, onUpdate: segs => liveUI.update(segs), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
-      live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
+      let live;
       try {
+        const resume = await resumable(await noteSessions(note));
+        if (!btn.isConnected || State.live) { btn.disabled = false; return; }
+        live = new LiveSession({ course, resume, onUpdate: segs => liveUI.update(segs), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+        live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
         await live.start(); live.noteId = note.id; State.live = live;
         // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
         // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
@@ -3359,7 +3365,7 @@ function deskLive(note, course, el) {
         if (e.name === 'SysAudioError') toast(sysAudioHelp(e), 9000);
         else if (e.name === 'NotAllowedError' || /permission|denied/i.test(String(e.message || ''))) micHelp(() => $('#dk-start', el).click());
         else toast(e.name === 'NotFoundError' ? '没找到麦克风。检查麦克风有没有接好，或在「设置」里换一个麦克风。' : e.message, 6000);
-        try { live.capture && live.capture.stop(); } catch (x) {}
+        try { live?.capture?.stop(); } catch (x) {}
       }
     };
     return;
@@ -3527,10 +3533,12 @@ async function setNoteSessions(note, ids) {
 async function linkSession(note, sid) { return setNoteSessions(note, noteSessionIds(note).concat(sid)); }
 /* 删一段录音：音频、转写一起删，并从挂着它的笔记上摘掉（以前不摘，笔记一直以为自己「含课堂录音」） */
 async function deleteSession(id) {
+  if (State.live?.record?.id === id) { toast('正在录音，请先停止录音'); return false; }
   const s = await DB.get('sessions', id);
   await DB.delByIndex('audio', 'sessionId', id);
   await DB.del('sessions', id);
   await unlinkSessions(new Set([id]), s && s.courseId);
+  return true;
 }
 
 // 只移除明确删掉的录音。保留还在同步中的其他 id，以及用户刚写下的内容。
