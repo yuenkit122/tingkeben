@@ -2458,7 +2458,7 @@ function speechControls(prefix, compact = false) {
       <label for="${prefix}-terms">本节关键词 <small>选填</small></label>
       <input id="${prefix}-terms" type="text" maxlength="420" autocomplete="off" placeholder="如 IFRS, accrual basis">
     </div>
-    <div class="hint">关键词用逗号分隔，只提示本次识别。专有名词或数字较多时，可试试逐字听写。</div>
+    <div class="hint">关键词用逗号分隔，只用于本次。专有名词或数字多的课请选逐字听写：只有逐字听写会把关键词交给识别服务，整理听写只在翻译时参考。</div>
   </div>`;
 }
 function configureSpeech(session, prefix, root) {
@@ -2699,7 +2699,7 @@ function renderLiveRunning() {
       <button class="recbtn on" id="l-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div><div class="clock" id="l-clock">0:00</div><div class="row" style="gap:8px"><span class="pill" id="l-status">连接中…</span><div class="level"><i id="l-level"></i></div></div></div>
       <button class="btn small" id="l-focus" aria-pressed="false" title="隐藏导航，按 Esc 退出">专注字幕</button>
-      <div class="grow live-course" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.vocab.length ? ` · ${sess.vocab.length} 个关键词` : ''}</div></div>
+      <div class="grow live-course" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.mode === 'VERBATIM' && sess.vocab.length ? ` · ${Math.min(sess.vocab.length, 100)} 个关键词` : ''}</div></div>
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
       <button class="btn" id="l-confused" title="课后会用中文重新讲这一段">❓ 没听懂</button>
       <div class="row" style="gap:4px"><button class="btn small" id="l-minus" aria-label="字小一点">A−</button><button class="btn small" id="l-plus" aria-label="字大一点">A＋</button></div>
@@ -3096,7 +3096,7 @@ function renderSettings(cat = '') {
           <div class="field"><label for="m-live">实时转写模型</label><input id="m-live" type="text" list="dl-live" value="${esc(s.liveModel)}"></div>
           <div class="field"><label for="m-smart">扫描件识别模型</label><input id="m-smart" type="text" list="dl-gem" value="${esc(s.geminiSmartModel)}"></div>
           <div class="field"><label for="l-lang">老师说的语言</label><select id="l-lang">${['en-GB', 'en-US', 'en-IN', 'ms-MY', 'cmn-Hans-CN', 'yue-Hant-HK', 'auto'].map(c => `<option value="${c}" ${s.liveLanguage === c ? 'selected' : ''}>${langLabel(c)}</option>`).join('')}</select></div>
-          <div class="field"><label for="l-mode">转写方式</label><select id="l-mode"><option value="SMART" ${s.liveMode === 'SMART' ? 'selected' : ''}>整理版（去掉 um、uh，数字格式化）</option><option value="VERBATIM" ${s.liveMode === 'VERBATIM' ? 'selected' : ''}>逐字版</option></select></div>
+          <div class="field"><label for="l-mode">转写方式</label><select id="l-mode"><option value="SMART" ${s.liveMode === 'SMART' ? 'selected' : ''}>整理版（去掉 um、uh，数字格式化；识别时不用关键词）</option><option value="VERBATIM" ${s.liveMode === 'VERBATIM' ? 'selected' : ''}>逐字版（保留原话；识别时用关键词）</option></select></div>
         </div>
         <div class="two" style="margin-top:14px">
           <div class="field"><label for="d-mode">草稿翻译（老师说几个词就先出灰色中文）</label>
