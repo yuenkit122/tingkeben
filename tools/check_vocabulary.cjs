@@ -73,3 +73,11 @@ assert.ok(picked.every(t => !/\b(?:XX+|Dr Cr)\b/.test(t)), '术语里不该夹�
 for (const term of ['SOFP', 'Unearned Revenue', 'Accrued Expenses', 'Bank Overdraft', 'Retained Earnings', 'Trial Balance'])
   assert.ok(picked.includes(term), '未选中 ' + term + '：' + picked.join(' | '));
 console.log('OK 账页表头、占位符和月份不进词表，粘在一起的真术语保留');
+
+// 全大写、带斜杠的栏目缩写也不算；不是账页的课件里，Dr Lim（老师的名字）和带 Additional / Particulars 的真术语照常保留
+const upper = vocabulary(['DR Cash 500\nCR Sales 500\nDR Purchases RM 300\nCR Bank RM 300\nBal B/D 100. Bal C/D 200. Cash A/C. Bank A/C.']);
+for (const junk of ['A/C', 'B/D', 'C/D', 'DR', 'CR']) assert.ok(!upper.includes(junk), '不该选中 ' + junk + '：' + upper.join(' | '));
+assert.ok(vocabulary(['Dr Lim explains the model. Ask Dr Lim. Lecturer: Dr Lim']).includes('Dr Lim'));
+const legal = vocabulary(['The claimant must serve the Particulars of Claim. The Particulars of Claim are short. Additional Protocol I applies. The Additional Protocol was ratified.']);
+for (const term of ['Particulars of Claim', 'Additional Protocol']) assert.ok(legal.includes(term), '未选中 ' + term + '：' + legal.join(' | '));
+console.log('OK 大写栏目缩写不进词表，非账页课件里的人名和法律术语保留');

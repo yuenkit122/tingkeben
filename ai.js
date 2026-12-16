@@ -322,6 +322,7 @@ const AI = (() => {
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
     const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
     let lastErr = null;
+    const slowed = [];
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
     const tokens = estTokens(prompt), until = Date.now() + 20000;
@@ -331,7 +332,7 @@ const AI = (() => {
       if (!onlyDs && !canUse(p, tokens, s)) continue;
       if (Date.now() >= until) break;
       try {
-        const r = await translateWith(p, opts, prompt, until - Date.now());
+        const r = await translateWith(p, opts, prompt, until - Date.now(), !onlyDs);
         bump(p.id, tokens);
         strikes[p.id] = 0; slow[p.id] = 0;
         r.provider = p.label;
@@ -342,8 +343,11 @@ const AI = (() => {
         bump(p.id, tokens);
         if (onlyDs || e.invalidTranslation) throw e;
         cooldown[p.id] = Date.now() + rest(p, e);   // 歇多久见 rest()
+        if (e.status !== 429) slowed.push(p);
       }
     }
+    // 这一批没有一家翻成：多半是本机断网，不是哪一家特别慢。这次不算进「越歇越久」，都只歇 20 秒，网一恢复就能接上
+    for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
     // 免费额度都用完了
     if (!onlyDs && s.poolFallback === 'local' && localT) {
       const zh = {};
@@ -368,7 +372,7 @@ const AI = (() => {
 最后一行写 JSON，只列出改过英文或是重点的句子，没有就写空数组：{"items":[{"id":"s0","en_fixed":"修正后的英文","important":true}],"terms":[{"en":"","zh":""}]}`;
 
   /* 用某一家翻译。4 秒内没出第一个字就放弃，换下一家 */
-  async function translateWith(p, opts, prompt = translatePrompt(opts) + OUT_FORMAT, budget = 20000) {
+  async function translateWith(p, opts, prompt = translatePrompt(opts) + OUT_FORMAT, budget = 20000, canSwitch = true) {
     const { items, signal, onPartial } = opts;
     if (signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
     const s = Settings.load();
@@ -379,9 +383,10 @@ const AI = (() => {
     const onOuter = () => ctl.abort(); signal && signal.addEventListener('abort', onOuter);
     let firstTimer = setTimeout(() => ctl.abort(), 4000);
     const totalTimer = setTimeout(() => ctl.abort(), budget);
-    // 出了几个字就卡住不动：5 秒没有新内容就放弃这家、换下一家。以前要等满整批的 20 秒，然后直接算失败
+    // 出了几个字就卡住不动：5 秒没有新内容就放弃这家、换下一家。以前要等满整批的 20 秒，然后直接算失败。
+    // 没有下一家可换时（只用 DeepSeek）不提前放弃：网络抖一下流还会接上，放弃了这一批就直接算失败
     let stallTimer = null;
-    const alive = () => { clearTimeout(stallTimer); stallTimer = setTimeout(() => ctl.abort(), 5000); };
+    const alive = () => { if (!canSwitch) return; clearTimeout(stallTimer); stallTimer = setTimeout(() => ctl.abort(), 5000); };
     let res;
     try {
       if (p.kind === 'gemini') {

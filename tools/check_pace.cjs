@@ -203,7 +203,7 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     await t.advance(800);
     s.onFinalText('So the trial balance must agree.');   // 定稿先到：只翻一次完整的
     await settle(); await t.advance(3000);
-    assert.deepEqual(t.calls, [['So the trial balance must agree.']]);
+    assert.deepEqual(t.calls.map(c => [...c]), [['So the trial balance must agree.']]);   // 先复制：vm 里建的数组原型不同，node 的 deepEqual 会判不等
   }
   {
     const t = live(FAST), s = t.begin();
@@ -214,6 +214,74 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     await u.advance(800); assert.equal(v.segments.length, 1, '已经是一句话的结尾照常收');
   }
   console.log('OK 停顿时碎片不单独翻，定稿先到只翻一次，正常半句不受影响');
+
+  // 6b. 几个边角：出错后队列里剩下的自动接着翻、长限流后一次成功回到 3 秒、成句即算停顿、分号冒号不重翻
+  // 出错时队列里还有句子 → 取出来的那批标失败，过 1 秒剩下的自动接着翻
+  {
+    let boom = 0;
+    const t = live(BALANCED);
+    const s = t.begin({ onUpdate: () => { if (boom && !--boom) throw new Error('界面出错'); } });
+    for (let i = 0; i < 12; i++) s.onFinalText(`Sentence number ${i} here.`);
+    boom = 1;   // 12 句已同拍入队；下一次界面刷新（组批后标「翻译中」）抛错
+    await settle();
+    assert.equal(t.calls.length, 0); assert.equal(s.translating, false);
+    assert.equal(s.segments.map(g => g.status).join(), [...Array(8).fill('failed'), ...Array(4).fill('pending')].join());
+    await t.advance(900); assert.equal(t.calls.length, 0, '不到 1 秒不重启');
+    await t.advance(200); assert.deepEqual(t.calls.map(b => b.length), [4], '队列里剩下的 1 秒后自动翻');
+    assert.ok(s.segments.slice(8).every(g => g.status === 'done')); assert.equal(s.errors.length, 0);
+  }
+  // 限流把间隔顶到 48 秒后成功一次，直接回到 3 秒
+  {
+    let n = 0;
+    const t = live(FAST, o => { if (++n <= 4) throw Object.assign(new Error('limited'), { status: 429 }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; });
+    const s = t.begin();
+    s.onFinalText('First sentence here.'); await settle();
+    const gaps = [s.gap];
+    for (let i = 0; i < 3; i++) { await t.advance(s.gap); gaps.push(s.gap); }
+    assert.deepEqual(gaps, [6000, 12000, 24000, 48000]);
+    await t.advance(48000); assert.equal(s.gap, 3000, '歇过 48 秒，成功一次回到 3 秒'); assert.equal(s.segments[0].status, 'done');
+  }
+  // 草稿里的词都已成句（turn 还在、没有定稿）也算停顿：1.5 秒就发
+  {
+    const t = live(BALANCED), s = t.begin();
+    s.onDraft('Assets equal liabilities plus equity.');
+    await t.advance(800); assert.equal(s.segments.length, 1); assert.ok(s.turn, '没有定稿，turn 还在');
+    await t.advance(1400); assert.equal(t.calls.length, 0);
+    await t.advance(200); assert.deepEqual(t.calls.map(b => b.length), [1], '成句后 1.5 秒就发');
+  }
+  // 定稿只多了分号、冒号也不重翻
+  {
+    const t = live(FAST), s = t.begin();
+    s.onDraft('first we debit cash then we credit revenue');
+    s.cutSentences(true); await settle();
+    const id = s.segments[0].id;
+    s.onFinalText('First: we debit cash; then we credit revenue.');
+    await settle(); await t.advance(10);
+    assert.equal(t.calls.length, 1); assert.equal(s.segments.length, 1); assert.equal(s.segments[0].id, id);
+    assert.equal(s.segments[0].en, 'First: we debit cash; then we credit revenue.');
+  }
+  console.log('OK 出错后剩余句子 1 秒后续翻，48 秒限流后回到 3 秒，成句即算停顿，补分号冒号不重翻');
+
+  // 6c. 停止录音不空等：队列是空的马上收尾；限流等待中、还有半句草稿时也不会干等 20 秒
+  {
+    const t = live(FAST), s = t.begin();
+    let done = false;
+    s.finish().then(() => { done = true; }, e => { done = e; });
+    await settle(20);
+    assert.equal(done, true, '队列是空的：停止不用等');
+  }
+  {
+    const t = live(FAST, () => { throw Object.assign(new Error('limited'), { status: 429 }); }), s = t.begin();
+    s.onFinalText('First sentence here.'); await settle();
+    assert.ok(s.rateLimited);
+    s.onDraft('and then we look');
+    let done = false;
+    s.finish().then(() => { done = true; }, e => { done = e; });
+    await settle(20); await t.advance(700, 20);
+    assert.equal(done, true, '限流中停止：最多等一小会儿，不是 20 秒');
+    assert.equal(s.tq.length, 0); assert.equal(s.translating, false);
+  }
+  console.log('OK 停止录音时空队列立即收尾，限流加半句草稿也不空等');
 
   // 7. 用了一阵的连接断开后第一次重连只等 0.25 秒；10 秒发不出去算假死
   {
@@ -254,14 +322,14 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
   console.log('OK 用了一阵的连接断开后 0.25 秒重连，刚连上就断的照旧 1 秒起退避；10 秒发不出去判假死');
 
   /* ---------- ai.js：模型池的冷却和中途卡住 ---------- */
-  function pool(handler) {
+  function pool(handler, extra) {
     const c = clockwork(Date.UTC(2026, 11, 16, 2)), storage = new Map(), calls = [];
-    const settings = { translateProvider: 'pool', geminiKey: 'k', poolFallback: 'pause' };
+    const settings = { translateProvider: 'pool', geminiKey: 'k', poolFallback: 'pause', ...extra };
     const ctx = vm.createContext({
       AbortController, DOMException, TextDecoder, Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout,
       localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
       Settings: { load: () => settings },
-      fetch: async (url, o) => { const model = /models\/([^:]+):/.exec(url)[1]; calls.push(model); return handler(model, o, calls.length); },
+      fetch: async (url, o) => { const model = (/models\/([^:]+):/.exec(url) || [0, 'openai'])[1]; calls.push(model); return handler(model, o, calls.length, c); },
     });
     const AI = vm.runInContext(aiSrc + '\nAI', ctx);
     const cooling = id => AI.poolStatus().find(p => p.id === id).cooling;
@@ -333,7 +401,17 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     broken = true;
     await p.AI.translateBatch(ask()); await p.advance(21e3); assert.ok(!p.cooling('gemini'), '成功过一次，重新从 20 秒算');
   }
-  console.log('OK 慢或出错的服务冷却逐次加长，成功后清零');
+  {
+    // 本机断网：每一家都失败。这不是哪一家慢，不能越歇越久，否则网恢复了还要多等近一分钟
+    let offline = true;
+    const p = pool(() => { if (offline) throw new TypeError('Load failed'); return good(); });
+    await p.AI.translateBatch(ask()).catch(e => e); await p.advance(21e3);
+    await p.AI.translateBatch(ask()).catch(e => e); await p.advance(21e3);
+    assert.ok(!p.cooling('gemini'), '连着两轮全失败，每家仍只歇 20 秒');
+    offline = false;
+    const r = await p.AI.translateBatch(ask()); assert.equal(r.items[0].zh, '译文');
+  }
+  console.log('OK 慢或出错的服务冷却逐次加长，成功后清零；整批都失败（断网）时不加长');
 
   // 10. 出了几个字就卡住：5 秒没有新内容就换下一家，不用等满 20 秒
   {
@@ -353,5 +431,20 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     const r = await job;
     assert.equal(p.calls.length, 2); assert.equal(r.items[0].zh, '译文'); assert.ok(p.cooling('gemini'));
   }
-  console.log('OK 中途卡住 5 秒换下一家并翻完');
+  {
+    // 只用 DeepSeek 时没有下一家可换：中途停 6 秒不放弃，流接上以后照常翻完
+    const part = text => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);
+    const p = pool((model, o, n, c) => new Response(new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(part('<s0> 译'));
+        c.setTimeout(() => { try { ctrl.enqueue(part('文\n###\n{"items":[],"terms":[]}')); ctrl.close(); } catch (e) {} }, 6000);
+        o.signal.addEventListener('abort', () => { try { ctrl.error(new DOMException('aborted', 'AbortError')); } catch (e) {} });
+      },
+    })), { translateProvider: 'deepseek', deepseekKey: 'k' });
+    const job = p.AI.translateBatch(ask());
+    await settle(20); await p.advance(6100, 20);
+    const r = await job;
+    assert.equal(r.items[0].zh, '译文'); assert.equal(p.calls.length, 1);
+  }
+  console.log('OK 中途卡住 5 秒换下一家并翻完；只用 DeepSeek 时不提前放弃');
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -14,7 +14,7 @@ const TERMS = ['RM', 'SOCI', 'SOFP', 'XXX', 'XX', 'SOFI', 'Times Interest Earned
   'Statement of Comprehensive Income', 'Revenue', 'journal entries', 'Liabilities', 'Debit', 'Credit', 'ASSETS',
   'Pathways and Immersion', 'Current Liabilities', 'Current Assets', 'Financial Statements', 'Total Assets', 'equity',
   'Return on Assets', 'Return on Equity', 'Sales Return', 'Statement of Cash Flows', 'Dr Cr Dr Cr', 'Net Income',
-  'Gross Profit', 'Carriage Inwards', 'Purchase Return', 'Unearned Revenue', 'Provision for Doubtful Debts', 'Bank Overdraft'];
+  'Gross Profit', 'Carriage Inwards', 'Purchase Return', 'Unearned Revenue', "Shareholders' Equity", 'Provision for Doubtful Debts', 'Bank Overdraft'];
 const ECHO = TERMS.map(t => `'${t}'`).join(', ');
 
 const ctx = vm.createContext({ DB: {}, AI: {}, Settings: { load: () => ({ geminiKey: 'k', liveModel: 'm', liveLanguage: 'en-GB' }) }, setTimeout, clearTimeout, clearInterval });
@@ -44,7 +44,29 @@ assert.equal(clean(`Trillion.'RM','SOCI','SOFP' okay`), 'Trillion. okay');
 // 不带引号：十几个词表项一口气连着出现才算
 assert.equal(clean('RM, SOCI, SOFP, XXX, XX, SOFI, Times Interest Earned, EBIT, CPA, Trial Balance, Accounts Receivable, Accounts Payable and so the trial balance must agree.'), 'and so the trial balance must agree.');
 assert.equal(clean('Okay EBIT, RM, Debit, SOCI, equity, CPA, Revenue, SOFP, Credit, TIE, ROA, Balance Sheet, COGS so'), 'Okay so');
-console.log('OK 整串回声、引号变体、被改动的条目、逐步冒出的草稿、不带引号的长串');
+// 术语本身带撇号（复数所有格）：不能把引号配对打乱，留下半截
+assert.equal(clean(`Trillion. 'Retained Earnings', 'Shareholders' Equity', 'Statement of Financial Position', 'Balance Sheet' What is that mean?`), 'Trillion. What is that mean?');
+assert.equal(clean(`Trillion. "Retained Earnings", "Shareholders' Equity", "Statement of Financial Position", "Balance Sheet" What is that mean?`), 'Trillion. What is that mean?');
+// 被改了字母的条目排在最前面、整串带方括号：一起摘掉
+assert.equal(clean(`Trillion. 'RMs', 'SOCY', 'SOFP', 'XXX', 'XX' What is that mean?`), 'Trillion. What is that mean?');
+assert.equal(clean(`Trillion. ['RM', 'SOCI', 'SOFP', 'XXX'] What is that mean?`), 'Trillion. What is that mean?');
+// 回声后面紧跟以撇号开头的口语：是老师的话，留下
+assert.equal(clean(`'RM', 'SOCI', 'SOFP' 'kay so next slide we go.`), `'kay so next slide we go.`);
+assert.equal(clean(`'RM', 'SOCI', 'SOFP' 'cause that's how it works`), `'cause that's how it works`);
+// 留下来的话一个字符都不改：½、²、全角标点和数字保持原样
+assert.equal(clean(`Interest is 5½% on 10 m² … 'RM', 'SOCI', 'SOFP' okay.`), 'Interest is 5½% on 10 m² … okay.');
+assert.equal(clean(`老师说，利润是５％！‘RM’、‘SOCI’、‘SOFP’ 对吗？`), '老师说，利润是５％！ 对吗？');
+// 不带引号的长串：句号会打断，前一句结尾的术语不被一起吃掉
+{
+  const accounts = ['Cash', 'Accounts Receivable', 'Inventory', 'Prepaid Expenses', 'Equipment', 'Accumulated Depreciation', 'Accounts Payable',
+    'Unearned Revenue', 'Share Capital', 'Retained Earnings', 'Sales Revenue', 'Cost of Goods Sold', 'Trial Balance'];
+  const list = 'Cash, accounts receivable, inventory, prepaid expenses, equipment, accumulated depreciation, accounts payable, unearned revenue, share capital, retained earnings, sales revenue, cost of goods sold';
+  assert.equal(vocabEchoFilter(accounts)(`Look at the trial balance. ${list}. Those are the accounts.`), 'Look at the trial balance. Those are the accounts.');
+  // 只要中间有一个「and」、或者不满 12 个，就是老师在念科目，原样保留
+  const spoken = `Look at the trial balance. ${list.replace(', cost', ' and cost')}. Those are the accounts.`;
+  assert.equal(vocabEchoFilter(accounts)(spoken), spoken);
+}
+console.log('OK 整串回声、引号变体、被改动的条目、逐步冒出的草稿、不带引号的长串、带撇号的术语、原文不被改写');
 
 // 2. 老师正常讲课：连说几个术语、列举、带引号提到一个词，都原样保留
 for (const said of [
@@ -94,6 +116,23 @@ console.log('OK 正常讲课的术语、列举和单个引号词不受影响，�
     ['boundary'], ['final', 'So the trial balance must agree.'],
   ]);
   assert.equal(t.echoCut, 2);
+  // 回声一个词一个词冒出来：头一截还认不出来、已经显示了，认出来以后撤回，不能被收成一句话
+  const seen = [];
+  const grow = new LiveTranscriber({ vocab: TERMS, mode: 'VERBATIM', onInterim: x => seen.push(['draft', x]), onFinal: x => seen.push(['final', x]),
+    onBoundary: () => seen.push(['boundary']), onRetract: () => seen.push(['retract']) });
+  grow.deliver({ interimInputTranscription: { text: `'RM',` } });
+  grow.deliver({ interimInputTranscription: { text: `'RM', 'SOCI',` } });
+  grow.deliver({ interimInputTranscription: { text: `'RM', 'SOCI', 'SOFP', 'XXX'` } });
+  grow.deliver({ inputTranscription: { text: ECHO } });
+  grow.deliver({ interimInputTranscription: { text: `'RM', 'SO` } });      // 中间没有别的草稿，定稿直接到
+  grow.deliver({ inputTranscription: { text: ECHO } });
+  grow.deliver({ interimInputTranscription: { text: 'Okay so' } });       // 真话草稿之后来了一条纯回声定稿：草稿照常收好，不撤回
+  grow.deliver({ inputTranscription: { text: ECHO } });
+  assert.deepEqual(JSON.parse(JSON.stringify(seen)), [
+    ['draft', `'RM',`], ['retract'], ['boundary'],
+    ['draft', `'RM', 'SO`], ['retract'], ['boundary'],
+    ['draft', 'Okay so'], ['boundary'],
+  ]);
   const plain = new LiveTranscriber({ vocab: [], onFinal: x => got.push(x) });
   plain.deliver({ inputTranscription: { text: ECHO } });
   assert.equal(got.pop(), ECHO);

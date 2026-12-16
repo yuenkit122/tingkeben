@@ -228,10 +228,11 @@ function int16ToB64(int16) {
 }
 
 class LiveTranscriber {
-  constructor({ vocab, mode, onInterim, onFinal, onStatus, onError, onGap, onBoundary }) {
+  constructor({ vocab, mode, onInterim, onFinal, onStatus, onError, onGap, onBoundary, onRetract }) {
     this.mode = mode;
     this.onGap = onGap;
     this.onBoundary = onBoundary;
+    this.onRetract = onRetract;
     Object.assign(this, { vocab, onInterim, onFinal, onStatus, onError });
     this.ws = null; this.pending = null; this.queue = []; this.stopping = false; this.retries = 0; this.rotateTimer = null;
     // 发给模型的词表偶尔会被它原样念回来，收字时摘掉（见 vocabEchoFilter）。只针对这次真正发出去的那份词表
@@ -378,16 +379,24 @@ class LiveTranscriber {
   deliver(sc) {
     const draft = sc.interimInputTranscription?.text, final = sc.inputTranscription?.text;
     if (draft || final) this.quotaTold = false;
-    if (draft) { const text = this.unecho(draft, true); if (text) this.onInterim?.(text); }
+    if (draft) {
+      const text = this.unecho(draft, true);
+      if (text) { this.shownDraft = draft; this.onInterim?.(text); }
+      // 回声是一个词一个词冒出来的，头一两个词还认不出来、已经显示出去了：等认出整条都是回声，把刚才那一小截撤回
+      else if (this.shownDraft && draft.startsWith(this.shownDraft)) { this.shownDraft = ''; this.onRetract?.(); }
+    }
     if (final) {
+      const shown = this.shownDraft; this.shownDraft = '';
       const text = this.unecho(final);
       if (text !== final) {
         this.echoCut++;
         // 留个记号方便以后查：第几次、连接用了多久、原文多长（不打印内容，词表本身没有意义）
         try { console.warn(`[听课本] 摘掉一段识别词表回声（第 ${this.echoCut} 次，原文 ${final.length} 字，留下 ${text.length} 字）`); } catch (e) {}
       }
-      // 整句都是词表回声：这一段到此为止，已经显示的草稿照常收好，免得下一句接在它后面
-      if (text) this.onFinal?.(text); else this.onBoundary?.();
+      // 整句都是词表回声：这一段到此为止，已经显示的草稿照常收好，免得下一句接在它后面。
+      // 但那截草稿本身就是这串回声的开头时，撤回而不是收好
+      if (text) this.onFinal?.(text);
+      else { if (shown && final.startsWith(shown)) this.onRetract?.(); this.onBoundary?.(); }
     }
   }
   finishHandoff() {
@@ -505,7 +514,10 @@ function vocabEchoFilter(vocab) {
   });
   if (count < 2) return text => text;
   for (const list of byFirst.values()) list.sort((a, b) => b.words.length - a.words.length);
-  const between = new RegExp(`^[\\s,;:、，.${QUOTE}]*$`);
+  const between = new RegExp(`^[\\s,;:、，${QUOTE}]*$`);   // 不含句号：前一句结尾恰好是个术语时，不能被并进后面那一串
+  // 定稿末尾半截没收口的引号片段，只有它是某个词表项的开头才算回声（'kay、'cause 这种口语开头的真话要留下）
+  const flat = [...byFirst.values()].flatMap(list => list.map(c => c.words.join(' ')));
+  const isTermStart = frag => { const p = toWords(frag).join(' '); return !p || flat.some(t => t.startsWith(p)); };
   // 回声里被模型改了一两个字母的条目匹配不上词表：两段回声之间只夹着带引号的小片段时一起摘掉
   const quotedBits = new RegExp(`^[\\s,;、，]*(?:[${QUOTE}][^${QUOTE}]{1,60}[${QUOTE}][\\s,;、，.]*)*(?:[${QUOTE}][^${QUOTE}]{0,60})?$`);
   // draft：这是还在变的草稿。草稿里回声是一个词一个词冒出来的，贴着末尾的两个带引号词表项先不显示；
@@ -513,7 +525,11 @@ function vocabEchoFilter(vocab) {
   const quotedGap = new RegExp(`^[\\s,;、，.]*(?:[${QUOTE}][^${QUOTE}]{1,60}[${QUOTE}][\\s,;、，.]*)*$`);
   return (text, draft) => {
     if (typeof text !== 'string' || text.length < 8) return text;
-    const src = text.normalize('NFKC');
+    // 全角引号、逗号先归一化再找位置（at 记下每个位置对应原文哪里）；留下来的话从原文里切，一个字符都不改
+    let src = '', o = 0;
+    const at = [];
+    for (const ch of text) { const n = ch.normalize('NFKC'); for (let k = 0; k < n.length; k++) at.push(o); src += n; o += ch.length; }
+    at.push(text.length);
     const toks = [];
     let m; WORD.lastIndex = 0;
     while ((m = WORD.exec(src))) toks.push({ w: m[0].toLowerCase(), s: m.index, e: WORD.lastIndex });
@@ -528,7 +544,7 @@ function vocabEchoFilter(vocab) {
         let same = true;
         for (let k = 1; k < n && same; k++) same = toks[i + k].w === cand.words[k];
         // 词表项内部只能隔着空格，不能跨逗号、句号
-        for (let k = 1; k < n && same; k++) same = /^\s+$/.test(src.slice(toks[i + k - 1].e, toks[i + k].s));
+        for (let k = 1; k < n && same; k++) same = /^['’]?\s+$/.test(src.slice(toks[i + k - 1].e, toks[i + k].s));
         if (same) { hit = cand; break; }
       }
       if (!hit) { i++; continue; }
@@ -571,12 +587,20 @@ function vocabEchoFilter(vocab) {
       else merged.push(c);
     }
     for (const c of merged) {
-      if (!c.quoted) continue;
-      const tail = src.slice(c.e), lead = tail.match(new RegExp(`^[\\s,;、，]*(?:[${QUOTE}][^${QUOTE}]{1,60}[${QUOTE}][\\s,;、，]*)+`));
-      if (lead) c.e += lead[0].length;
-      // 草稿还在往外冒：末尾那个没收口的引号片段也不显示
-      const open = src.slice(c.e).match(new RegExp(`^[\\s,;、，]*[${QUOTE}][^${QUOTE}]{0,60}$`));
-      if (open) c.e = src.length;
+      if (c.quoted) {
+        // 收引号后面紧跟字母的不算（that's 里的撇号不是引号）
+        const tail = src.slice(c.e), lead = tail.match(new RegExp(`^[\\s,;、，]*(?:[${QUOTE}][^${QUOTE}]{1,60}[${QUOTE}](?![\\p{L}\\p{N}])[\\s,;、，]*)+`, 'u'));
+        if (lead) c.e += lead[0].length;
+        // 末尾那个没收口的引号片段也不显示：草稿还在往外冒时一律不显示，定稿里只有它是某个词表项的开头才摘
+        const open = src.slice(c.e).match(new RegExp(`^[\\s,;、，]*[${QUOTE}][^${QUOTE}]{0,60}$`));
+        if (open && (draft || isTermStart(open[0]))) c.e = src.length;
+        // 回声开头被模型改了一两个字母的条目排在第一个命中之前：同样是带引号的小片段，一起摘掉
+        const head = src.slice(0, c.s).match(new RegExp(`(?:^|[\\s,;、，(\\[])((?:[${QUOTE}][^${QUOTE}]{1,60}[${QUOTE}][\\s,;、，]*)+)$`));
+        if (head) c.s -= head[1].length;
+      }
+      // 整串被包在方括号、圆括号里的，括号一起去掉
+      while (c.s > 0 && (src[c.s - 1] === '[' || src[c.s - 1] === '(')) c.s--;
+      while (c.e < src.length && (src[c.e] === ']' || src[c.e] === ')')) c.e++;
     }
     // 把剩下的几段真话接起来：切口两边多出来的逗号、空格去掉；回声后面孤零零的句号只在前面没有句末标点时保留
     let out = '', pos = 0;
@@ -585,8 +609,8 @@ function vocabEchoFilter(vocab) {
       if (/^[.。]/.test(piece) && (!out || /[.!?。！？]$/.test(out))) piece = piece.replace(/^[.。]\s*/, '');
       if (piece) out += (out && !/^[.!?。！？]/.test(piece) ? ' ' : '') + piece;
     };
-    for (const c of merged) { join(src.slice(pos, c.s)); pos = c.e; }
-    join(src.slice(pos));
+    for (const c of merged) { if (c.s > pos) join(text.slice(at[pos], at[c.s])); pos = Math.max(pos, c.e); }
+    join(text.slice(at[pos]));
     return /[\p{L}\p{N}]/u.test(out) ? out.replace(/\s{2,}/g, ' ') : '';
   };
 }
@@ -686,6 +710,7 @@ class LiveSession {
     this.transcriber = new LiveTranscriber({
       vocab: this.vocab, mode: this.mode,
       onBoundary: () => this.flushBuffer(),
+      onRetract: () => this.dropTurn(),
       onInterim: t => this.onDraft(t),
       onFinal: t => this.onFinalText(t),
       onStatus: st => { this.connectionStatus = st; this.onStatus?.(st); },
@@ -1070,6 +1095,7 @@ class LiveSession {
   }
   async pump() {
     if (this.translating) { this.wakeBatch?.(); return; }
+    if (!this.tq.length) return;
     this.translating = true;
     // 界面回调之类的地方万一抛错，也要把「正在翻译」的标记放下来，否则后面整节课都不再翻译。
     // 已经取出来还没翻完的那批标成「没翻成」（界面上才有重试按钮），队列里还有句子就过一秒接着翻
@@ -1081,7 +1107,8 @@ class LiveSession {
       for (const g of this.flying || []) if (g.status === 'translating' || g.status === 'streaming') { g.zh = ''; g.status = 'failed'; g.error = '翻译中断了，可以点重试'; }
       this.inFlight = 0;
     } finally { this.translating = false; this.flying = null; }
-    if (crashed && this.tq.length && !this.closed) setTimeout(() => this.pump(), 1000);
+    // 循环退出到这里之间又有句子进了队列（那时「正在翻译」还没放下，对方的 pump 被挡了回去）：接着翻
+    if (this.tq.length && !this.closed) { if (crashed) setTimeout(() => this.pump(), 1000); else this.pump(); }
   }
   async pumpLoop() {
     // 让同一拍里一起定下来的几句先都进队列，再组批：一次定稿出三句时发一次请求，不拆成 1 句 + 2 句
@@ -1180,6 +1207,21 @@ class LiveSession {
       if (this.closed) await this.patchSaved(batch, originals);
       else { this.emit(); this.scheduleSave(); }
     }
+  }
+  /* 当前这一段草稿整条作废（识别服务念的是词表，不是老师的话）：草稿清掉，从它收出来的句子也撤回 */
+  dropTurn() {
+    clearTimeout(this.stableTimer); clearTimeout(this.segTimer); this.segTimer = null;
+    const turn = this.turn;
+    if (!turn) return;
+    this.turn = null;
+    const gone = this.segments.splice(turn.first);
+    if (gone.length) {
+      const old = new Set(gone);
+      this.tq = this.tq.filter(g => !old.has(g));
+      for (const g of gone) g.superseded = true;
+      this.emit(turn.first); this.scheduleSave();
+    }
+    this.showDraft();
   }
   /* 现在没有正在说的半句话（草稿里的词都已经定成句子）= 老师停顿了 */
   speakerPaused() { return !this.turn || splitWords(this.turn.text).length <= this.turn.committed; }
