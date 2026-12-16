@@ -47,3 +47,29 @@ const long = 'GDP. ' + 'the '.repeat(125000) + 'HR. ' + 'the '.repeat(125000) + 
 const sampled = vocabulary([long, long, 'IFRS']);
 for (const term of ['GDP','HR','ROI','IFRS']) assert.ok(sampled.includes(term), '缺少首中尾样本或短课件 ' + term);
 console.log('OK 大课件分段取样、其余短课件仍有名额');
+
+// 会计课件里的表头和占位符（12-16 主人课堂上被当成关键词发给识别服务的那些）不算术语；被表头粘住的真术语要留下
+const ledger = `
+[第3页]
+  Statement of Financial Position (SOFP) as at 30 June Year 1
+  Date Particulars Dr Cr Dr Cr
+  June Year 1 Cash XXX
+  October Year 1 Unearned Revenue Dr Cr XX
+  Accrued Expenses Cr XXX
+  Additional Information
+  Bank Overdraft and Retained Earnings are shown in the Trial Balance.
+[第4页]
+  Date Particulars Dr Cr Dr Cr
+  June Year 2 Unearned Revenue XXX
+  October Year 2 Accrued Expenses Dr Cr XX
+  Additional Information
+  The Bank Overdraft is a current liability. Retained Earnings go to equity.
+`;
+const picked = vocabulary([ledger], 40);
+const lower = picked.map(t => t.toLowerCase());
+for (const junk of ['XXX', 'XX', 'Dr Cr', 'Dr Cr Dr Cr', 'June Year', 'October Year', 'Date Particulars', 'Additional Information', 'Cash XXX'])
+  assert.ok(!lower.includes(junk.toLowerCase()), '不该选中 ' + junk + '：' + picked.join(' | '));
+assert.ok(picked.every(t => !/\b(?:XX+|Dr Cr)\b/.test(t)), '术语里不该夹着占位符或借贷表头：' + picked.join(' | '));
+for (const term of ['SOFP', 'Unearned Revenue', 'Accrued Expenses', 'Bank Overdraft', 'Retained Earnings', 'Trial Balance'])
+  assert.ok(picked.includes(term), '未选中 ' + term + '：' + picked.join(' | '));
+console.log('OK 账页表头、占位符和月份不进词表，粘在一起的真术语保留');
