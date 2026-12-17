@@ -251,7 +251,27 @@ const AI = (() => {
     { id: 'deepseek', label: 'DeepSeek（付费）', keyField: 'deepseekKey', modelField: 'deepseekModel', defModel: 'deepseek-flash', kind: 'openai', base: DEEPSEEK, rpm: 300, rpd: 1e9, tpm: 1e9, paid: true, extra: { thinking: { type: 'disabled' } }, note: '' },
   ];
   const USAGE_KEY = 'tingkeben.usage';
-  const recent = {}, recentTok = {}, cooldown = {};
+  const recent = {}, recentTok = {}, cooldown = {}, strikes = {}, slow = {};
+  /* 某一家出错后先歇多久。连着出错才越歇越久，成功一次就清零：
+     · 明说是每天的额度用完 → 6 小时
+     · 其他限流（429）→ 1 分钟、5 分钟、30 分钟、6 小时。Gemini 每分钟限流的报错里也带 quota 这个词，
+       以前一见 quota 就当成「今天用完」停 6 小时，三个 Gemini 模型一节课里各撞一次，免费翻译就只剩最慢的那条路
+     · 太慢或其他错误 → 20 秒、40 秒、80 秒、最多 2 分钟。以前固定 20 秒，这家一直慢的话每隔二十多秒就白等一次 4 秒 */
+  function rest(p, e) {
+    // 限流和「太慢 / 出错」分开数：一家先慢了两次、再碰上一次普通的每分钟限流，不该直接停半小时
+    if (e.status === 429) {
+      const n = strikes[p.id] = (strikes[p.id] || 0) + 1;
+      // 「每天」的标记常常只在原始报错里（Gemini 写在 quotaId：…PerDay…；Groq 写 tokens per day (TPD)），所以连原文一起看
+      const text = (e.message || '') + ' ' + (e.raw || '');
+      if (/per[ _-]?day|daily|\b[RT]PD\b/i.test(text)) return 6 * 3600e3;
+      // 对方明说多少秒后再试，就按它说的来（Gemini：retry in 36s；Groq：try again in 7.66s）
+      const asked = /(?:retry|try again) in (\d+(?:\.\d+)?)\s*s/i.exec(text);
+      if (n === 1 && asked && +asked[1] <= 120) return Math.ceil(+asked[1]) * 1000 + 1000;
+      return [60e3, 300e3, 1800e3][n - 1] || 6 * 3600e3;
+    }
+    const n = slow[p.id] = (slow[p.id] || 0) + 1;
+    return Math.min(20e3 * 2 ** (n - 1), 120e3);
+  }
   const estTokens = text => Math.ceil(text.length / 2.2) + 250; // 粗估：提示词 + 输出
   function usage() {
     let u = {}; try { u = JSON.parse(localStorage.getItem(USAGE_KEY) || '{}'); } catch (e) {}
@@ -302,6 +322,7 @@ const AI = (() => {
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
     const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
     let lastErr = null;
+    const slowed = [];
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
     const tokens = estTokens(prompt), until = Date.now() + 20000;
@@ -311,8 +332,9 @@ const AI = (() => {
       if (!onlyDs && !canUse(p, tokens, s)) continue;
       if (Date.now() >= until) break;
       try {
-        const r = await translateWith(p, opts, prompt, until - Date.now());
+        const r = await translateWith(p, opts, prompt, until - Date.now(), !onlyDs);
         bump(p.id, tokens);
+        strikes[p.id] = 0; slow[p.id] = 0;
         r.provider = p.label;
         return r;
       } catch (e) {
@@ -320,11 +342,12 @@ const AI = (() => {
         lastErr = e;
         bump(p.id, tokens);
         if (onlyDs || e.invalidTranslation) throw e;
-        // 额度用完：今天不再用这家；限流：歇 1 分钟；慢或其他错误：歇 20 秒
-        const perDay = /per day|daily|RPD|quota/i.test(e.message || '');
-        cooldown[p.id] = Date.now() + (e.status === 429 ? (perDay ? 6 * 3600e3 : 60e3) : 20e3);
+        cooldown[p.id] = Date.now() + rest(p, e);   // 歇多久见 rest()
+        if (e.status !== 429) slowed.push(p);
       }
     }
+    // 这一批没有一家翻成：多半是本机断网，不是哪一家特别慢。这次不算进「越歇越久」，都只歇 20 秒，网一恢复就能接上
+    for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
     // 免费额度都用完了
     if (!onlyDs && s.poolFallback === 'local' && localT) {
       const zh = {};
@@ -349,7 +372,7 @@ const AI = (() => {
 最后一行写 JSON，只列出改过英文或是重点的句子，没有就写空数组：{"items":[{"id":"s0","en_fixed":"修正后的英文","important":true}],"terms":[{"en":"","zh":""}]}`;
 
   /* 用某一家翻译。4 秒内没出第一个字就放弃，换下一家 */
-  async function translateWith(p, opts, prompt = translatePrompt(opts) + OUT_FORMAT, budget = 20000) {
+  async function translateWith(p, opts, prompt = translatePrompt(opts) + OUT_FORMAT, budget = 20000, canSwitch = true) {
     const { items, signal, onPartial } = opts;
     if (signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
     const s = Settings.load();
@@ -360,6 +383,10 @@ const AI = (() => {
     const onOuter = () => ctl.abort(); signal && signal.addEventListener('abort', onOuter);
     let firstTimer = setTimeout(() => ctl.abort(), 4000);
     const totalTimer = setTimeout(() => ctl.abort(), budget);
+    // 出了几个字就卡住不动：5 秒没有新内容就放弃这家、换下一家。以前要等满整批的 20 秒，然后直接算失败。
+    // 没有下一家可换时（只用 DeepSeek）不提前放弃：网络抖一下流还会接上，放弃了这一批就直接算失败
+    let stallTimer = null;
+    const alive = () => { if (!canSwitch) return; clearTimeout(stallTimer); stallTimer = setTimeout(() => ctl.abort(), 5000); };
     let res;
     try {
       if (p.kind === 'gemini') {
@@ -375,10 +402,15 @@ const AI = (() => {
           body: JSON.stringify(Object.assign({ model, messages: [{ role: 'user', content: prompt }], stream: true, temperature: 0.3, max_tokens: 1500 }, p.id === 'deepseek' ? { stream_options: { include_usage: true } } : {}, p.extra || {})),
         });
       }
-      if (!res.ok) throw new AIError(friendly(p.label, res.status, await res.text()), res.status);
+      if (!res.ok) {
+        const raw = await res.text(), err = new AIError(friendly(p.label, res.status, raw), res.status);
+        err.raw = raw.slice(0, 4000);   // 只给 rest() 判断是每分钟还是每天的限流，不显示给用户
+        throw err;
+      }
       let text = '', changed = false, truncated = false;
       await readTranslationStream(res, j => {
         if (j.usage && p.id === 'deepseek') recordDs(j.usage, 'translate');
+        if (!firstTimer) alive();   // 出字以后，只要还有数据在来就不算卡住
         const candidate = j.candidates?.[0], choice = j.choices?.[0];
         if (candidate?.finishReason === 'MAX_TOKENS' || choice?.finish_reason === 'length') truncated = true;
         const c = p.kind === 'gemini'
@@ -388,6 +420,7 @@ const AI = (() => {
         if (!text.includes('###')) changed = true;
         text += c;
         if (firstTimer && text.trim()) { clearTimeout(firstTimer); firstTimer = null; }
+        if (!firstTimer) alive();
       }, () => {
         if (changed && onPartial) onPartial(translationLines(text));
         changed = false;
@@ -399,7 +432,7 @@ const AI = (() => {
       if (e.name === 'AbortError' && !signal?.aborted) throw new AIError(`${p.label} 翻译超时，请稍后再试`, 0);
       throw e;
     } finally {
-      clearTimeout(firstTimer); clearTimeout(totalTimer);
+      clearTimeout(firstTimer); clearTimeout(totalTimer); clearTimeout(stallTimer);
       signal && signal.removeEventListener('abort', onOuter);
     }
   }

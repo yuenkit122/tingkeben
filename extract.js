@@ -246,8 +246,21 @@ const Extract = (() => {
     please details click download required true false show shows made being since refers related result
     either understanding better applied general involve involves improve further help author authors
     oxford mcgraw hill`.split(/\s+/));
+  // 账页表头：整条不要。只挡整条，Additional Paid-in Capital、Particulars of Claim 这类真术语照常保留
+  const HEADER = new Set(['additional', 'particulars', 'additional information', 'date particulars']);
   const BUSINESS_ACR = new Set(('AI HR HRM CRM ERP IT GDP GNP CPI VAT GST SST SME MNC B2B B2C C2C CSR ESG KPI SWOT PEST PESTEL PESTLE STP USP CEO CFO COO CMO IPO FDI WTO IMF GAAP IFRS IAS MFRS FIFO LIFO COGS EBIT EBITDA EPS ROA ROE ROI ROCE NPV IRR WACC CAPM DCF PV FV CVP BEP CLV CAC SEO SEM').split(' '));
   const BUSINESS_TERM = /\b(?:statement of (?:financial position|cash flows)|cost of goods sold|return on (?:investment|assets|equity)|net present value|time value of money|gross domestic product|accounts (?:receivable|payable)|balance sheet|income statement|cash flows?|working capital|retained earnings|double[ -]entry|break[ -]even(?: point)?|accounting equation|trial balance|journal entr(?:y|ies)|(?:owner|shareholder)s?['’]s? equity|opportunity costs?|economies of scale|(?:price |income )?elasticity of (?:supply|demand)|marginal (?:cost|benefit|revenue|utility)|supply chain(?: management)?|(?:competitive|comparative) advantage|human resources?(?: management)?|market (?:segmentation|share|research|equilibrium)|marketing mix|brand equity|target market|consumer behaviou?r|corporate social responsibility|debit|credit|equity|assets|liabilities|revenue|expenses|depreciation|amorti[zs]ation|inflation)\b/gi;
+
+  // 分录、T 形账、报表模板里的栏目缩写和占位符，以及 "30 June Year 1" 这类日期：都不是要听写的术语
+  const LEDGER = new Set('dr cr ac rm bal bd cd xx xxx xxxx'.split(' '));
+  const CALENDAR = new Set(`january february march april may june july august september october november december
+    jan feb mar apr jun jul aug sep sept oct nov dec monday tuesday wednesday thursday friday saturday sunday
+    year years month months day days date semester`.split(/\s+/));
+  function splitLedger(words) {
+    const parts = [[]];
+    for (const w of words) { if (LEDGER.has(w.toLowerCase())) parts.push([]); else parts[parts.length - 1].push(w); }
+    return parts.filter(p => p.length);
+  }
 
   // 录音启动时同步执行。大课件分散抽取开头、中间和结尾，短课件用不完的额度留给后面的文件。
   function sampleVocabulary(raw, limit) {
@@ -265,7 +278,7 @@ const Extract = (() => {
     const scores = new Map();
     let budget = 180000;
     const add = (term, priority, form = 0, key = term.toLowerCase()) => {
-      if (term.length > 40 || (term !== 'IT' && STOP.has(key))) return;
+      if (term.length > 40 || (term !== 'IT' && STOP.has(key)) || HEADER.has(key)) return;
       const hit = scores.get(key);
       if (!hit) scores.set(key, { term, priority, form, count: 1 });
       else {
@@ -282,12 +295,16 @@ const Extract = (() => {
         .replace(/[‐‑‒–]/g, '-').replace(/[ \t]+/g, ' ')
         .replace(/\b(?:[A-Z]\.){2,6}/g, s => s.replace(/\./g, ''));
       // 先找缩写和正文里的全称。即使只出现一次，gross domestic product (GDP) 也要留住两种说法。
+      // 同时出现 Dr 和 Cr 的才当成账页来处理。别的课件里 Dr Lim（老师的名字）、Cr Level（医学）要原样留着
+      const ledgerDoc = /\bDr\b/i.test(text) && /\bCr\b/i.test(text);
       const acr = /\b(?:[A-Z][&/][A-Z]|[A-Z]\d[A-Z]|[47]Ps|[A-Z]{2,6}s?)\b/g;
       let m;
       while ((m = acr.exec(text))) {
         const abbr = m[0], base = abbr.replace(/s$/, '');
         const bracketed = text[m.index - 1] === '(' && text[acr.lastIndex] === ')';
-        if (STOP.has(base.toLowerCase()) && !(base === 'IT' && bracketed)) continue;
+        // XX / XXX 是报表里的占位符；A/C、B/D、C/D 和账页上的 DR、CR 是栏目缩写，都不是术语
+        if ((STOP.has(base.toLowerCase()) && !(base === 'IT' && bracketed)) || /^X+$/.test(base)
+          || /^(?:A\/C|[BC]\/[DF])$/.test(base) || (ledgerDoc && !bracketed && /^[DC]R$/.test(base))) continue;
         const known = BUSINESS_ACR.has(base) || /[&/\d]/.test(base);
         // 不把大写标题里的每个短词都误当缩写。SME / SMEs 同占一个位置，见过单数就优先显示单数。
         if (!known && !bracketed && (/[A-Z]{2} $/.test(text.slice(Math.max(0, m.index - 3), m.index)) || /^ [A-Z]{2}/.test(text.slice(acr.lastIndex, acr.lastIndex + 3)))) continue;
@@ -312,7 +329,12 @@ const Extract = (() => {
         const words = m[0].split(' ');
         while (words.length && (words[0] === '&' || STOP.has(words[0].toLowerCase()))) words.shift();
         while (words.length && (words[words.length - 1] === '&' || STOP.has(words[words.length - 1].toLowerCase()))) words.pop();
-        if (words.length > 1 && !words.some(w => /^[A-Z]/.test(w) && STOP.has(w.toLowerCase()))) add(words.join(' '), 4, 2);
+        // 账页上的 Dr / Cr / Ac / Rm 和 XXX 占位符不是术语：在这些词处切开，"Cr Unearned Revenue" 只留 "Unearned Revenue"
+        for (const part of (ledgerDoc ? splitLedger(words) : [words.filter(w => !/^x+$/i.test(w))])) {
+          while (part.length && (part[0] === '&' || STOP.has(part[0].toLowerCase()))) part.shift();
+          while (part.length && (part[part.length - 1] === '&' || STOP.has(part[part.length - 1].toLowerCase()))) part.pop();
+          if (part.length > 1 && !part.every(w => CALENDAR.has(w.toLowerCase())) && !part.some(w => /^[A-Z]/.test(w) && STOP.has(w.toLowerCase()))) add(part.join(' '), 4, 2);
+        }
       }
       // 通用学科的长词至少出现三次。低优先级词的频率加分封顶，避免页脚挤走课堂术语。
       const word = /\b[A-Za-z]{3,}(?:-[A-Za-z]+)*\b/g;
