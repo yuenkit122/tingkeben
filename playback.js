@@ -1,0 +1,143 @@
+/* 课堂回放。只在首次播放或拖动时拼接 WAV，一个页面只持有一份音频。 */
+const SessionPlayer = (() => {
+  let dispose = null;
+  function close() {
+    dispose?.();
+    dispose = null;
+  }
+  function bind(s, caps, jumpTo) {
+    close();
+    const player = $('#player'), play = $('#p-play'), seek = $('#p-seek'), speed = $('#p-rate');
+    const clock = $('#p-time'), follow = $('#p-follow'), rows = $$('.cap', caps);
+    const posKey = 'tingkeben.play.' + s.id;
+    let audio, url, loading, closed = false, current = -1, savedAt = 0, stopAt = 0;
+    let following = true, seq = 0, rate = 1, resumeAt = 0;
+    const active = () => !closed && player.isConnected && location.hash === '#session-' + s.id;
+    try {
+      const saved = Number(localStorage.getItem(posKey));
+      if (saved > 5 && (!s.duration || saved < s.duration - 10)) resumeAt = saved;
+      rate = Number(localStorage.getItem('tingkeben.speed')) || 1;
+    } catch (e) {}
+    const rates = [1, 1.25, 1.5, 2, 0.75];
+    if (!rates.includes(rate)) rate = 1;
+    function persist() {
+      if (!audio || !audio.readyState) return;
+      savedAt = Date.now();
+      try { localStorage.setItem(posKey, String(audio.ended ? 0 : Math.floor(audio.currentTime))); } catch (e) {}
+    }
+    function playing(on) {
+      play.textContent = on ? '❚❚' : '▶';
+      play.setAttribute('aria-label', on ? '暂停' : '播放');
+    }
+    function setFollow(on) {
+      following = on;
+      follow.setAttribute('aria-pressed', String(on));
+      follow.textContent = on ? '跟随中' : '跟随';
+    }
+    follow.onclick = () => {
+      setFollow(!following);
+      if (following && current >= 0) rows[current]?.scrollIntoView({ block: 'center' });
+    };
+    caps.addEventListener('focusin', () => { if (caps.classList.contains('editing')) setFollow(false); });
+    const pauseFollow = () => { if (audio && !audio.paused) setFollow(false); };
+    $('#s-search').addEventListener('input', pauseFollow);
+    for (const type of ['wheel','touchmove']) caps.addEventListener(type, pauseFollow, { passive:true });
+    const background = () => { persist(); audio?.pause(); };
+    window.addEventListener('pagehide', background);
+    dispose = () => {
+      closed = true;
+      window.removeEventListener('pagehide', background);
+      if (!audio) return;
+      persist();
+      audio.ontimeupdate = audio.onpause = audio.onplay = audio.onloadedmetadata = audio.onended = null;
+      audio.pause(); audio.removeAttribute('src'); audio.load();
+      URL.revokeObjectURL(url);
+    };
+    function tick() {
+      if (!active()) return;
+      const t = audio.currentTime;
+      clock.textContent = fmtTime(t);
+      seek.value = Math.floor(t);
+      if (Date.now() - savedAt > 5000) persist();
+      if (stopAt && t >= stopAt) { stopAt = 0; audio.pause(); }
+      // 转写按时间排序。长录音不在每次 timeupdate 都重新扫描几千句。
+      let lo = 0, hi = s.segments.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (s.segments[mid].t - 1.5 <= t) lo = mid + 1; else hi = mid;
+      }
+      if (current === lo - 1) return;
+      rows[current]?.classList.remove('playing');
+      current = lo - 1;
+      const el = rows[current];
+      if (!el) return;
+      el.classList.add('playing');
+      if (following && !caps.classList.contains('editing')) el.scrollIntoView({block:'center'});
+    }
+    async function load() {
+      const wav = await sessionWav(s.id);
+      if (!active()) return null;
+      if (!wav) { toast('这段录音不在本机，可以先看转写'); return null; }
+      url = URL.createObjectURL(wav);
+      audio = new Audio(url);
+      audio.preload = 'auto';
+      audio.playbackRate = rate;
+      if (resumeAt) audio.currentTime = resumeAt;
+      audio.onloadedmetadata = () => {
+        if (Number.isFinite(audio.duration)) seek.max = Math.ceil(audio.duration);
+      };
+      audio.ontimeupdate = tick;
+      audio.onplay = () => playing(true);
+      audio.onpause = () => { persist(); playing(false); };
+      audio.onended = persist;
+      return audio;
+    }
+    async function control(action) {
+      const ticket = ++seq;
+      try {
+        if (!audio && !loading) {
+          player.setAttribute('aria-busy','true');
+          loading = load().finally(() => { player.removeAttribute('aria-busy'); loading = null; });
+        }
+        const a = audio || await loading;
+        if (!a || ticket !== seq || !active()) return;
+        stopAt = 0;
+        await action(a);
+      } catch (e) {
+        if (active() && e.name !== 'AbortError') toast('未能播放录音，请再点一次播放');
+      }
+    }
+    const playAt = (t, duration = 0) => control(a => {
+      const start = Math.max(0, t - 1.5);
+      a.currentTime = start;
+      stopAt = duration ? start + duration : 0;
+      return a.play();
+    });
+    player.hidden = false;
+    setFollow(true);
+    speed.textContent = rate + '×';
+    seek.value = resumeAt;
+    clock.textContent = fmtTime(resumeAt);
+    play.onclick = () => control(a => a.paused ? a.play() : a.pause());
+    $('#p-back').onclick = () => control(a => { a.currentTime = Math.max(0,a.currentTime-5); });
+    $('#p-fwd').onclick = () => control(a => { a.currentTime += 5; });
+    seek.oninput = () => { const t = Number(seek.value); control(a => { a.currentTime = t; }); };
+    speed.onclick = () => {
+      rate = rates[(rates.indexOf(rate)+1) % rates.length];
+      if (audio) audio.playbackRate = rate;
+      speed.textContent = rate + '×';
+      try { localStorage.setItem('tingkeben.speed',String(rate)); } catch (e) {}
+    };
+    for (const b of $$('[data-hl], [data-hl-play]')) b.onclick = () => {
+      const t = s.highlights[Number(b.dataset.hl ?? b.dataset.hlPlay)].t;
+      jumpTo(t); playAt(t, b.hasAttribute('data-hl') ? 8 : 30);
+    };
+    caps.addEventListener('click', e => {
+      const listen = e.target.closest('#s-listen');
+      if (caps.classList.contains('editing') || (!listen && (e.target.closest('button') || window.getSelection()?.isCollapsed === false))) return;
+      const row = e.target.closest('.cap');
+      if (row) playAt(s.segments[row.dataset.i].t);
+    });
+  }
+  return { bind, close };
+})();

@@ -99,7 +99,7 @@ function splitPages(text) {
    进度条：所有 AI 生成任务都登记在这里，页面里和左下角都能看到进度
    ====================================================================== */
 const Jobs = (() => {
-  const map = new Map(); let tray = null, timer = null;
+  const map = new Map(); let tray = null, timer = null, dirty = false;
   /* 进度的依据：AI 实际写出来的字数 ÷ 预计字数。预计字数用这台设备过去的实际字数校准，用得越多越准。
      没有字数的阶段（连接、识别）才按时间估。 */
   const KEY = 'tingkeben.jobhist';
@@ -124,7 +124,7 @@ const Jobs = (() => {
       },
       len(n) { if (n > j.len) j.moved = Date.now(); j.len = n; return api; },
       sub(t) { j.sub = t; return api; },
-      done() { learn(j); map.delete(id); paint(); return api; },
+      done() { learn(j); map.delete(id); if (!map.size) pause(); paint(); return api; },
       get: () => j,
     };
     return api;
@@ -158,32 +158,52 @@ const Jobs = (() => {
   // 原地改数字：整块重写的话进度条的过渡动画永远播不出来，只会一格一格跳
   function update(el, j) {
     const p = Math.round(cur(j) * 100), compact = el.classList.contains('compact');
-    $('.prog-bar i', el).style.width = p + '%';
-    $('.prog-ring .fg', el).setAttribute('stroke-dashoffset', 100 - p);
-    $('.prog-ring em', el).textContent = p;
-    $('.prog-ring', el).setAttribute('aria-valuenow', p);
-    $('.prog-top b', el).textContent = compact ? j.label : j.phaseLabel;
-    $('.prog-n', el).textContent = note(j);
-    const t = compact ? j.phaseLabel : j.sub, sub = $('.prog-sub', el); sub.textContent = t; sub.hidden = !t;
+    const ring = $('.prog-ring', el);
+    if (ring.getAttribute('aria-valuenow') !== String(p)) {
+      $('.prog-bar i', el).style.width = p + '%';
+      $('.fg', ring).setAttribute('stroke-dashoffset', 100 - p);
+      $('em', ring).textContent = p;
+      ring.setAttribute('aria-valuenow', p);
+    }
+    const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+    setText($('.prog-top b', el), compact ? j.label : j.phaseLabel);
+    setText($('.prog-n', el), note(j));
+    const t = compact ? j.phaseLabel : j.sub, sub = $('.prog-sub', el);
+    setText(sub, t);
+    if (sub.hidden !== !t) sub.hidden = !t;
   }
   /* 页面里的进度块：el 里放一个 [data-job-slot="id"]，这里会自动刷新 */
   function paint() {
-    $$('[data-job-slot]').forEach(el => {
+    if (document.hidden) { dirty = true; return; }
+    dirty = false;
+    const slots = $$('[data-job-slot]');
+    slots.forEach(el => {
       const id = el.dataset.jobSlot, now = el.firstElementChild;
-      if (!map.has(id)) el.innerHTML = '';
+      if (!map.has(id)) { if (now) el.innerHTML = ''; }
       else if (now && now.dataset.job === id) update(now, map.get(id));
       else el.innerHTML = html(id);
     });
     // 左下角任务托盘：当前页面没显示的任务放这里
-    const shown = new Set($$('[data-job-slot]').map(el => el.dataset.jobSlot));
+    const shown = new Set(slots.map(el => el.dataset.jobSlot));
     const rest = [...map.keys()].filter(id => !shown.has(id));
     if (!tray) { tray = document.createElement('div'); tray.className = 'job-tray'; document.body.appendChild(tray); }
-    tray.hidden = !rest.length;
+    if (tray.hidden !== !rest.length) tray.hidden = !rest.length;
     const have = [...tray.children].map(el => el.dataset.job);
     if (have.join('\n') === rest.join('\n')) [...tray.children].forEach(el => update(el, map.get(el.dataset.job)));
     else tray.innerHTML = rest.map(id => html(id, true)).join('');
   }
-  function loop() { if (timer) return; timer = setInterval(() => { paint(); if (!map.size) { clearInterval(timer); timer = null; } }, 400); paint(); }
+  // 只暂停隐藏页面的进度显示，不中断生成、录音或保存。
+  function pause() { clearInterval(timer); timer = null; }
+  function loop() {
+    if (timer || document.hidden) return;
+    timer = setInterval(paint, 500);
+    paint();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pause();
+    else if (map.size) loop();
+    else if (dirty) paint();
+  });
   const slot = id => `<div data-job-slot="${esc(id)}">${html(id)}</div>`;
   return { start, slot, has: id => map.has(id), get: id => map.get(id), paint };
 })();
@@ -2911,7 +2931,10 @@ const SelPop = (() => {
     try {
       const r = await AI.translateBatch({ items: [{ id: 's0', en: t.slice(0, 1500) }], context: [], glossary: {}, courseName: '', vocab: [], lean: true });
       const zh = (r.items[0] || {}).zh; if (zh) return zh;
-    } catch (e) {}
+    } catch (e) {
+      if (AI.translateProvider() === 'deepseek' || (Settings.load().draftMode || 'free') !== 'free') throw e;
+    }
+    if ((Settings.load().draftMode || 'free') !== 'free') throw new Error('这次没有返回译文');
     const local = await AI.translateDraft({ text: t.slice(0, 1500), context: [], glossary: {}, courseName: '' }).catch(() => '');
     if (local) return local;
     throw new Error('免费翻译暂时都用不了');
@@ -2987,8 +3010,23 @@ document.addEventListener('tkb-ask', async e => {
    ====================================================================== */
 const Deadlines = (() => {
   const KEY = 'tingkeben.deadlines';
-  const load = () => { try { return JSON.parse(localStorage.getItem(KEY) || '{"items":[]}'); } catch (e) { return { items: [] }; } };
-  const save = d => { try { localStorage.setItem(KEY, JSON.stringify(d)); } catch (e) {} };
+  function load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(KEY));
+      if (Array.isArray(d?.items)) return d;
+    } catch (e) {}
+    return { items: [] };
+  }
+  function save(d) {
+    try { localStorage.setItem(KEY, JSON.stringify(d)); return true; }
+    catch (e) { toast('未能保存截止日期，请检查浏览器存储空间'); return false; }
+  }
+  function mark(id, done) {
+    const d = load(), item = d.items.find(x => x.id === id);
+    if (!item) return false;
+    item.done = done;
+    return save(d);
+  }
   async function refresh(silent) {
     if (!Ext.version()) { if (!silent) toast('要先装「听课本助手」扩展，才能读 Moodle 的截止日期'); return false; }
     try {
@@ -2996,7 +3034,7 @@ const Deadlines = (() => {
       const d = load();
       const manual = d.items.filter(x => x.manual);
       const doneIds = new Set(d.items.filter(x => x.done).map(x => x.id));
-      d.items = [...manual, ...ev.map(e => ({ ...e, id: 'm' + e.id, done: doneIds.has('m' + e.id) }))]; d.at = Date.now(); save(d);
+      d.items = [...manual, ...ev.map(e => ({ ...e, id: 'm' + e.id, done: doneIds.has('m' + e.id) }))]; d.at = Date.now(); if (!save(d)) return false;
       if (!silent) toast(`更新了 ${ev.length} 个截止日期`);
       return true;
     } catch (e) {
@@ -3008,25 +3046,29 @@ const Deadlines = (() => {
   function left(t) {
     const h = (t - Date.now()) / 3600e3;
     if (h < 0) return '已过';
-    if (h < 24) return `还剩 ${Math.max(1, Math.round(h))} 小时`;
+    if (h < 1) return `还剩 ${Math.max(1, Math.ceil(h * 60))} 分钟`;
+    if (h < 24) return `还剩 ${Math.floor(h)} 小时`;
     return `还剩 ${Math.round(h / 24)} 天`;
   }
   function addModal(after) {
     modal(`<h2>添加截止日期</h2>
       <div class="field"><label for="dl-n">内容</label><input id="dl-n" type="text" placeholder="例如 Assignment 1 提交"></div>
-      <div class="field"><label for="dl-c">课程</label><select id="dl-c"><option value="">不选</option>${State.courses.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="dl-c">课程</label><select id="dl-c"><option value="">不选</option>${State.courses.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></div>
       <div class="field"><label for="dl-t">截止时间</label><input id="dl-t" type="datetime-local"></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="dl-go">添加</button></div>`, (box, close) => {
       $('#dl-go', box).onclick = () => {
         const name = $('#dl-n', box).value.trim(), t = new Date($('#dl-t', box).value).getTime();
         if (!name || !t) { toast('内容和时间都要填'); return; }
-        const d = load(); d.items.push({ id: DB.uid('d_'), name, course: $('#dl-c', box).value, due: t, manual: true }); save(d);
+        if (t <= Date.now()) { toast('请选择将来的截止时间'); return; }
+        const courseId = $('#dl-c', box).value;
+        const course = State.courses.find(c => c.id === courseId);
+        const d = load(); d.items.push({ id: DB.uid('d_'), name, courseId, course: course ? course.name : '', due: t, manual: true }); if (!save(d)) return;
         close(); after && after();
       };
     });
   }
   function remove(id) { const d = load(); d.items = d.items.filter(x => x.id !== id); save(d); }
-  return { load, refresh, upcoming, left, addModal, remove };
+  return { load, refresh, upcoming, left, addModal, remove, mark };
 })();
 
 /* ======================================================================
@@ -3051,6 +3093,7 @@ async function renderDesk(noteId) {
   const own = new Set(note.sourceFileIds || []);
   const files = sortFiles((await DB.byIndex('files', 'courseId', note.courseId)).filter(f => own.size ? own.has(f.id) : (f.status === 'ready' || isPdf(f))));
   const notes = (await DB.byIndex('notes', 'courseId', note.courseId)).sort((a, b) => b.createdAt - a.createdAt);
+  if (location.hash.slice(1) !== 'desk-' + noteId) return;
   const P = DeskPref.get();
   // 空白工作台（还没加课件）：左栏先空着，等你在下拉框里选一份再加进来
   let fileId = !own.size ? '' : note.deskFile && files.some(f => f.id === note.deskFile) ? note.deskFile : (note.sourceFileIds || []).find(id => files.some(f => f.id === id)) || (files[0] && files[0].id);
@@ -3077,7 +3120,7 @@ async function renderDesk(noteId) {
           <div class="dbody" id="dk-mid"></div>
         </section>
         <section class="dcol" data-col="right">
-          <div class="dhead tabs" id="dk-rtabs"><button data-r="chat">问 AI</button><button data-r="live">${Settings.load().liveEnglishOnly !== false ? '录音转写' : '实时翻译'}</button><span class="grow"></span><button class="dk-min" id="dk-rmin" title="收成一个圆按钮" aria-label="把 AI 栏收起来">—</button></div>
+          <div class="dhead tabs" id="dk-rtabs"><button data-r="chat">问 AI</button><button data-r="live">录音 / 同传</button><span class="grow"></span><button class="dk-min" id="dk-rmin" title="收成一个圆按钮" aria-label="把 AI 栏收起来">—</button></div>
           <div class="dbody" id="dk-right"></div>
         </section>
       </div>
@@ -3108,7 +3151,7 @@ async function renderDesk(noteId) {
     const p = DeskPref.get();
     $$('.dk-gut', cols).forEach(g => g.remove());
     cols.classList.toggle('stacked', stacked());
-    const rcol = $('.dcol[data-col=right]', cols);
+    const rcol = $('.dcol[data-col=right]', cols), wasHidden = rcol.hidden;
     if (stacked()) {
       $$('.dcol', cols).forEach(c => { c.hidden = c.dataset.col === 'right' ? true : false; });
       cols.style.gridTemplateColumns = '1fr';
@@ -3142,6 +3185,11 @@ async function renderDesk(noteId) {
         c.classList.remove('dk-enter'); void c.offsetWidth; c.classList.add('dk-enter');
         setTimeout(() => c.classList.remove('dk-enter'), 340);
       }
+    }
+    if (wasHidden !== rcol.hidden) {
+      const caps = $('#captions', rcol);
+      if (!rcol.hidden && caps?._live) liveUI.queue(caps);
+      $('#l-clock', rcol)?._syncClock?.();
     }
     prevVis = nowVis;
   };
@@ -3299,15 +3347,29 @@ function liveFor(course) {
    隔了一天 / 一周的下一节课，新开一段。导入的文稿不接。
    以前不管隔多久都接在最近那段后面，几周的课挤成一条越来越长的录音，标题和日期还是第一周的。 */
 const RESUME_WITHIN = 3 * 3600 * 1000;
-function resumable(list) {
+async function resumable(list) {
   const r = list[list.length - 1];
   if (!r || r.imported || r.source === 'import') return null;
+  // 在其他设备上只有转写，或保存音频开关变了，单独开一段，避免文字时间轴和回放错位。
+  if (!!r.hasAudio !== !!Settings.load().saveAudio) return null;
+  if (r.hasAudio && !await DB.count('audio', 'sessionId', r.id)) return null;
   const lastStart = Math.max(r.startedAt || 0, ...(r.resumedAt || []));
   // endedAt 只在正常点了停止时才写；比最后一次开始还早，说明后来又接着录过、没正常收尾（刷新 / 闪退），不能信它
   const end = r.endedAt && r.endedAt >= lastStart ? r.endedAt : Math.max(lastStart, (r.startedAt || 0) + (r.duration || 0) * 1000);
   return Date.now() - end < RESUME_WITHIN ? r : null;
 }
 /* 工作台右栏：实时转写翻译（和「课堂录音」页共用 liveUI） */
+// 画板和撤销栈一直持有 note.board.world。绑定录音不能用读库快照替换画板、正文或问答。
+async function linkDeskRecording(note, sid, ownerId = note.id) {
+  const fresh = await DB.get('notes', ownerId);
+  if (!fresh) throw Error('笔记已移除，无法关联录音');
+  await linkSession(fresh, sid);
+  if (note.id === ownerId) {
+    note.sessionId = fresh.sessionId;
+    note.sessionIds = fresh.sessionIds;
+  }
+  return fresh;
+}
 function deskLive(note, course, el) {
   const s = Settings.load();
   const sess = State.live;
@@ -3319,66 +3381,80 @@ function deskLive(note, course, el) {
     el.innerHTML = `
       <div class="dk-rec">
         <button class="recbtn" id="dk-start" aria-label="开始录音"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg></button>
-        <div><strong>开始录音</strong><div class="hint">${enOnly ? '只转写英文（不翻中文），录完用来整理笔记' : '实时转写英文 + 中文字幕'}<span id="dk-startmode"></span></div></div>
+        <div><strong>开始录音</strong><div class="hint">${enOnly ? '录完后可以用原文整理笔记' : '实时转写英文 + 中文字幕'}<span id="dk-startmode"></span></div></div>
       </div>
-      <label class="switch small" style="margin-top:10px"><input type="checkbox" id="dk-enonly" ${enOnly ? 'checked' : ''}>只录英文，不翻中文（省额度，笔记照样能整理）</label>
+      ${interpretationSetup('dk')}
+      ${speechControls('dk', true)}
       ${audioSourcePickerHTML('dk-asrc')}
       ${!s.geminiKey ? '<div class="banner"><div class="grow">还没填 Gemini API key</div><a class="btn small primary" href="#settings~ai">去设置</a></div>' : ''}
       <div class="hint" style="margin-top:10px">开始录音后，这里会出现「★ 重点」和「❓ 没听懂」两个按钮。老师讲到关键处点一下，课后会单独列出来。</div>
       <div id="dk-prev" class="dk-prev"></div>`;
-    $('#dk-enonly', el).onchange = e => { Settings.save({ liveEnglishOnly: e.target.checked }); deskLive(note, course, el); };
-    bindAudioSourcePicker(el, 'dk-asrc', () => deskLive(note, course, el));
+    const redraw = () => {
+      const mode = $('#dk-speech',el).value, terms = $('#dk-terms',el).value;
+      deskLive(note,course,el);
+      if ($('#dk-speech',el)) { $('#dk-speech',el).value = mode; $('#dk-terms',el).value = terms; }
+    };
+    bindInterpretation(el,'dk',redraw);
+    bindAudioSourcePicker(el,'dk-asrc',redraw);
     (async () => {
       const list = await noteSessions(note);
       const host = $('#dk-prev', el); if (!host) return;
-      const cont = resumable(list);
+      const cont = await resumable(list);
       const sm = $('#dk-startmode', el); if (sm) sm.textContent = cont ? '；会接着刚才那段继续录' : list.length ? '；这是新的一段，之前的都留着' : '';
       host.innerHTML = list.length ? `<div class="hint" style="margin:14px 0 6px">${list.length > 1 ? `这份笔记录过 ${list.length} 段（都还在）。` : '这份笔记录过音。'}${cont ? '最近那段刚录不久，再点开始会<b>接着它继续录</b>：' : '再点开始会<b>新开一段</b>，问 AI 和整理笔记时每一段都会读：'}</div>${list.slice().reverse().map((x, i) => `<a class="dk-prev-item" href="#session-${x.id}"><span class="grow">第 ${list.length - i} 段 · ${fmtTime(x.duration)} · ${(x.segments || []).length} 句</span><span class="hint">${fmtDate(x.startedAt)}</span></a>`).join('')}` : '';
     })();
-    $('#dk-start', el).onclick = async () => {
-      if (needsMic() && await micState() === 'denied') { micHelp(() => $('#dk-start', el).click()); return; }
-      if ((Settings.load().liveEnglishOnly !== false) === false && (Settings.load().draftMode || 'free') === 'free') AI.prepareLocalTranslator();
-      const btn = $('#dk-start', el); btn.disabled = true;
+    const btn = $('#dk-start',el);
+    bindRecordingStart(btn,async () => {
       // 刚录过（3 小时内）就接着那一段录，否则新开一段
-      const resume = resumable(await noteSessions(note));
-      const live = new LiveSession({ course, resume, onUpdate: segs => liveUI.update(segs), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+      const resume = await resumable(await noteSessions(note));
+      if (!btn.isConnected) return;
+      const live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+      configureSpeech(live,'dk',el);
       live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
-      try {
-        await live.start(); live.noteId = note.id; State.live = live;
-        // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
-        // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
-        try { const fresh = await DB.get('notes', note.id) || note; await linkSession(fresh, live.record.id); Object.assign(note, fresh); } catch (e) {}
-        renderSide(); deskLive(note, course, el);
-      }
-      catch (e) {
-        btn.disabled = false;
-        if (e.name === 'SysAudioError') toast(sysAudioHelp(e), 9000);
-        else if (e.name === 'NotAllowedError' || /permission|denied/i.test(String(e.message || ''))) micHelp(() => $('#dk-start', el).click());
-        else toast(e.name === 'NotFoundError' ? '没找到麦克风。检查麦克风有没有接好，或在「设置」里换一个麦克风。' : e.message, 6000);
-        try { live.capture && live.capture.stop(); } catch (x) {}
-      }
-    };
+      try { await live.start(); }
+      catch (e) { live.capture?.stop(); throw e; }
+      live.noteId = note.id;
+      State.live = live;
+      // 一开始录就把这段录音挂到笔记上。以前要等点「停止」才挂：上课中途 iPad 把页面刷新 / 闪退，
+      // 已经录下的那半节课就成了没人认领的录音，回来问 AI、整理笔记都找不到它，再点开始还会另起一段。
+      try { await linkDeskRecording(note, live.record.id); } catch (e) { toast('录音已开始，暂时未能关联笔记，停止时会重试'); }
+      renderSide();
+      if (btn.isConnected) deskLive(note,course,el);
+      else toast('录音已开始，可从「课堂录音」查看和停止。');
+    });
     return;
   }
-  liveUI.els = new Map(); liveUI.follow = true;
   el.innerHTML = `
     <div class="dk-live-top">
       <button class="recbtn on small" id="dk-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div class="clock" id="l-clock">0:00</div><span class="pill" id="l-status">实时转写中</span><div class="level"><i id="l-level"></i></div>
       <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="课后会用中文重新讲这一段">❓ 没听懂</button>
     </div>
+    ${interpretationBar(sess)}
+    <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
     <div class="banner" id="l-err" hidden></div>
     <div class="captions dk-caps" id="captions"></div>
     <div class="interim" id="interim"></div>
     <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>`;
   const box = $('#captions', el);
   box.style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px'); $('#interim', el).style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px');
-  box.addEventListener('scroll', () => { liveUI.follow = box.scrollTop + box.clientHeight > box.scrollHeight - 40; $('#l-jump', el).hidden = liveUI.follow; });
-  $('#l-jump', el).onclick = () => { liveUI.follow = true; box.scrollTop = box.scrollHeight; $('#l-jump', el).hidden = true; };
   $('#dk-mark', el).onclick = () => toast('已标记 ' + fmtTime(sess.mark()));
   $('#dk-cf', el).onclick = () => toast('记下了 ' + fmtTime(sess.confused()) + '，课后用中文重讲');
-  liveUI.update(sess.segments);
-  const tick = setInterval(() => { const c = $('#l-clock', el); if (!c || !State.live) { clearInterval(tick); return; } c.textContent = fmtTime(sess.elapsed()); }, 500);
+  liveUI.attach(box, sess);
+  liveUI.status(sess.connectionStatus || 'connecting');
+  const clock = $('#l-clock', el);
+  let tick;
+  clock._syncClock = () => {
+    if (!clock.isConnected || State.live !== sess || document.hidden || clock.closest('[hidden]')) {
+      clearInterval(tick); tick = null;
+      return;
+    }
+    const time = fmtTime(sess.elapsed());
+    if (clock.textContent !== time) clock.textContent = time;
+    liveUI.signal(sess);
+    if (!tick) tick = setInterval(clock._syncClock, 1000);
+  };
+  clock._syncClock();
   $('#dk-stop', el).onclick = async () => {
     const b = $('#dk-stop', el); b.disabled = true; $('#l-status', el).textContent = '正在收尾…';
     let rec = sess.record;
@@ -3388,15 +3464,22 @@ function deskLive(note, course, el) {
     if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住录音挂到笔记上
     renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
-    // 挂到开录时那份笔记上（开始时已经挂过，这里兜底）；中途切到别的笔记再点停止，不会挂错地方
-    const owner = sess.noteId && sess.noteId !== note.id ? await DB.get('notes', sess.noteId) : null;
-    if (owner) await linkSession(owner, rec.id);
-    const fresh = await DB.get('notes', note.id) || note;
-    if (!owner) { await linkSession(fresh, rec.id); Object.assign(note, fresh); }
-    const total = (await noteSessions(owner || fresh)).length;
-    el.innerHTML = `<div class="empty"><strong>录好了 · ${fmtTime(rec.duration)} · ${rec.segments.length} 句</strong>${owner ? `这段录音记在「${esc(owner.title)}」上（开始录的时候在那份笔记里）。` : total > 1 ? `这份笔记现在有 ${total} 段录音，问 AI、整理笔记时会一起用上。` : '下一步：把老师讲的和你的手写一起整理进笔记。'}<div class="row" style="justify-content:center;margin-top:12px"><a class="btn" href="#session-${rec.id}">看转写回放</a><button class="btn" id="dk-again">继续录</button><button class="btn primary" id="dk-recap">${ICON.spark}手写笔记 + 课堂录音优化笔记</button></div></div>`;
+    // 停止时可能已切换笔记。原笔记已删或绑定失败，仍给出回放入口，不转挂当前笔记。
+    let owner;
+    try { owner = await linkDeskRecording(note, rec.id, sess.noteId || note.id); }
+    catch (e) { toast('录音已停止，没能确认原笔记的录音关联，可从课程录音里查看', 6000); }
+    if (!el.isConnected || State.live || !$('#dk-stop', el)) return; // 收尾期间已切到问 AI 等其他界面
+    const replay = `<a class="btn" href="#session-${esc(rec.id)}">看转写回放</a>`;
+    if (!owner) {
+      el.innerHTML = `<div class="empty"><strong>录音已停止</strong>原笔记已移除或关联失败，可直接查看这段录音。<div style="margin-top:12px">${replay}</div></div>`;
+      return;
+    }
+    const switched = owner.id !== note.id, total = noteSessionIds(owner).length;
+    const hint = switched ? `这段录音记在「${esc(owner.title)}」上（开始录的时候在那份笔记里）。` : total > 1 ? `这份笔记已关联 ${total} 段录音。` : '下一步：把老师讲的和你的手写一起整理进笔记。';
+    const action = switched ? `<a class="btn primary" href="#desk-${esc(owner.id)}">回到原笔记</a>` : `<button class="btn primary" id="dk-recap">${ICON.spark}手写笔记 + 课堂录音优化笔记</button>`;
+    el.innerHTML = `<div class="empty"><strong>录好了 · ${fmtTime(rec.duration)} · ${rec.segments.length} 句</strong>${hint}<div class="row" style="justify-content:center;margin-top:12px">${replay}<button class="btn" id="dk-again">${switched ? '录当前笔记' : '继续录'}</button>${action}</div></div>`;
     $('#dk-again', el).onclick = () => deskLive(note, course, el);
-    $('#dk-recap', el).onclick = () => enhanceNote(note, course, () => renderDesk(note.id));
+    if (!switched) $('#dk-recap', el).onclick = () => enhanceNote(note, course, () => renderDesk(note.id));
   };
 }
 
@@ -3405,16 +3488,19 @@ function deskLive(note, course, el) {
    ====================================================================== */
 async function renderAsk(courseId) {
   const courses = State.courses;
-  if (!courses.length) { view.innerHTML = '<div class="empty"><strong>还没有课程</strong>先从 Moodle 同步课程，AI 才有材料可以参考。</div>'; return; }
+  if (!courses.length) { view.innerHTML = '<div class="empty"><strong>还没有课程</strong><a class="btn" href="#home">去创建或同步课程</a></div>'; return; }
+  const here = location.hash;
   const course = await DB.get('courses', courseId || localStorage.getItem('tingkeben.askCourse') || courses[0].id) || await DB.get('courses', courses[0].id);
+  if (here !== location.hash) return;
   try { localStorage.setItem('tingkeben.askCourse', course.id); } catch (e) {}
   view.innerHTML = `
     <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课所有笔记的重点、截止日期和学习进度</div></div>
       <div class="row">
-        <select id="ak-c" style="width:auto">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
+        <select id="ak-c" aria-label="选择提问课程">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
     <div class="card ask-card" id="ak-chat"></div>`;
   $('#ak-c').onchange = e => { Nav.replace('ask-' + e.target.value); };
   const notes = (await DB.byIndex('notes', 'courseId', course.id)).sort((a, b) => a.createdAt - b.createdAt);
+  if (here !== location.hash || !$('#ak-chat')) return;
   Chat.mount($('#ak-chat'), {
     course,
     scope: `「${esc(course.name)}」所有笔记和知识点掌握情况 + 截止日期（不读课件原文；问具体某一讲，去那份笔记里问更准）`,
@@ -3459,7 +3545,7 @@ async function mockExamModal(course) {
   const wOf = id => (cfg.weights || {})[id] ?? 1;
   const minW = Math.min(...notes.map(n => weeks[n.id] || 99)), maxW = Math.max(...notes.map(n => weeks[n.id] || 0));
   const draftKey = 'paper:exam:' + course.id, draft = await Learn.paperDraft(draftKey);
-  const examOpts = meta => ({ title: '模拟考试', meta, draftKey, onWrong: q => Learn.wrongHit(q.noteId, q.qi, false), onRight: q => Learn.wrongHit(q.noteId, q.qi, true) });
+  const examOpts = meta => ({ title: '模拟考试', meta, draftKey });
   modal(`<h2>模拟考试 · 按权重组卷</h2>
     ${draft ? `<div class="card pad row" style="margin-bottom:10px"><span class="grow">上次的卷子做到一半：已答 ${draft.ans.filter(a => a !== null).length} / ${draft.qs.length}${draft.left != null ? `，还剩 ${fmtTime(draft.left / 1000)}` : ''}</span><button class="btn primary" id="me-resume">接着做</button></div>` : ''}
     <p class="hint" style="margin:0">真考试里各 topic 占分不一样。给每份笔记填一个权重（1 = 正常，2 = 考得多，0 = 不考），题目按权重分，不是平均抽。</p>
@@ -3506,7 +3592,7 @@ async function noteSessions(note) {
 }
 /* 笔记和录音的关联只从这两个函数写：sessionIds 是全部，sessionId（老字段）= 时间最晚的一段。
    以前有 5 处各写各的，有的只写 sessionId：再挂下一段时，前一段就从笔记上掉了。 */
-async function setNoteSessions(note, ids) {
+async function setNoteSessions(note, ids, { creating = false, generating = false, append = false } = {}) {
   const uniq = [...new Set(ids.filter(Boolean))];
   const found = await Promise.all(uniq.map(id => DB.get('sessions', id).catch(() => null)));
   const list = found.filter(Boolean).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
@@ -3514,17 +3600,47 @@ async function setNoteSessions(note, ids) {
   const pending = uniq.filter((id, i) => !found[i]);
   note.sessionIds = pending.concat(list.map(x => x.id));
   note.sessionId = list.length ? list[list.length - 1].id : pending[pending.length - 1] || '';
-  await DB.put('notes', note);
+  if (creating) await DB.put('notes', note);
+  else {
+    const saved = await DB.patch('notes',note.id,cur => {
+      if (generating) {
+        if (cur.markdown) pinAiFiles(cur);
+        for (const key of ['title','sourceFileIds','style','extra','status','error']) cur[key] = note[key];
+      }
+      // 录音在后台结束时，别用之前打开的整份笔记覆盖后来写的内容。
+      cur.sessionIds = append ? [...new Set([...noteSessionIds(cur), ...note.sessionIds])] : note.sessionIds;
+      cur.sessionId = note.sessionId;
+    });
+    if (!saved) throw Error('笔记已移除，无法关联录音');
+    note.sessionIds = saved.sessionIds;
+  }
   return note;
 }
-async function linkSession(note, sid) { return setNoteSessions(note, noteSessionIds(note).concat(sid)); }
+async function linkSession(note, sid) { return setNoteSessions(note, noteSessionIds(note).concat(sid), { append:true }); }
 /* 删一段录音：音频、转写一起删，并从挂着它的笔记上摘掉（以前不摘，笔记一直以为自己「含课堂录音」） */
 async function deleteSession(id) {
+  if (State.live?.record?.id === id) { toast('正在录音，请先停止录音'); return false; }
   const s = await DB.get('sessions', id);
   await DB.delByIndex('audio', 'sessionId', id);
   await DB.del('sessions', id);
-  const notes = s && s.courseId ? await DB.byIndex('notes', 'courseId', s.courseId) : await DB.all('notes');
-  for (const n of notes) if (noteSessionIds(n).includes(id)) await setNoteSessions(n, noteSessionIds(n).filter(x => x !== id));
+  await unlinkSessions(new Set([id]), s && s.courseId);
+  return true;
+}
+
+// 只移除明确删掉的录音。保留还在同步中的其他 id，以及用户刚写下的内容。
+async function unlinkSessions(removed, courseId, fromSync = false) {
+  if (!removed.size) return;
+  const notes = courseId ? await DB.byIndex('notes', 'courseId', courseId) : await DB.all('notes');
+  for (const n of notes) {
+    if (!noteSessionIds(n).some(id => removed.has(id))) continue;
+    await DB.patch('notes', n.id, cur => {
+      const ids = noteSessionIds(cur);
+      const keep = ids.filter(id => !removed.has(id));
+      if (keep.length === ids.length) return false;
+      cur.sessionIds = keep;
+      if (!keep.includes(cur.sessionId)) cur.sessionId = keep[keep.length - 1] || '';
+    }, { fromSync });
+  }
 }
 
 /* ======================================================================
@@ -3554,15 +3670,14 @@ const Learn = (() => {
     flushT = setTimeout(async () => {
       const ids = [...dirty]; dirty.clear();
       for (const id of ids) {
-        const c = await DB.get('courses', id);
         const hit = vocCache.get(id);
-        if (c && hit && hit.course) { c.vocab = hit.course.vocab || {}; await DB.put('courses', c); }
+        if (hit && hit.course) await DB.patch('courses', id, c => { c.vocab = hit.course.vocab || {}; });
       }
     }, 1200);
   }
-  async function vocab(courseId) {
+  async function vocab(courseId, knownFiles) {
     if (vocCache.has(courseId)) return vocCache.get(courseId);
-    const [files, course] = await Promise.all([DB.byIndex('files', 'courseId', courseId), DB.get('courses', courseId)]);
+    const [files, course] = await Promise.all([knownFiles || DB.byIndex('files', 'courseId', courseId), DB.get('courses', courseId)]);
     const map = new Map();
     for (const f of files) for (const t of ((f.prep && f.prep.terms) || [])) {
       const k = String(t.en || '').toLowerCase().trim();
@@ -3962,14 +4077,14 @@ const Learn = (() => {
       const tps = (j.topics || []).map(x => ({ t: Math.max(0, Number(x.t) || 0), title: String(x.title || '').trim() }))
         .filter(x => x.title).sort((a, b) => a.t - b.t).slice(0, maxN);
       if (tps.length < 2) throw new Error('没能切出话题，再点一次');
+      if (!await DB.patch('sessions', session.id, cur => { cur.topics = tps; })) throw new Error('录音已移除');
       session.topics = tps;
-      await DB.put('sessions', session);
       return tps;
     } finally { job.done(); }
   }
 
   /* ==================== 6. 复习优先级（不花钱） ==================== */
-  function priority(notes, courses) {
+  function priority(notes, courses, courseId) {
     const out = [];
     const now = Date.now();
     for (const d of Deadlines.upcoming(10)) {
@@ -3978,6 +4093,8 @@ const Learn = (() => {
       const key = String(d.course || '');
       const course = d.courseId ? courses.find(c => c.id === d.courseId)
         : courses.find(c => key && (key.includes(c.code || '\u0000') || c.name.includes(key) || key.includes(shortName(c.name))));
+      if (courseId && (!course || course.id !== courseId)) continue;
+      if (!course && (key || d.courseId)) continue;
       const pool = notes.filter(n => (!course || n.courseId === course.id) && n.status !== 'generating');
       const picks = pool.map(n => {
         const p = Study.progress(n);
@@ -4018,21 +4135,33 @@ const Learn = (() => {
     }
     return out.sort((a, b) => b.n2 - a.n2);
   }
-  /* 答完一题就写库：答对累计两次自动出本，答错就进本 */
-  async function wrongHit(noteId, qi, good) {
-    const note = await DB.get('notes', noteId); if (!note) return;
-    if (good) {
-      const w = (note.wrong || []).find(x => x.qi === qi);
-      if (w) { w.ok = (w.ok || 0) + 1; if (w.ok >= 2) note.wrong = note.wrong.filter(x => x !== w); }
-    } else wrongAdd(note, qi);
-    await DB.put('notes', note);
-  }
-  async function wrongResolve(noteId, qi, good) {
-    const note = await DB.get('notes', noteId); if (!note) return;
-    const w = (note.wrong || []).find(x => x.qi === qi); if (!w) return;
-    if (good) w.ok = (w.ok || 0) + 1; else w.ok = 0;
-    if (w.ok >= 2) note.wrong = note.wrong.filter(x => x.qi !== qi); // 连对两次就出本
-    await DB.put('notes', note);
+  // 一份笔记只开一次读写事务。旧试卷可能来自重新出题前，题干和答案要能对上。
+  function savePaper(qs, ans, reviewOnly) {
+    const groups = new Map();
+    qs.forEach((q, i) => {
+      if (!q.noteId || q.qi == null) return;
+      if (!groups.has(q.noteId)) groups.set(q.noteId, []);
+      groups.get(q.noteId).push(i);
+    });
+    return Promise.all([...groups].map(([id, indices]) => DB.patch('notes', id, note => {
+      let changed = false;
+      for (const i of indices) {
+        const q = qs[i], current = note.study?.quiz?.[q.qi];
+        if (!current || current.q !== q.q || current.answer !== q.answer ||
+            JSON.stringify(current.options) !== JSON.stringify(q.options)) continue;
+        const hit = (note.wrong || []).find(w => w.qi === q.qi && w.q === q.q);
+        if (ans[i] === q.answer) {
+          if (!hit) continue;
+          hit.ok = (hit.ok || 0) + 1;
+          if (hit.ok >= 2) note.wrong = note.wrong.filter(w => w !== hit);
+        } else if (reviewOnly) {
+          if (!hit) continue;
+          hit.ok = 0;
+        } else wrongAdd(note, q.qi);
+        changed = true;
+      }
+      return changed;
+    })));
   }
 
   /* ==================== 8. 加权模考 ==================== */
@@ -4088,49 +4217,103 @@ const Learn = (() => {
     const key = opts.draftKey, was = opts.resume;
     const ans = was ? was.ans.slice() : new Array(qs.length).fill(null), L = 'ABCDEF';
     const end = minutes ? Date.now() + (was && was.left != null ? was.left : minutes * 60e3) : 0;
-    let savedAt = 0;
+    let savedAt = 0, warned = false;
     const keep = () => {
       if (!key || ans.every(a => a === null)) return;
       savedAt = Date.now();
-      DB.putBlob(key, { qs, ans, minutes, left: end ? Math.max(0, end - Date.now()) : null, at: savedAt }).catch(() => {});
+      DB.putBlob(key, { qs, ans, minutes, left: end ? Math.max(0, end - Date.now()) : null, at: savedAt }).catch(() => {
+        if (!warned) toast('试卷进度没能保存，请先完成这次作答并检查设备空间', 6000);
+        warned = true;
+      });
     };
     if (key && !was) DB.delBlob(key).catch(() => {});
     const title = opts.title || '模拟考试';
-    const onWrong = opts.onWrong || (() => {});
-    const onRight = opts.onRight || (() => {});
-    view.innerHTML = `<div class="head"><div><h1>${esc(title)}${course ? ' · ' + esc(course.name) : ''}</h1><div class="meta">${qs.length} 题${minutes ? ` · 限时 ${minutes} 分钟` : ' · 不限时'}${opts.meta ? ' · ' + esc(opts.meta) : ''}</div></div>
-      <div class="row">${minutes ? '<span class="clock" id="ex-clock"></span>' : ''}<button class="btn primary" id="ex-submit">交卷</button></div></div>
-      <div class="exam">${qs.map((q, i) => `<div class="card pad quiz" data-i="${i}"><div class="qq">${i + 1}. ${esc(q.q)} ${q.noteTitle ? `<span class="hint">· ${esc(q.noteTitle)}</span>` : ''}</div><div class="opts">${q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${L[k]}</b><span>${esc(o)}</span></button>`).join('')}</div></div>`).join('')}</div>`;
-    $$('.exam .quiz').forEach(c => $$('.opt', c).forEach(b => {
-      if (ans[Number(c.dataset.i)] === Number(b.dataset.k)) b.classList.add('sel');
-      b.onclick = () => { ans[Number(c.dataset.i)] = Number(b.dataset.k); $$('.opt', c).forEach(x => x.classList.toggle('sel', x === b)); keep(); };
-    }));
+    view.innerHTML = `<div class="head"><div><h1>${esc(title)}${course ? ' · ' + esc(course.name) : ''}</h1><div class="meta">${qs.length} 题${minutes ? ` · 限时 ${minutes} 分钟` : ' · 不限时'}${opts.meta ? ' · ' + esc(opts.meta) : ''}</div></div></div>
+      <div class="card row paper-bar"><span class="grow hint" id="ex-progress" role="status"></span>
+        ${minutes ? `<span class="clock" id="ex-clock">${fmtTime((end - Date.now()) / 1000)}</span>` : ''}
+        <button class="btn small" id="ex-gap">找未答</button><button class="btn primary small" id="ex-submit">交卷</button></div>
+      <div class="exam">${qs.map((q, i) => `<div class="card pad quiz" data-i="${i}" role="group" aria-labelledby="ex-q-${i}"><div class="qq" id="ex-q-${i}">${i + 1}. ${esc(q.q)} ${q.noteTitle ? `<span class="hint">· ${esc(q.noteTitle)}</span>` : ''}</div><div class="opts">${q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${L[k]}</b><span>${esc(o)}</span></button>`).join('')}</div></div>`).join('')}</div>`;
+    const send = $('#ex-submit'), gap = $('#ex-gap'), progress = $('#ex-progress'), clock = $('#ex-clock');
+    const cards = $$('.exam .quiz', view);
+    let armed = false, lastGap = -1;
+    const update = () => {
+      armed = false;
+      send.textContent = '交卷';
+      const filled = ans.filter(a => a !== null).length;
+      progress.textContent = `已答 ${filled} / ${qs.length}`;
+      gap.hidden = filled === qs.length;
+    };
+    const jump = i => {
+      lastGap = i;
+      $('.opt', cards[i]).focus({ preventScroll: true });
+      cards[i].scrollIntoView({ block: 'start' });
+    };
+    gap.onclick = () => {
+      if (!ans.includes(null)) return;
+      const i = ans.findIndex((a, k) => a === null && k > lastGap);
+      jump(i < 0 ? ans.indexOf(null) : i);
+    };
+    cards.forEach((c, i) => {
+      const options = $$('.opt', c);
+      const select = () => options.forEach((b, k) => {
+        b.classList.toggle('sel', ans[i] === k);
+        b.setAttribute('aria-pressed', ans[i] === k);
+      });
+      select();
+      options.forEach((b, k) => b.onclick = () => {
+        if (ans[i] === k && !armed) return;
+        ans[i] = k;
+        select(); update(); keep();
+      });
+    });
+    update();
+    if (was && ans.includes(null)) jump(ans.indexOf(null));
+    else window.scrollTo(0, 0);
     let tick = null;
     const submit = () => {
       if (tick) clearInterval(tick);
+      if (!send.isConnected || send.disabled) return;
+      send.disabled = true;
+      const missed = qs.filter((q, i) => ans[i] !== q.answer);
+      savePaper(qs, ans, opts.reviewOnly).catch(() => toast('错题本没能完整保存，请检查设备空间', 6000));
       if (key) DB.delBlob(key).catch(() => {});
-      const score = qs.filter((q, i) => ans[i] === q.answer).length;
+      const score = qs.length - missed.length;
       const byNote = new Map();
       qs.forEach((q, i) => {
         const k = q.noteTitle || '其他';
         const b = byNote.get(k) || { n: 0, ok: 0 };
         b.n++; if (ans[i] === q.answer) b.ok++;
         byNote.set(k, b);
-        if (q.noteId && q.qi != null) (ans[i] === q.answer ? onRight : onWrong)(q);
       });
-      view.innerHTML = `<div class="head"><div><h1>成绩：${score} / ${qs.length}</h1><div class="meta">${Math.round(score / qs.length * 100)} 分 · 错题下面有解析${opts.back ? '' : ''}</div></div><div class="row">${Nav.crumb('review', '复习', 'btn')}</div></div>
+      view.innerHTML = `<div class="head"><div><h1>成绩：${score} / ${qs.length}</h1><div class="meta">${Math.round(score / qs.length * 100)} 分 · ${missed.length ? '错题和未答题可单独重练' : '全部答对'}</div></div><div class="row">${missed.length ? `<button class="btn primary" id="ex-retry">只练错题（${missed.length}）</button>` : ''}${Nav.crumb('review', '复习', 'btn')}</div></div>
         ${byNote.size > 1 ? `<div class="card pad"><b>按 topic 看</b><div class="mk-rows">${[...byNote.entries()].map(([k, b]) => `<div class="mk-row"><span class="grow">${esc(k)}</span><span class="sb-bar green mk-bar"><i style="width:${Math.round(b.ok / b.n * 100)}%"></i></span><span class="hint">${b.ok}/${b.n}</span></div>`).join('')}</div></div>` : ''}
         <div class="exam">${qs.map((q, i) => `<div class="card pad quiz"><div class="qq">${i + 1}. ${esc(q.q)}</div><div class="opts">${q.options.map((o, k) => `<div class="opt ${k === q.answer ? 'right' : k === ans[i] ? 'wrong' : ''}"><b>${L[k]}</b><span>${esc(o)}</span></div>`).join('')}</div>
           <div class="explain ${ans[i] === q.answer ? 'ok' : 'bad'}"><b>${ans[i] === q.answer ? '对' : ans[i] === null ? '没答' : '错'}</b> · ${esc(q.explain || '')} ${q.noteId ? `<a href="#note-${q.noteId}~points">（${esc(q.noteTitle)}）</a>` : ''}</div></div>`).join('')}</div>`;
+      // 只练本轮未答和答错的题，独立计分，不占用原模拟卷的续做草稿。
+      if (missed.length) $('#ex-retry').onclick = () => runPaper(course, missed, 0, { title: '错题重练', reviewOnly: true });
       window.scrollTo(0, 0);
     };
-    if (minutes) tick = setInterval(() => { const c = $('#ex-clock'); if (!c) { clearInterval(tick); return; } const left = Math.max(0, end - Date.now()); c.textContent = fmtTime(left / 1000); if (!left) submit(); else if (Date.now() - savedAt > 10000) keep(); }, 500);
-    $('#ex-submit').onclick = () => { const blank = ans.filter(a => a === null).length; if (blank && !$('#ex-submit').dataset.armed) { $('#ex-submit').dataset.armed = 1; $('#ex-submit').textContent = `还有 ${blank} 题没答，再点交卷`; return; } submit(); };
+    if (minutes) tick = setInterval(() => {
+      if (!clock.isConnected) { clearInterval(tick); return; }
+      const left = Math.max(0, end - Date.now());
+      clock.textContent = fmtTime(left / 1000);
+      if (!left) submit(); else if (Date.now() - savedAt > 10000) keep();
+    }, 500);
+    send.onclick = () => {
+      const blank = ans.filter(a => a === null).length;
+      if (blank && !armed) {
+        armed = true;
+        send.textContent = `剩 ${blank} 题未答，确认交卷`;
+        return;
+      }
+      submit();
+    };
   }
 
   const paperDraft = async key => {
     const d = await DB.getBlob(key).catch(() => null);
-    return d && Array.isArray(d.qs) && d.ans.some(a => a !== null) ? d : null;
+    return d && Array.isArray(d.qs) && Array.isArray(d.ans) && d.qs.length === d.ans.length &&
+      d.qs.every(q => q && Array.isArray(q.options) && q.options.length) && d.ans.some(a => a !== null) ? d : null;
   };
 
   return {
@@ -4140,7 +4323,7 @@ const Learn = (() => {
     gatherMarks, buildMarks,
     buildTopics,
     priority, week,
-    wrongAdd, wrongList, wrongResolve, wrongHit,
+    wrongAdd, wrongList,
     paperFor, pickWeighted, runPaper, paperDraft,
     packPrompt, DAY, weekStart,
   };

@@ -98,7 +98,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
     <div class="card"><h3>复习和测验</h3><p>按课程出复习题，记录做题进度；主页会列出快到期的作业和测验。</p></div>
     <div class="card"><h3>多设备同步</h3><p>Mac、Windows、iPad 之间自动同步课程、课件、笔记和手写。用你自己建的云，数据只在你手里。可选，不弄也能用。</p></div>
   </div>
-  <div class="note"><b>用之前要知道：</b>听课本本身不收费，但 AI 功能要用你自己申请的 API key：<b>DeepSeek</b>（整理笔记、问 AI、复习，按用量付费，很便宜）是必须的，<b>Gemini</b>（上课实时转写，有免费额度）录音时才需要。怎么申请见下面 <a href="#apikey">申请 API key</a>。key 只存在你自己的设备上。</div>
+  <div class="note"><b>用之前要知道：</b>听课本本身不收费，但 AI 功能要用你自己申请的 API key：<b>DeepSeek</b>（整理笔记、问 AI、复习，按用量付费，很便宜）是必须的，<b>Gemini</b>（上课实时转写，有免费额度）录音时才需要。怎么申请见下面 <a href="#apikey">申请 API key</a>。网页版 2.5 起默认关闭密钥云同步。旧版登录云服务后可能自动上传密钥，请只使用信任的服务。</div>
 </section>
 
 <section id="download">
@@ -247,7 +247,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
         </li>
         <li>找到 Worker 的网址（形如 <code>https://tingkeben-cloud.你的名字.workers.dev</code>），用浏览器打开，看到 <code>"ready":true</code> 就建好了。</li>
         <li>听课本 → 设置 → 云同步 → <b>登录</b>：云服务网址填上一步的网址，用户名<b>留空</b>，密码填 <code>APP_PASSWORD</code>。</li>
-        <li>其他设备：装好听课本，用同样的网址和密码登录，课程、笔记、API key 会自动拉下来。</li>
+        <li>其他设备：装好听课本，用同样的网址和密码登录，课程和笔记会自动下载。网页版 2.5 起，密钥需在「设置 → 云同步」中单独开启。</li>
       </ol>
       <p>完整说明（含常见问题）：<a href="cloud.md" target="_blank">云服务说明</a>，App 的「帮助」菜单里也有。</p>
     </div>

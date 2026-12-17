@@ -1,0 +1,174 @@
+"""隔离浏览器中的听写、翻译、播报和回看。仅仿真，禁止真实收音、发声和对外请求。"""
+from playwright.sync_api import sync_playwright
+from check_workflows import BASE, serve
+
+
+def check(browser, device, width, height, snapshot=None):
+    errors = []
+    ctx = browser.new_context(viewport={'width': width, 'height': height}, has_touch=device != 'desktop',
+                              is_mobile=device != 'desktop', locale='zh-CN', reduced_motion='reduce',
+                              service_workers='block')
+    ctx.route('**/*', serve)
+    p = ctx.new_page()
+    p.on('pageerror', lambda e: errors.append(str(e)))
+    p.set_default_timeout(5000)
+    run, wait, click = p.evaluate, p.wait_for_selector, p.click
+
+    def shot(key):
+        assert run('document.documentElement.scrollWidth <= innerWidth'), (device, key)
+        if snapshot:
+            snapshot(p, device, key)
+
+    p.goto(BASE + '?device=' + device, wait_until='networkidle')
+    wait('.welcome')
+    run("""async()=>{
+      await DB.put('courses',{id:'c',name:'MMD1010 Financial Accounting',code:'MMD1010',color:COLORS[2],createdAt:Date.now()});
+      await loadCourses();
+      Settings.save({geminiKey:'simulated',liveEnglishOnly:true,draftMode:'off',captionView:'en',saveAudio:true});
+      Object.defineProperty(window,'speechSynthesis',{value:{
+        getVoices:()=>[{lang:'zh-CN',localService:true}],
+        speak:u=>{spoken.push(u.text);u.onstart();setTimeout(()=>u.onend?.(),10)}, cancel:()=>{}
+      }});
+      window.SpeechSynthesisUtterance=class{constructor(t){this.text=t}};
+      window.micState=async()=>'granted';
+      AudioCapture.prototype.start=async function(){this.stop=()=>{};};
+      LiveTranscriber.prototype.start=function(){
+        this.stop=async()=>{};this.sendAudio=()=>{};this.unsentSec=()=>0;this.ready=()=>true;
+      };
+      window.spoken=[]; window.calls=[];
+      const source = ['Today we will look at the statement of cash flows.',
+        'We classify cash flows into three categories.',
+        'These are operating, investing and financing activities.',
+        'Remember that profit is not the same as cash flow.',
+        'For example, a credit sale increases revenue immediately.',
+        'The cash comes in when the customer pays.'];
+      const answers = ['今天我们来看看现金流量表。','我们把现金流分为三类。','分别是经营活动、投资活动和筹资活动。',
+        '请记住，利润不等于现金流。','例如，赊销商品会立即增加收入。','等客户付款时，才有现金流入。'];
+      window.say=i=>{const s=State.live;s.newSamples+=16000*9;
+        s.transcriber.onInterim(source[i]);s.transcriber.onFinal(source[i]);};
+      AI.translateBatch=async({items,onPartial,classroom,blockDeepSeek})=>{
+        if (!classroom || !blockDeepSeek) throw Error('课堂限制未传递');
+        calls.push(items.map(g=>g.en));
+        const ret=items.map(({id,en})=>({id,zh:answers[source.indexOf(en)]||'客户付款后，现金才到账。'}));
+        onPartial?.(Object.fromEntries(ret.map(g=>[g.id,g.zh.slice(0,4)])));
+        await new Promise(r=>setTimeout(r,70));
+        if(window.missing)return {items:[]};
+        return {items:ret,provider:'模拟课堂'};
+      };
+      location.hash='live-c';
+    }""")
+    wait('#l-interpret')
+    p.fill('#l-terms','cash flow, credit sale, IFRS')
+    click('#l-interpret')
+    assert p.input_value('#l-pace') == 'fast'
+    p.select_option('#l-pace', 'saver')
+    click('#l-enonly')
+    click('#l-interpret')
+    assert p.input_value('#l-pace') == 'saver'
+    assert p.input_value('#l-terms').endswith('IFRS')
+    p.select_option('#l-pace', 'fast')
+    click('#l-guard')
+    assert run('Settings.load().blockClassDeepSeek') and '已阻止' in p.inner_text('#l-policy')
+    shot('setup')
+    run('''()=>{
+      Settings.save({translateProvider:'deepseek',deepseekKey:''});
+      $('#l-start').click();
+      if (State.startingCapture || State.live) throw Error('未配置翻译仍开录');
+      Settings.save({deepseekKey:'simulated'});
+      $('#l-start').click();
+      if (State.startingCapture || State.live) throw Error('只用 DeepSeek 与本机限制冲突');
+      Settings.save({translateProvider:'pool'});
+      window.starts=0;
+      AudioCapture.prototype.start=async function(){starts++;this.stop=()=>{}};
+      $('#l-start').onclick();$('#l-start').onclick();
+    }''')
+    wait('#l-voice')
+    assert run('starts===1')
+    assert p.input_value('#l-view') == 'both'
+    run("window.rec=State.live;rec.transcriber.onStatus('live');say(0)")
+    p.wait_for_function("rec.segments[0].status==='done'")
+    assert run('spoken.length===0 && calls.length===1')
+    click('#l-voice')
+    click('#l-voice-go')
+    for i in range(1, 6):
+        run(f'say({i})')
+        p.wait_for_function("!rec.translating")
+    p.wait_for_function('spoken.length===5')
+    assert run("spoken.join('')===rec.segments.slice(1).map(g=>g.zh).join('')")
+    assert run("calls.length===6 && calls.every(row=>row.length===1)")
+    run("rec.mark();rec.transcriber.onInterim('Now let’s compare the two figures')")
+    p.wait_for_function("document.querySelectorAll('#captions .zh').length===6")
+    p.wait_for_timeout(280)
+    assert run("!$('#tabbar').offsetHeight || $('#interim').getBoundingClientRect().bottom <= $('#tabbar').getBoundingClientRect().top + 1")
+    p.select_option('#l-view','zh')
+    assert p.locator('#captions .en').first.is_hidden()
+    p.select_option('#l-view','both')
+    assert p.locator('#captions .en').first.is_visible()
+    run('document.querySelector("#l-clock")._syncClock()')
+    shot('interpret')
+    click('#l-focus')
+    assert p.is_hidden('#side') and p.is_hidden('#tabbar') and p.is_visible('#l-stop')
+    assert run("$('#captions').getBoundingClientRect().bottom<=innerHeight")
+    shot('focus')
+    p.keyboard.press('Escape')
+    assert p.get_attribute('#l-focus','aria-pressed')=='false'
+    assert run('State.live===rec && starts===1')
+    run("window.missing=true;rec.transcriber.onFinal('Cash is received after the customer pays.')")
+    wait('#captions [data-retry]')
+    assert run("rec.segments.at(-1).zh==='' && spoken.length===5")
+    click('#l-stop')
+    wait('#s-fix')
+    assert run("!Interpreter.active() && State.live===null")
+    assert run("async()=>{const s=await DB.get('sessions',rec.record.id);return s.segments.length===7&&s.segments[5].starred&&s.segments[6].status==='failed'}")
+    run("window.missing=false")
+    click('#s-fix')
+    p.wait_for_function("async()=> (await DB.get('sessions',rec.record.id)).segments[6].zh.endsWith('到账。')")
+    assert run("spoken.length===5")
+    run('''async()=>{
+      const s=await DB.get('sessions',rec.record.id);
+      s.audioSource='system';
+      s.segments.push({id:'incomplete',en:'Do not lose this sentence.',status:'streaming',zh:'半截',t:54});
+      Settings.save({liveEnglishOnly:true});
+      const l=new LiveSession({resume:s});await l.start();
+      if(l.record.audioSource!=='mic'||l.segments.at(-1).status!=='failed'||l.segments.at(-1).zh||l.tq.length)throw Error('续录状态');
+      await l.stop();
+      Settings.save({liveEnglishOnly:false,translatePace:'balanced'});
+      const a=new LiveSession({});await a.start();
+      const before=calls.length;
+      a.onFinalText('The first sentence is here.');
+      if(calls.length!==before)throw Error('均衡模式提前发送');
+      a.onFinalText('Our second sentence is here.');
+      await new Promise(r=>setTimeout(r,150));
+      if(calls.length!==before+1||calls.at(-1).length!==2)throw Error('整批未立即发送');
+      await a.stop();
+      Settings.save({translatePace:'fast'});
+      AI.translateBatch=async()=>{throw Object.assign(new Error('429'),{status:429})};
+      const b=new LiveSession({});await b.start();
+      b.onFinalText('Wait for the next available provider.');
+      await new Promise(r=>setTimeout(r,10));
+      if(!b.rateLimited)throw Error('未检测到限流');
+      await Promise.race([b.stop(),new Promise((_,reject)=>setTimeout(()=>reject(Error('限流导致停止卡住')),1200))]);
+      if(b.segments[0].status==='done')throw Error('限流句丢失');
+    }''')
+    run("location.hash='settings~translate'")
+    wait('#set-guard')
+    assert p.is_checked('#set-guard')
+    p.select_option('#t-prov','deepseek')
+    assert '冲突' in p.inner_text('#set-policy')
+    p.select_option('#t-prov','pool')
+    click('#set-guard')
+    assert run('!Settings.load().blockClassDeepSeek')
+    run("location.hash='settings~usage'")
+    wait('#cs-m')
+    assert '估算' in p.inner_text('#costs') and '¥0</div>' not in p.inner_html('#costs')
+    assert not errors, errors
+    ctx.close()
+    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻')
+
+
+if __name__ == '__main__':
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        for dimensions in [('phone',390,844), ('ipad',820,1180), ('desktop',1380,940)]:
+            check(browser, *dimensions)
+        browser.close()
