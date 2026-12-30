@@ -3265,3 +3265,12 @@ html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
   .learn-acts .btn { flex: 1 1 auto; }
 }
 @media print { #s-learn, #s-learn-log { display: none !important; } }
+
+/* ===== 2.9.0 翻原话：课程级问 AI 回答里可点的出处 ===== */
+/* 和可点的时间（.tref）是一家：同样的小胶囊、同样的颜色，只是里面写的是「录音名 · 时间」，名字长了允许折行，不把回答撑出屏幕 */
+.tref.cref {
+  font-family: inherit; font-size: 12.5px; font-variant-numeric: tabular-nums;
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; padding: 0 7px;
+}
+html.is-touch .tref.cref { font-size: 13.5px; padding: 1px 9px; }
+@media print { .tref.cref { color: #000; background: none; border-color: #999; } }

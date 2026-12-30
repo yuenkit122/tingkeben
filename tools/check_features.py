@@ -24,6 +24,8 @@ class Fake:
     """假 AI 接口的开关和收到的请求（测试线程和服务器线程共用）。"""
     log = []            # [{ kind, path, body }]
     chunk_delay = 0.01
+    recall_answer = ''  # 翻原话：课程级问 AI 的假回答（空 = 用默认的那句）
+    recall_fail = False # 翻原话：让课程级问 AI 的请求报错
 
     @classmethod
     def of(cls, kind):
@@ -87,6 +89,11 @@ class Handler(SimpleHTTPRequestHandler):
     def deepseek(self, body):
         Fake.log.append({'kind': 'deepseek', 'path': self.path, 'body': body})
         text = '{}' if body.get('response_format') else '这是本地假接口的回答。'
+        # 翻原话：系统提示词里带着引用规则的，是课程级问 AI
+        if '【引用老师原话】' in str((body.get('messages') or [{}])[0].get('content', '')):
+            if Fake.recall_fail:
+                return self.reply(500, {'error': {'message': 'fake recall failure'}})
+            text = Fake.recall_answer or text
         events = [{'choices': [{'delta': {'content': text}}]},
                   {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}},
                   '[DONE]']
@@ -393,8 +400,216 @@ def check_learnfix(browser, base):
     finish(ctx, errors, blocked, '改一处、学一处')
 
 
+# ======================================================================
+# 翻原话：课程级「问 AI」按问题去逐句转写里找老师的原话，回答里的出处可点
+# ======================================================================
+RECALL_SEED = """async () => {
+  const t = new Date(2026, 8, 7, 10, 0).getTime(), WEEK = 7 * 86400000;
+  const seg = (id, i, en, zh, extra) => Object.assign({ id: id + i, t: i * 12, en, zh: zh || '', status: 'done' }, extra || {});
+  const filler = (id, n, from) => Array.from({ length: n }, (_, i) => seg(id, from + i, 'So let us move on to the next slide about ledger entry number ' + (from + i) + ' and journal postings.'));
+  Settings.save({ deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real' });
+  await DB.put('courses', { id: 'c', name: 'ACC1010 Accounting', code: 'ACC1010', createdAt: t, glossary: ['goodwill'] });
+  await DB.put('courses', { id: 'c2', name: 'ECO1010 Economics', code: 'ECO1010', createdAt: t + 1, glossary: [] });
+  await DB.put('notes', { id: 'n', courseId: 'c', title: 'Week 3 笔记', markdown: '# 商誉\\n\\n商誉是收购价超过净资产公允价值的部分。', createdAt: t, updatedAt: t, status: 'done' });
+  await DB.put('sessions', { id: 'w1', title: 'Week 1 Lecture', courseId: 'c', startedAt: t + WEEK, duration: 400, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: filler('a', 12, 0) });
+  await DB.put('sessions', { id: 'w3', title: 'Week 3 Lecture', courseId: 'c', startedAt: t + 3 * WEEK, duration: 400, hasAudio: false, glossary: {}, highlights: [], confused: [],
+    brief: { v: 1, at: t, segs: 14, dur: 400, tldr: '这节课讲商誉和减值测试。', chapters: [{ t: 0, title: '商誉', gist: '商誉怎么来的' }], points: [], todos: [], questions: [],
+      terms: [{ en: 'goodwill impairment', zh: '商誉减值', note: '商誉不值那么多钱了' }] },
+    segments: [...filler('b', 2, 0),
+      seg('b', 2, 'Every year we test goodwill for impairment, we do not amortise it.', '每年都要对商誉做减值测试，不做摊销。', { important: true }),
+      seg('b', 3, 'The impairment loss is the carrying amount minus the recoverable amount.'),
+      ...filler('b', 10, 4)] });
+  await DB.put('sessions', { id: 'w5', title: 'Week 5 Lecture', courseId: 'c', startedAt: t + 5 * WEEK, duration: 400, hasAudio: false, glossary: {}, highlights: [], confused: [],
+    segments: [seg('c', 0, 'Welcome back everyone.'), seg('c', 1, 'Just so you know, chapter three will not be in the final exam.'), seg('c', 2, 'So you can skip that one when you revise.'), ...filler('c', 9, 3)] });
+  await DB.put('sessions', { id: 'x', title: 'Other course', courseId: 'c2', startedAt: t, duration: 50, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: [seg('x', 0, 'Goodwill impairment in another course.')],
+    brief: { v: 1, at: t, segs: 1, dur: 50, tldr: '别的课的速览。', chapters: [], points: [], todos: [], terms: [], questions: [] } });
+  await loadCourses(); await route();
+}"""
+
+
+def check_recall(browser, base):
+    errors = []
+    ctx, p, blocked = open_page(browser, base)
+    p.on('pageerror', lambda e: errors.append(str(e)))
+    run, wait, click = p.evaluate, p.wait_for_selector, p.click
+    text = lambda sel: p.inner_text(sel).strip()
+    start(p, base, RECALL_SEED)
+    asks = lambda: [b for b in Fake.of('deepseek') if '【引用老师原话】' in b['messages'][0]['content']]
+    chat = lambda: run("DB.get('courses','c').then(c => c.chat || [])")
+    done = "n => document.querySelectorAll('#chat-log > .msg').length === n && !document.querySelector('.msg.busy')"
+    SNIP = '## 按这次的问题在逐句转写里搜到的老师原话'
+
+    def ask(q, n):
+        p.fill('#chat-text', q)
+        click('#chat-send')
+        p.wait_for_function(done, arg=n)
+        return asks()[-1]['messages']
+
+    # ---------- 1) 中文问题对上英文原话；材料里标清楚是哪段录音；每次都变的排在最后 ----------
+    run("location.hash='ask-c'")
+    wait('#chat-log .chat-empty')
+    assert '原话' in text('#ak-chat .chat-scope') and '原话' in text('#chat-log .chat-empty') and '出处可以点' in text('#chat-log .chat-empty')
+    Fake.recall_answer = '老师说商誉每年都要做减值测试，不摊销（录音2 0:24）。这两处是编的：（录音9 1:00）（录音2 99:00）。\n\n<追问>减值损失怎么算？</追问>'
+    msgs = ask('老师讲过商誉减值怎么算吗', 2)
+    sys1 = msgs[0]['content']
+    order = ['<材料>', '## 这门课的笔记', '## 这门课的课堂录音（每段的速览）', '录音编号对照', '### 录音2 · ', '## 截止日期', '## 今天', SNIP, '</材料>', '【引用老师原话】']
+    at = [sys1.find(x) for x in order]
+    assert all(i >= 0 for i in at) and at == sorted(at), f'材料顺序不对：{list(zip(order, at))}'
+    snip = sys1[sys1.index(SNIP):sys1.index('</材料>')]
+    assert '### 录音2（' in snip and 'Week 3 Lecture）' in snip and '[0:24]【老师强调】 Every year we test goodwill for impairment' in snip and '每年都要对商誉做减值测试' in snip, snip
+    assert '[0:36] The impairment loss is the carrying amount' in snip and 'another course' not in sys1 and '### 录音3' not in snip and '### 录音1（' not in snip, '只带相关的那几句，别的课的不带'
+    for line in ('- 录音1：', '- 录音2：', '- 录音3：'):
+        assert line in sys1, line
+    hint = text('#chat-log .msg.assistant .hint')
+    assert '1 段课堂录音的速览' in hint and '+ 1 段录音里搜到的 ' in hint and '句原话' in hint and '没搜到' not in hint, hint
+    chips = p.locator('#chat-log .msg.assistant .cref')
+    assert chips.count() == 1 and chips.nth(0).inner_text().strip() == 'Week 3 Lecture · 0:24', chips.all_inner_texts()
+    assert chips.nth(0).get_attribute('data-sid') == 'w3' and chips.nth(0).get_attribute('data-t') == '24'
+    body = text('#chat-log .msg.assistant .msg-body')
+    assert '（录音9 1:00）' in body and '（录音2 99:00）' in body and '录音2 0:24' not in body, '不存在的录音、越界的时间保持普通文字：' + body
+    saved = chat()
+    assert saved[1]['cites'] == {'2': 'w3'} and saved[1]['next'] == ['减值损失怎么算？'] and '录音2 0:24' in saved[1]['content'], saved[1]
+    print('OK 中文问题搜到英文原话，材料里标了录音编号和时间；回答里校验过的出处变成「录音名 · 时间」，编的两处还是普通文字')
+
+    # ---------- 2) 换个问题：前面不变的材料一字不差（能命中缓存），搜到的原话换了 ----------
+    Fake.recall_answer = '在第 5 周说的（录音3 0:12），原话是 chapter three will not be in the final exam。'
+    msgs = ask('哪节课说了期末不考第 3 章', 4)
+    sys2 = msgs[0]['content']
+    assert sys1[:sys1.index('## 今天')] == sys2[:sys2.index('## 今天')], '两次提问，「今天」之前的材料必须一模一样'
+    snip2 = sys2[sys2.index(SNIP):sys2.index('</材料>')]
+    assert '### 录音3（' in snip2 and '[0:12] Just so you know, chapter three will not be in the final exam.' in snip2 and 'goodwill' not in snip2, snip2
+    assert msgs[1]['role'] == 'user' and '（录音2 0:24）' in msgs[2]['content'] and '追问' not in msgs[2]['content'], '上一轮的问答照常带着'
+    assert '1 段录音里搜到的 ' in p.locator('#chat-log .msg.assistant .hint').nth(1).inner_text()
+    assert p.locator('#chat-log .cref').all_inner_texts() == ['Week 3 Lecture · 0:24', 'Week 5 Lecture · 0:12']
+    print('OK 再问一个：不变的材料前缀一字不差，按新问题重新搜')
+
+    # ---------- 3) 三种宽度、深浅色：不溢出、看得清、手指点得到 ----------
+    for scheme in ('dark', 'light'):
+        p.emulate_media(color_scheme=scheme)
+        for w, h in ((390, 844), (820, 1180), (1280, 900)):
+            p.set_viewport_size({'width': w, 'height': h})
+            p.wait_for_timeout(120)
+            no_overflow(p, '#ak-chat .msg, #ak-chat .cref, #ak-chat .chat-scope')
+        seen = run("""(() => {
+          const rgb = c => { const cv = document.createElement('canvas'); cv.width = cv.height = 1; const x = cv.getContext('2d'); x.fillStyle = c; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+          const lum = c => { const f = v => { v /= 255; return v <= .03928 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4); }; const m = rgb(c); return .2126 * f(m[0]) + .7152 * f(m[1]) + .0722 * f(m[2]); };
+          const cs = getComputedStyle(document.querySelector('#chat-log .cref')), fg = lum(cs.color), bg = lum(cs.backgroundColor);
+          return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+        })()""")
+        assert seen >= 3, f'{scheme} 下出处按钮的字和底色对比不够：{seen}'
+    run("document.documentElement.classList.add('is-touch')")
+    touch = run("[...document.querySelectorAll('#chat-log .cref')].map(b => b.getBoundingClientRect().height - 2 * parseFloat(getComputedStyle(b, '::after').top || '0'))")
+    assert touch and all(x >= 38 for x in touch), f'触屏上出处按钮能点到的高度不够 38px：{touch}'
+    run("document.documentElement.classList.remove('is-touch')")
+    print('OK 出处按钮在 1280 / 820 / 390、深浅色下都不溢出、对比够；触屏上可点区域不小于 38px')
+
+    # ---------- 4) 点出处：跳到那段录音的那一句 ----------
+    p.locator('#chat-log .cref').nth(1).click()
+    p.wait_for_function("location.hash === '#session-w5'")
+    wait('#s-caps .cap[data-i="1"].flash-hit')
+    assert 'chapter three' in text('#s-caps .cap[data-i="1"]')
+    # 回来（刷新页面）：旧回答里的出处照样校验、照样能点
+    run("location.hash='ask-c'")
+    p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 2")
+    p.reload(wait_until='networkidle')
+    p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 2")
+    assert p.locator('#chat-log .cref').all_inner_texts() == ['Week 3 Lecture · 0:24', 'Week 5 Lecture · 0:12']
+    print('OK 点出处跳到那段录音的那一句；刷新以后旧回答里的出处还在')
+
+    # ---------- 5) 一句都没搜到：如实说 ----------
+    Fake.recall_answer = '录音原话里没搜到，下面只根据速览回答。'
+    msgs = ask('量子力学的薛定谔方程是什么', 6)
+    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in p.locator('#chat-log .msg.assistant .hint').nth(2).inner_text(), '前面问过别的：退回上一个问题搜，写明白'
+    assert '下面是按学生上一个问题搜到的' in msgs[0]['content'] and 'cites' not in chat()[5]
+    # 另一门课，头一个问题（没有上一个问题可退）：就是一句都没搜到
+    p.select_option('#ak-c', 'c2')
+    p.wait_for_function("location.hash === '#ask-c2' && !!document.querySelector('#chat-log .chat-empty')")
+    msgs = ask('量子力学的薛定谔方程是什么', 2)
+    sys3 = msgs[0]['content']
+    assert '在这门课 1 段录音的逐句转写里没有搜到相关的句子' in sys3 and '不要编' in sys3 and '### 录音' not in sys3[sys3.index(SNIP):sys3.index('</材料>')], sys3[sys3.index(SNIP):]
+    hint = text('#chat-log .msg.assistant .hint')
+    assert '1 段课堂录音的速览；原话里没搜到相关的句子，下面只根据速览回答' in hint and '搜到的' not in hint, hint
+    assert 'cites' not in run("DB.get('courses','c2')")['chat'][1] and p.locator('#chat-log .cref').count() == 0
+    p.select_option('#ak-c', 'c')
+    p.wait_for_function("location.hash === '#ask-c' && document.querySelectorAll('#chat-log .cref').length === 2")
+    print('OK 搜不到时材料里写明没搜到、不许编；回答下面那行如实写「原话里没搜到相关的句子，下面只根据速览回答」')
+
+    # ---------- 6) 重新回答、追问：按各自的问题重新搜；复制把编号换成录音名 ----------
+    Fake.recall_answer = '可收回金额减账面价值，见（录音2 0:36）。\n\n<追问>可收回金额怎么定？</追问>'
+    msgs = ask('impairment loss 怎么算', 8)
+    n = len(asks())
+    Fake.recall_answer = '重新回答：账面价值减可收回金额（录音2 0:36、0:24）。\n\n<追问>可收回金额怎么定？</追问>'
+    click('#chat-log .msg-acts [data-act="redo"]')
+    p.wait_for_function("document.querySelector('#chat-log').textContent.includes('重新回答：')")
+    p.wait_for_function(done, arg=8)
+    assert len(asks()) == n + 1 and len(chat()) == 8, '重新回答不多插消息'
+    redo = asks()[-1]['messages']
+    assert '[0:36] The impairment loss is the carrying amount' in redo[0]['content'][redo[0]['content'].index(SNIP):] and redo[-1]['content'] == 'impairment loss 怎么算'
+    assert [x.strip() for x in p.locator('#chat-log .msg.assistant').nth(3).locator('.cref').all_inner_texts()] == ['Week 3 Lecture · 0:36', '0:24'], '同一段录音接着写的第二个时间只显示时间'
+    p.locator('#chat-log .msg.assistant').nth(3).locator('[data-act="copy"]').click()
+    p.wait_for_function("window.__clip.length === 1")
+    assert run("window.__clip[0]") == '重新回答：账面价值减可收回金额（「Week 3 Lecture」 0:36、0:24）。', run("window.__clip[0]")
+    Fake.recall_answer = '按公允价值减处置费用和使用价值里高的那个。'
+    p.locator('#chat-log .msg-next .chip', has_text='可收回金额怎么定？').click()
+    p.wait_for_function(done, arg=10)
+    nxt = asks()[-1]['messages']
+    assert nxt[-1]['content'] == '可收回金额怎么定？' and len(asks()) == n + 2
+    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in p.locator('#chat-log .msg.assistant .hint').nth(4).inner_text(), '追问里没有能搜的词（可收回金额不在术语表里）：退回上一个问题搜，并如实写'
+    assert '下面是按学生上一个问题搜到的' in nxt[0]['content'] and '[0:36] The impairment loss' in nxt[0]['content']
+    print('OK 重新回答、追问都按各自的问题重新搜；复制出去的文字里编号换成了录音名')
+
+    # ---------- 7) 中间补了一段更早的录音（编号整体后移）、删了一段：旧回答不点错 ----------
+    run("""async () => {
+      const t = new Date(2026, 8, 1, 9, 0).getTime();
+      await DB.put('sessions', { id: 'w0', title: '<img src=x onerror="window.__xss=1"> Week 0', courseId: 'c', startedAt: t, duration: 60, hasAudio: false, glossary: {}, highlights: [], confused: [],
+        segments: [{ id: 'z0', t: 0, en: 'Welcome, the goodwill topic comes in week three.', zh: '', status: 'done' }, { id: 'z1', t: 12, en: 'Bring a calculator.', zh: '', status: 'done' }] });
+      await DB.del('sessions', 'w5');
+    }""")
+    p.reload(wait_until='networkidle')
+    p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 3")
+    assert [(b.get_attribute('data-sid'), b.inner_text().strip()) for b in p.locator('#chat-log .cref').all()] == [('w3', 'Week 3 Lecture · 0:24'), ('w3', 'Week 3 Lecture · 0:36'), ('w3', '0:24')], '编号变了，旧回答还是指向原来那段录音'
+    assert '（录音3 0:12）' in p.locator('#chat-log .msg.assistant .msg-body').nth(1).inner_text(), '那段录音删掉了：出处变回普通文字'
+    Fake.recall_answer = '第 0 周就预告过（录音1 0:00），第 3 周细讲（录音3 0:24）。'
+    msgs = ask('goodwill 是哪周讲的', 12)
+    hist = ' '.join(m['content'] for m in msgs[1:-1])
+    assert '（录音3 0:36、0:24）' in hist and '录音2 0:36' not in hist, '带给 AI 的上文里，旧编号换成了现在的编号：' + hist
+    assert '（已删除的录音 0:12）' in hist and '录音3 0:12' not in hist, '删掉的那段录音：上文里不留旧编号（不然会撞上现在的录音3）：' + hist
+    last = p.locator('#chat-log .msg.assistant').nth(5)
+    assert [b.get_attribute('data-sid') for b in last.locator('.cref').all()] == ['w0', 'w3']
+    assert '<img' in last.locator('.cref').nth(0).inner_text() and p.locator('#chat-log img').count() == 0 and run("window.__xss") is None, '录音标题里的 HTML 只当文字显示'
+    assert chat()[11]['cites'] == {'1': 'w0', '3': 'w3'}
+    # 点一个已经被删掉的录音（另一台设备刚删的）：说明白，不跳走
+    run("DB.del('sessions', 'w0')")
+    last.locator('.cref').nth(0).click()
+    p.wait_for_function("document.querySelector('#toast').textContent.includes('已经被删除')")
+    assert run("location.hash") == '#ask-c'
+    print('OK 新录 / 删除录音以后：旧回答的出处不点错，删掉的变回文字；上文里的编号跟着换；标题里的 HTML 不执行')
+
+    # ---------- 8) 接口报错：有着落，不卡在「进行中」；别的问 AI 入口不受影响 ----------
+    Fake.recall_fail = True
+    p.fill('#chat-text', 'goodwill impairment')
+    click('#chat-send')
+    p.wait_for_function(done, arg=14)
+    assert '出错了' in p.locator('#chat-log .msg.assistant').nth(6).inner_text() and p.locator('#chat-log .msg-acts [data-act="redo"]').count() == 1
+    Fake.recall_fail = False
+    Fake.recall_answer = ''
+    run("location.hash='session-w3'")
+    wait('#s-ask')
+    k = len(Fake.of('deepseek'))
+    click('#s-ask')
+    wait('#drawer.open #chat-log')
+    p.locator('#drawer #chat-quick button', has_text='这节课讲了什么？').click()
+    p.wait_for_function("document.querySelectorAll('#drawer #chat-log > .msg').length === 2 && !document.querySelector('#drawer .msg.busy')")
+    one = Fake.of('deepseek')[k]['messages'][0]['content']
+    assert '【引用录音位置】' in one and '【引用老师原话】' not in one and SNIP not in one and '## 课堂录音转写' in one, '问这段录音照旧：读全部转写，不走翻原话'
+    assert 'cites' not in run("DB.get('sessions','w3')")['chat'][1]
+    print('OK 接口报错时落成一条「出错了」并可重新回答；「问这段录音」不受影响')
+
+    finish(ctx, errors, blocked, '翻原话')
+
+
 # 每个功能一段，按顺序跑
-CHECKS = [check_learnfix]
+CHECKS = [check_learnfix, check_recall]
 
 
 def serve():

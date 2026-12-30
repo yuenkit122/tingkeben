@@ -1939,6 +1939,568 @@ const MindMap = (() => {
 })();
 
 /* ======================================================================
+   翻原话（2.9.0）：课程级「问 AI」按这次的问题，去这门课所有录音的逐句转写里找老师的原话，
+   连同出处（哪段录音、几分几秒）一起交给 AI；回答里的出处校验过以后变成能点的按钮。
+   全部在本机做，不联网、不花钱、没有额外的库：就是「取关键词 → 按句子打分 → 挑最相关的几处」。
+   这一段除了最后的 linkify 都不碰界面和数据库，tools/check_recall.cjs 把它整段截出来单测。
+   不用正则 lookbehind（老 iPadOS 会让整个脚本解析失败）。
+   ====================================================================== */
+const Recall = (() => {
+  const LIMIT = 15000;   // 搜到的片段合计最多这么多字
+  const PLACES = 20;     // 最多取几处
+  const AROUND = 2;      // 每处带前后各几句
+  const LINE = 420;      // 一句最多带这么多字（防着个别特别长的句子把地方占光）
+  const MIN = 1.5;       // 一处至少要这么多分才算搜到（句子多于 40 句时才卡）：只沾了一个到处都是的词、或者一个泛泛的词的不算
+  const isDigit = c => c >= '0' && c <= '9';
+  const fmt = sec => { const s = Math.max(0, Math.round(Number(sec) || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
+  const low = s => String(s == null ? '' : s).normalize('NFKC').toLowerCase();
+  const list = x => (Array.isArray(x) ? x : []);
+  const CJK = /[\u3400-\u9fff]/;
+  const WORD = /[a-z]+|\d+/g;
+  const wordsOf = text => low(text).replace(/['’]s\b/g, '').match(WORD) || [];
+
+  // 常见虚词、提问时的客套话：不算关键词
+  const STOP = new Set(('a an the and or but if so of to in on at by for from with about as into than then that this these those there here it its is are was were be been being am '
+    + 'do does did done have has had having will would can could should shall may might must not no yes what which who whom whose when where why how '
+    + 'i me my we our us you your he she they them their his her also just very really more most some any all each every other another such only own same too '
+    + 'up down out over under again once ever never much many few lot lots get got go goes went going say says said saying tell told talk talks talked '
+    + 'mention mentions mentioned teacher lecturer professor prof please thing things one ones like okay ok well now let know think want need use used make made').split(' '));
+
+  /* 把一个英文词削成词干：复数、ing / ed、ation / ment、结尾的 e 都去掉，英式的 -ise 当成 -ize。
+     很粗，只求问题里的词和转写里的词两边削出来一样（impairment / impaired → impair，amortisation / amortized → amortiz）。 */
+  const stems = new Map();
+  function stem(w) {
+    const hit = stems.get(w); if (hit !== undefined) return hit;
+    let s = w;
+    if (s.length > 6) s = s.replace(/is(e|ed|es|ing|ation|ations)$/, 'iz$1');
+    if (s.length > 4 && /ies$/.test(s)) s = s.slice(0, -3) + 'y';
+    else if (s.length > 4 && /(ss|x|ch|sh|z)es$/.test(s)) s = s.slice(0, -2);
+    else if (s.length > 3 && /s$/.test(s) && !/(ss|us|is)$/.test(s)) s = s.slice(0, -1);
+    let cut = false;
+    if (s.length > 5 && /ing$/.test(s)) { s = s.slice(0, -3); cut = true; }
+    else if (s.length > 4 && /ed$/.test(s)) { s = s.slice(0, -2); cut = true; }
+    if (cut && s.length > 3 && s[s.length - 1] === s[s.length - 2] && !/[aeioulsz]/.test(s[s.length - 1])) s = s.slice(0, -1);   // stopped → stop
+    if (s.length > 8 && /ation$/.test(s)) s = s.slice(0, -5);
+    else if (s.length > 7 && /ment$/.test(s)) s = s.slice(0, -4);
+    if (s.length > 4 && /e$/.test(s)) s = s.slice(0, -1);
+    if (stems.size > 60000) stems.clear();
+    stems.set(w, s);
+    return s;
+  }
+  // 两个词干算不算同一个词：一样 → 1；开头至少 5 个字母一样、而且占了较长那个的六成 → 0.7（depreciation / depreciate）；否则 0
+  function alike(a, b) {
+    if (a === b) return 1;
+    if (a.length < 5 || b.length < 5 || a[0] !== b[0]) return 0;
+    const n = Math.min(a.length, b.length); let p = 0;
+    while (p < n && a[p] === b[p]) p++;
+    return p >= 5 && p >= 0.6 * Math.max(a.length, b.length) ? 0.7 : 0;
+  }
+
+  /* ---------- 录音编号 ----------
+     number(这门课的全部录音, 日期怎么写) → [{ n, s, name, head }]，从早到晚编成 录音1、录音2…
+     name 是给学生看的名字（标题重名时带上日期），head 是给 AI 看的「日期 标题」。 */
+  function number(sessions, fmtDate) {
+    const date = t => { try { return t && fmtDate ? String(fmtDate(t)) : ''; } catch (e) { return ''; } };
+    const all = list(sessions).filter(s => s && s.id != null).slice()
+      .sort((a, b) => (Number(a.startedAt) || 0) - (Number(b.startedAt) || 0) || (String(a.id) < String(b.id) ? -1 : 1));
+    const title = s => String(s.title || '').replace(/\s+/g, ' ').trim() || '课堂录音';
+    const seen = {};
+    all.forEach(s => { const t = title(s); seen[t] = (seen[t] || 0) + 1; });
+    return all.map((s, i) => {
+      const t = title(s), d = date(s.startedAt);
+      const short = t.length > 22 ? t.slice(0, 21) + '…' : t;
+      return { n: i + 1, s, name: seen[t] > 1 && d ? `${short}（${d}）` : short, head: (d ? d + ' ' : '') + t };
+    });
+  }
+  // 有内容（有句子或有速览）的录音才列进对照表
+  const sentencesOf = s => list(s && s.segments).filter(g => g && !g.gap && (g.en || g.zh));
+  function listing(numbered) {
+    const rows = list(numbered).filter(x => sentencesOf(x.s).length || x.s.brief).map(x => `- 录音${x.n}：${x.head}`);
+    return rows.length ? '录音编号对照（从早到晚；编号是程序编的，学生看不到）：\n' + rows.join('\n') : '';
+  }
+  // 校验出处用的小索引：录音 id → { name, times（每句开始的秒数，从小到大）, duration }
+  function index(numbered) {
+    const m = new Map();
+    for (const x of list(numbered)) {
+      const times = sentencesOf(x.s).map(g => Number(g.t) || 0).sort((a, b) => a - b);
+      m.set(String(x.s.id), { name: x.name, times, duration: Number(x.s.duration) || 0 });
+    }
+    return m;
+  }
+
+  /* ---------- 中文 → 英文 ----------
+     转写大多是英文，学生多半用中文问。三个来源把中文对到英文：
+       ① 各段录音课后速览里的术语表（brief.terms 的 en / zh）② 录音时顺手记下的术语（session.glossary：{ 英文: 中文 }）
+       ③ 下面这张上课常用词的小表（考试、作业、截止…，课程的术语表里不会有）
+     课程设置里的「专业词」只有英文，用来给命中的词加分。 */
+  const CLASSROOM = [
+    ['期末', 'final'], ['期中', 'midterm|mid term|mid semester'], ['考试', 'exam|examination'], ['测验', 'quiz|test'], ['小测', 'quiz'],
+    ['不考', 'not examinable|not be examined|not be tested|not assessed|not in the exam|not on the exam|excluded|examinable'],
+    ['会考', 'examinable|will be tested|in the exam|on the exam'], ['要考', 'examinable|will be tested|in the exam|on the exam'], ['必考', 'examinable|definitely|in the exam'],
+    ['考什么', 'exam|examinable|cover'], ['范围', 'cover|covered|scope', 0.3], ['重点', 'important|key|focus', 0.3], ['作业', 'assignment|homework'], ['截止', 'due|deadline'],
+    ['提交', 'submit|submission'], ['小组', 'group'], ['报告', 'report'], ['展示', 'presentation'], ['演讲', 'presentation'], ['论文', 'essay'],
+    ['公式', 'formula'], ['例子', 'example', 0.3], ['举例', 'example', 0.3], ['占比', 'percent|weighting|marks'], ['比重', 'percent|weighting|marks'], ['分数', 'marks|grade'], ['成绩', 'marks|grade|result'],
+    ['开卷', 'open book'], ['闭卷', 'closed book'], ['计算器', 'calculator'], ['复习', 'revision|revise|review'], ['答案', 'answer|solution', 0.3],
+    ['辅导课', 'tutorial'], ['出勤', 'attendance'], ['签到', 'attendance'], ['点名', 'attendance'], ['延期', 'extension'], ['抄袭', 'plagiarism'],
+    ['字数', 'word count|word limit'], ['评分标准', 'rubric|marking criteria'], ['选择题', 'multiple choice|mcq'], ['简答题', 'short answer'], ['案例', 'case study|case'],
+    ['课本', 'textbook'], ['教材', 'textbook'], ['练习', 'exercise|practice', 0.3], ['定义', 'definition|define', 0.3], ['区别', 'difference|different', 0.3], ['步骤', 'step', 0.3],
+  ];   // 第三项 0.3：老师嘴边常挂着的泛泛的词（for example、important…），单靠它不算搜到，和别的词一起出现时才加一点分
+  const UNIT_ZH = { '章': 'chapter', '周': 'week', '讲': 'lecture', '课': 'lecture', '单元': 'unit|topic', '题': 'question', '部分': 'part|section' };
+  const NUM_EN = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'];
+  const NUM_ZH = '零一二三四五六七八九十';
+  function zhNum(x) {
+    if (/^\d+$/.test(x)) return Number(x);
+    x = x.replace(/两/g, '二');
+    if (x.length === 1) return NUM_ZH.indexOf(x);
+    if (x[0] === '十') return 10 + (x[1] ? NUM_ZH.indexOf(x[1]) : 0);
+    if (x[1] === '十') return NUM_ZH.indexOf(x[0]) * 10 + (x[2] ? NUM_ZH.indexOf(x[2]) : 0);
+    return -1;
+  }
+  function lexicon(sessions, course) {
+    const dict = [], seen = new Set(), boost = new Set();
+    const put = (zh, en, mult) => {
+      en = String(en == null ? '' : en).trim(); if (!en || !/[A-Za-z]/.test(en)) return;
+      wordsOf(en).forEach(w => { if (!STOP.has(w) && w.length > 1) boost.add(stem(w)); });
+      // 中文写了几种说法的（商誉 / 商誉减值），拆开各算一条
+      for (const z of low(zh).split(/[\/、，,；;（）()｜|]+/)) {
+        const k = z.replace(/\s+/g, ''); if (k.length < 2 || !CJK.test(k) || k.length > 16) continue;
+        const key = k + '\n' + low(en); if (seen.has(key)) continue;
+        seen.add(key); dict.push({ zh: k, en, mult });
+      }
+    };
+    for (const s of list(sessions)) {
+      for (const x of list(s && s.brief && s.brief.terms)) if (x) put(x.zh, x.en, 1.5);
+      const g = s && s.glossary;
+      if (g && typeof g === 'object' && !Array.isArray(g)) for (const en of Object.keys(g)) put(g[en], en, 1.5);
+    }
+    for (const en of list(course && course.glossary)) wordsOf(en).forEach(w => { if (!STOP.has(w) && w.length > 1) boost.add(stem(w)); });
+    return { dict, boost };
+  }
+
+  // 提问时的口头话：从中文问题里拿掉，剩下的才拿去对术语、对中文译文
+  const ZH_STOP = ['哪一节课', '哪节课', '哪一节', '哪一讲', '哪节', '哪次课', '这门课', '什么时候', '是什么', '是不是', '有没有', '能不能', '可不可以', '为什么', '怎么样', '怎么', '怎样', '如何', '什么', '哪些', '哪个', '哪里', '多少',
+    '老师', '教授', '讲过', '讲了', '讲到', '讲的', '说过', '说了', '说的', '提到', '提过', '说到', '课上', '上课', '时候', '一下', '请问', '帮我', '告诉我', '告诉', '解释', '可以', '一遍', '列出来', '列出', '出来', '原话', '出处',
+    '这个', '那个', '这些', '那些', '我们', '你们', '他们', '还是', '以及', '关于', '或者', '如果', '就是', '然后', '所以', '因为', '应该', '需要', '已经', '现在', '最近', '几节课', '都讲'];
+  // 单个字只拿掉语气词和「的」「了」：别的字（会、给、或、就…）在术语里很常见（会计、供给、或有负债、就业），不能拿来断开
+  const ZH_STOP1 = '的了吗呢吧啊呀';
+  function zhChunks(q) {
+    let s = q;
+    for (const w of ZH_STOP) s = s.split(w).join(' ');
+    const out = [];
+    for (const piece of s.split(/[^\u3400-\u9fff]+/)) {
+      let cur = '';
+      for (const ch of piece) { if (ZH_STOP1.includes(ch)) { if (cur.length >= 2) out.push(cur); cur = ''; } else cur += ch; }
+      if (cur.length >= 2) out.push(cur);
+    }
+    return out;
+  }
+  // 两段文字最长的公共连续片段有多长
+  function common(a, b) {
+    let best = 0;
+    for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) {
+      let k = 0;
+      while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k]) k++;
+      if (k > best) best = k;
+    }
+    return best;
+  }
+
+  /* ---------- 从问题里取要找的东西 ----------
+     units(问题, lexicon) → [{ kind, key, mult }]
+       kind 'w'：一个英文词（词干）；'p'：一个英文词组（几个词干连着出现）；'z'：一小段中文（去有中文译文的句子里找）
+       mult：这一项有多要紧（专业词、从术语表对过来的更高） */
+  function units(question, lex) {
+    const q = low(question), out = new Map();
+    const dict = (lex && lex.dict) || [], boost = (lex && lex.boost) || new Set();
+    const add = (kind, key, mult) => {
+      if (!key || out.size >= 70) return;
+      const id = kind + ':' + key, u = out.get(id);
+      if (u) { if (mult > u.mult) u.mult = mult; } else out.set(id, { kind, key, mult });
+    };
+    const content = w => w.length > 1 && !isDigit(w[0]) && !STOP.has(w);
+    // 一个英文说法：单个词就是一个词；几个词的话整个词组算一项，里面每个实词再各算一项（分量轻一些）
+    const addEn = (en, mult) => {
+      const ws = wordsOf(en); if (!ws.length) return;
+      if (ws.length === 1) { if (content(ws[0])) add('w', stem(ws[0]), mult); return; }
+      add('p', ws.map(stem).join(' '), mult);
+      ws.forEach(w => { if (content(w)) add('w', stem(w), mult * 0.7); });
+    };
+    // ① 问题里直接写的英文词；挨着的两个词（goodwill impairment、IAS 36、week 3）另算一个词组
+    {
+      const re = new RegExp(WORD.source, 'g'), s = q.replace(/['’]s\b/g, '  ');
+      let m, prev = null;
+      while ((m = re.exec(s))) {
+        const w = m[0], st = stem(w), num = isDigit(w[0]);
+        if (content(w)) add('w', st, boost.has(st) ? 1.6 : 1);
+        if (prev && /^[\s\-]*$/.test(s.slice(prev.end, m.index)) && content(prev.w) && (content(w) || num)) {
+          add('p', prev.st + ' ' + st, 1);
+          const k = num ? Number(w) : NUM_EN.indexOf(w);
+          if (num && k >= 1 && k <= 20) add('p', prev.st + ' ' + stem(NUM_EN[k]), 1);       // week 3 → week three
+          else if (!num && k >= 1) add('p', prev.st + ' ' + k, 1);                            // chapter three → chapter 3
+        }
+        prev = { w, st, end: m.index + w.length };
+      }
+    }
+    if (!CJK.test(q)) return Array.from(out.values());
+    // ② 第 3 章 / 第三周 → chapter 3、chapter three
+    {
+      const re = /第\s*(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(单元|部分|章|周|讲|课|题)/g;
+      let m;
+      while ((m = re.exec(q))) {
+        const k = zhNum(m[1]); if (!(k >= 0)) continue;
+        for (const w of UNIT_ZH[m[2]].split('|')) {
+          add('p', stem(w) + ' ' + k, 1.4);
+          if (k <= 20) add('p', stem(w) + ' ' + stem(NUM_EN[k]), 1.4);
+          add('w', stem(w), 0.4);
+        }
+      }
+    }
+    // ③ 术语表 / 常用词表里的中文说法整个出现在问题里
+    const covered = [];
+    const whole = (zh, en, mult) => {
+      let at = q.indexOf(zh), any = false;
+      while (at >= 0) { covered.push([at, at + zh.length]); any = true; at = q.indexOf(zh, at + 1); }
+      if (any) en.split('|').forEach(x => addEn(x, mult));
+      return any;
+    };
+    const rest = [];
+    for (const d of dict) if (!whole(d.zh, d.en, d.mult)) rest.push(d);
+    for (const [zh, en, mult] of CLASSROOM) whole(zh, en, mult || 1);
+    // ④ 只对上一半的（问「减值」，术语表里是「商誉减值」）：分量减半；已经被 ③ 整个对上的那几个字不再重复用
+    const chunks = zhChunks(q);
+    const free = c => { const at = q.indexOf(c); return at < 0 || !covered.some(([a, b]) => at >= a && at + c.length <= b); };
+    const loose = [];
+    for (const d of rest) {
+      let best = 0;
+      for (const c of chunks) { if (!free(c)) continue; const k = common(c, d.zh); if (k > best) best = k; }
+      if (best >= 2 && best * 2 >= d.zh.length) loose.push({ d, r: best / d.zh.length });
+    }
+    loose.sort((a, b) => b.r - a.r).slice(0, 8).forEach(x => addEn(x.d.en, x.d.mult * 0.5));
+    // ⑤ 中文本身：去带中文译文的句子里找（两个字一组；整个词不长的话也整个找一次）
+    let z = 0;
+    for (const c of chunks) {
+      if (c.length <= 6 && z < 24) { add('z', c, 1); z++; }
+      for (let i = 0; i + 2 <= c.length && c.length > 2 && z < 24; i++) { add('z', c.slice(i, i + 2), 0.5); z++; }
+    }
+    return Array.from(out.values());
+  }
+
+  /* ---------- 把所有句子摆开 ----------
+     corpus(number() 的结果) → 一句一个 { si（第几段录音）, g, set（词干）, str（词干连成的一串）, zh（有中文时的原文） }。空档占位句不算。 */
+  function corpus(numbered) {
+    const sents = [];
+    list(numbered).forEach((x, si) => {
+      for (const g of sentencesOf(x.s)) {
+        const raw = low([g.en, g.zh].filter(Boolean).join(' ')).replace(/['’]s\b/g, '');
+        const ws = (raw.match(WORD) || []).map(stem);
+        sents.push({ si, g, set: new Set(ws), str: ' ' + ws.join(' ') + ' ', zh: CJK.test(raw) ? raw : '' });
+      }
+    });
+    return sents;
+  }
+
+  /* ---------- 打分 ----------
+     rank(units, corpus) → [{ k（句子下标）, score }]，分高的在前。
+     一句的分 = 它命中的每一项「少见程度 × 要紧程度」加起来（同一项命中几次只算一次）；
+     越少见的词分越高，三成以上的句子里都有的词不算；前后两句里另外命中的项算一半（老师一个意思常常分两三句说）；总分太低的不要。 */
+  function rank(us, sents) {
+    const N = list(sents).length;
+    us = list(us);
+    if (!N || !us.length) return [];
+    const vocab = new Set();
+    for (const s of sents) s.set.forEach(w => vocab.add(w));
+    const byStem = new Map();
+    us.forEach((u, ui) => {
+      if (u.kind !== 'w') return;
+      vocab.forEach(v => { const f = alike(u.key, v); if (!f) return; let l = byStem.get(v); if (!l) byStem.set(v, l = []); l.push([ui, f]); });
+    });
+    const others = us.map((u, ui) => ({ u, ui })).filter(x => x.u.kind !== 'w');
+    const hits = new Array(N), df = new Array(us.length).fill(0);
+    sents.forEach((s, k) => {
+      let h = null;
+      const put = (ui, f) => { if (!h) h = new Map(); if ((h.get(ui) || 0) < f) h.set(ui, f); };
+      s.set.forEach(w => { const l = byStem.get(w); if (l) for (const [ui, f] of l) put(ui, f); });
+      for (const { u, ui } of others) {
+        if (u.kind === 'p' ? s.str.includes(' ' + u.key + ' ') : !!(s.zh && s.zh.includes(u.key))) put(ui, 1);
+      }
+      if (h) { hits[k] = h; h.forEach((f, ui) => { df[ui]++; }); }
+    });
+    const weight = us.map((u, ui) => (!df[ui] || (N >= 40 && df[ui] / N > 0.3) ? 0 : Math.log(1 + N / df[ui]) * u.mult));
+    const out = [];
+    for (let k = 0; k < N; k++) {
+      const h = hits[k]; if (!h) continue;
+      let score = 0;
+      h.forEach((f, ui) => { score += weight[ui] * f; });
+      if (score <= 0) continue;
+      const near = new Map();
+      for (let d = -AROUND; d <= AROUND; d++) {
+        const j = k + d, hj = d && j >= 0 && j < N && sents[j].si === sents[k].si ? hits[j] : null;
+        if (hj) hj.forEach((f, ui) => { if (!h.has(ui) && (near.get(ui) || 0) < f) near.set(ui, f); });
+      }
+      near.forEach((f, ui) => { score += weight[ui] * f * 0.5; });
+      if (N >= 40 && score < MIN) continue;
+      out.push({ k, score });
+    }
+    return out.sort((a, b) => b.score - a.score || a.k - b.k);
+  }
+
+  // 给 AI 看的一行：和「问这段录音」里的写法一样（行首方括号里是时间）
+  function line(g) {
+    const en = String(g.en || '').replace(/\s+/g, ' ').trim(), zh = String(g.zh || '').replace(/\s+/g, ' ').trim();
+    const clip = t => (t.length > LINE ? t.slice(0, LINE) + '…' : t);
+    return `[${fmt(g.t)}]${g.important ? '【老师强调】' : ''}${g.starred ? '【学生标记重点】' : ''}${g.confused ? '【学生没听懂】' : ''} ${clip(en || zh)}${en && zh ? '\n　' + clip(zh) : ''}`;
+  }
+  const HEAD = '## 按这次的问题在逐句转写里搜到的老师原话';
+
+  /* ---------- 挑片段、拼成材料 ----------
+     pick(rank 的结果, corpus, number 的结果, { limit, places }) → { text, places, sentences, sessions }
+     从分最高的开始取（最多取 places 次），每次带前后各 AROUND 句，挨着的并成一处；分数不到最高分三成的不要；合计不超过 limit 个字。 */
+  function pick(cands, sents, numbered, { limit = LIMIT, places = PLACES, note = '' } = {}) {
+    const none = { text: '', places: 0, sentences: 0, sessions: 0 };
+    cands = list(cands);
+    if (!cands.length) return none;
+    const floor = cands[0].score * 0.3;
+    const chosen = [];                 // [{ si, a, b }]：句子下标的闭区间
+    const taken = new Set();           // 已经带上的句子
+    const build = () => {
+      const bySi = new Map();
+      for (const c of chosen) { let l = bySi.get(c.si); if (!l) bySi.set(c.si, l = new Set()); for (let k = c.a; k <= c.b; k++) l.add(k); }
+      const blocks = [], sis = Array.from(bySi.keys()).sort((a, b) => a - b);
+      let count = 0, runs = 0;
+      for (const si of sis) {
+        const ks = Array.from(bySi.get(si)).sort((a, b) => a - b), rows = [];
+        ks.forEach((k, i) => { if (!i || k !== ks[i - 1] + 1) runs++; if (i && k !== ks[i - 1] + 1) rows.push('……'); rows.push(line(sents[k].g)); });
+        count += ks.length;
+        blocks.push(`### 录音${numbered[si].n}（${numbered[si].head}）\n${rows.join('\n')}`);
+      }
+      return { n: count, runs, sessions: sis.length,
+        text: `${HEAD}\n（程序按关键词从逐句转写里搜出来的 ${runs} 处片段，每处带前后两句，中间隔着「……」；语音识别可能有错字。这不是完整转写：片段之外老师讲了什么你不知道，不要猜。${note}）\n\n${blocks.join('\n\n')}` };
+    };
+    let size = 200 + note.length, miss = 0;
+    for (const c of cands) {
+      if (chosen.length >= places || c.score < floor || miss >= 6) break;
+      const si = sents[c.k].si;
+      let a = c.k, b = c.k;
+      while (a > 0 && c.k - (a - 1) <= AROUND && sents[a - 1].si === si) a--;
+      while (b < sents.length - 1 && (b + 1) - c.k <= AROUND && sents[b + 1].si === si) b++;
+      let cost = chosen.some(x => x.si === si) ? 4 : numbered[si].head.length + 16, fresh = 0;
+      for (let k = a; k <= b; k++) if (!taken.has(k)) { cost += line(sents[k].g).length + 1; fresh++; }
+      if (!fresh) continue;           // 这一句和它的前后句已经全在别的片段里了
+      if (size + cost > limit) { miss++; continue; }
+      size += cost; chosen.push({ si, a, b });
+      for (let k = a; k <= b; k++) taken.add(k);
+    }
+    if (!chosen.length) return none;
+    let r = build();
+    while (r.text.length > limit && chosen.length > 1) { chosen.pop(); r = build(); }   // 估算万一偏小：从分最低的那处开始去掉
+    if (r.text.length > limit) return none;
+    return { text: r.text, places: r.runs, sentences: r.n, sessions: r.sessions };
+  }
+
+  /* ---------- 一步到位 ----------
+     search({ question, prev, numbered, course, limit }) → { text, sentences, sessions, places, searched, viaPrev }
+     text 是放在材料最后的那一节（每次提问都不一样，所以必须排在不变的材料后面，前面的大段才能命中 DeepSeek 的缓存）。
+     prev：上一个问题。这次的问题一句都没搜到时（「为什么？」「能举个例子吗？」这种追问没有能搜的词）退回去按上一个问题搜，并在材料和回答下面都写明。
+     searched：这门课有几段录音有逐句转写；为 0 时 text 是空的（没东西可搜，什么都不用说）。 */
+  function search({ question, prev, numbered, course, limit, places } = {}) {
+    numbered = list(numbered);
+    const sents = corpus(numbered);
+    const searched = new Set(sents.map(s => s.si)).size;
+    const empty = { text: '', sentences: 0, sessions: 0, places: 0, searched, viaPrev: false };
+    if (!searched) return empty;
+    const lex = lexicon(numbered.map(x => x.s), course);
+    const opts = { limit: Math.max(1500, Math.floor(limit || LIMIT)), places: places || PLACES };
+    let got = pick(rank(units(question, lex), sents), sents, numbered, opts), viaPrev = false;
+    if (!got.sentences && prev && low(prev) !== low(question)) {
+      const again = pick(rank(units(prev, lex), sents), sents, numbered, Object.assign({ note: '注意：这次的问题在转写里一句都没搜到，下面是按学生上一个问题搜到的；和这次的问题无关就不要引用，并告诉学生这次问的在录音原话里没搜到。' }, opts));
+      if (again.sentences) { got = again; viaPrev = true; }
+    }
+    if (!got.sentences) {
+      return Object.assign(empty, { text: `${HEAD}\n（按这次的问题在这门课 ${searched} 段录音的逐句转写里没有搜到相关的句子。老师具体是怎么说的、在哪段录音的什么时间说的，你都不知道：不要编原话、录音编号和时间。可以根据上面的速览和笔记回答，并告诉学生「录音原话里没搜到」，建议换个说法或者用英文关键词再问一次。）` });
+    }
+    return { text: got.text, sentences: got.sentences, sessions: got.sessions, places: got.places, searched, viaPrev };
+  }
+  // 回答下面那行「这次读了什么」里，说原话的那一小段（如实写；没有逐句转写可搜时什么都不写）
+  function usedLabel(res, hasBriefs) {
+    if (!res || !res.searched) return '';
+    if (res.sentences) return `${res.viaPrev ? '这次的问题在原话里没搜到，按上一个问题在 ' : ''}${res.sessions} 段录音里搜到的 ${res.sentences} 句原话`;
+    return hasBriefs ? '原话里没搜到相关的句子，下面只根据速览回答' : '录音的原话里没搜到相关的句子';
+  }
+  // 加在系统提示词最后（材料后面）
+  const RULE = '\n\n【引用老师原话】材料最后「搜到的老师原话」是程序按这次的问题从逐句转写里搜出来的片段，不是完整转写。回答里用到其中的话、或者说到老师是在哪段录音什么时间讲的，就在那句话后面写（录音3 12:30）这种括号：编号照抄片段标题或速览标题里的「录音N」，时间照抄行首方括号里的；一个括号只写一个编号，同一段录音的几个时间用顿号隔开。只能写材料里真的出现过的编号和时间。材料里写着没搜到、或者搜到的片段答不了这个问题，就直接告诉学生「录音原话里没搜到」，再根据速览和笔记回答，不要编老师的原话、编号和时间。「录音3」这种编号学生看不懂，只许写在这种括号里（界面会把它换成那段录音的名字）；正文里要说是哪节课，用它的日期或标题。';
+
+  /* ---------- 认出回答里的出处 ----------
+     cites(文字) → [{ run, n, start, end, ls, le, t }]
+       n：录音编号；t：秒（光写了编号没写时间是 null）；start–end：换成按钮时要换掉的那一截；
+       ls–le：「录音3」这几个字的位置（同一个编号后面接着写的第二个、第三个时间没有，是 -1）；run：同一个编号带出来的算一组。
+     认：（录音3 12:30）、录音 3，12:30、录音3 · 12:30、录音3（12:30）、录音3 12:30、15:02；
+     不认：录音 12:30（那是没带编号的时间）、录音3分钟、录音1234。 */
+  const SEP = ' \t·•,，、:：的在第于@-–—(（[【', OPENS = { '(': ')', '（': '）', '[': ']', '【': '】' };
+  function timeAt(s, p) {
+    const m = /^(\d{1,3})[:：](\d{2})(?:[:：](\d{2}))?/.exec(s.slice(p, p + 12));
+    if (!m) return null;
+    const end = p + m[0].length, after = s[end] || '';
+    if (isDigit(after) || ((after === ':' || after === '：') && isDigit(s[end + 1] || ''))) return null;
+    const a = Number(m[1]), b = Number(m[2]), c = m[3] == null ? null : Number(m[3]);
+    if (b > 59 || (c != null && c > 59)) return null;
+    return { t: c == null ? a * 60 + b : a * 3600 + b * 60 + c, end };
+  }
+  function cites(text) {
+    const s = String(text == null ? '' : text), out = [], re = /录音\s*(\d{1,3})/g;
+    let m, run = 0;
+    while ((m = re.exec(s))) {
+      const ls = m.index, le = ls + m[0].length, n = Number(m[1]), next = s[le] || '';
+      if (!n || isDigit(next)) continue;
+      if ((next === ':' || next === '：') && isDigit(s[le + 1] || '') && isDigit(s[le + 2] || '')) continue;   // 「录音 12:30」
+      let p = le, k = 0, open = '';
+      while (p < s.length && k < 6 && SEP.includes(s[p])) { if (OPENS[s[p]]) open = s[p]; p++; k++; }
+      const tm = timeAt(s, p);
+      if (!tm) {
+        if (/^\s*(?:分|秒|小时|段|次|个|遍|条|句|年|月|日|号|％|%|\.\d|倍|页|行)/.test(s.slice(le, le + 4))) continue;   // 「录音3分钟」「录音3段」
+        out.push({ run: ++run, n, start: ls, end: le, ls, le, t: null });
+        continue;
+      }
+      let end = tm.end;
+      if (open && s[end] === OPENS[open]) end++;   // 录音3（12:30）：收尾的括号一起换掉
+      out.push({ run: ++run, n, start: ls, end, ls, le, t: tm.t });
+      for (;;) {   // 同一个编号后面接着写的时间：12:30、15:02
+        const j = /^[\s、，,~～\-–—和及至到]{1,4}/.exec(s.slice(end, end + 5)); if (!j) break;
+        const t2 = timeAt(s, end + j[0].length); if (!t2) break;
+        out.push({ run, n, start: end + j[0].length, end: t2.end, ls: -1, le: -1, t: t2.t });
+        end = t2.end;
+      }
+      re.lastIndex = end;
+    }
+    return out;
+  }
+  /* 时间对不对得上一句话：times 是这段录音每句开始的秒数。对得上 → 那一句开始的时间（离得最近的那句）；对不上 → null。
+     超出最后一句 30 秒以上（而且也超出了录音总长）就算越界。 */
+  function sentenceAt(times, t, duration) {
+    times = list(times);
+    if (!times.length || typeof t !== 'number' || !Number.isFinite(t) || t < 0) return null;
+    const last = times[times.length - 1];
+    if (t > Math.max(last + 30, Number(duration) || 0)) return null;
+    let lo = 0, hi = times.length - 1, at = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (times[mid] <= t) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    if (at < 0) return times[0];
+    if (at === times.length - 1) return times[at];
+    return t - times[at] <= times[at + 1] - t ? times[at] : times[at + 1];
+  }
+  /* resolver(这条回答记下的 { 编号: 录音 id }, index) → (n, t) => { id, t, name } 或 null。
+     先校验再给：编号要在这条回答的对照里、那段录音现在还在、时间对得上一句话。t 传 null 是光有编号的情况（只要录音在就行）。 */
+  function resolver(map, idx) {
+    return (n, t) => {
+      const id = map && map[n] != null ? String(map[n]) : '';
+      const s = id && idx && idx.get ? idx.get(id) : null;
+      if (!s) return null;
+      if (t == null) return { id, t: null, name: s.name };
+      const at = sentenceAt(s.times, t, s.duration);
+      return at == null ? null : { id, t: at, name: s.name };
+    };
+  }
+  /* parts(文字, resolve) → [{ text } | { id, t, label }]：校验过的出处单独成一项，其余原样是文字。
+     （录音3 12:30）整个括号里只有这一组出处、而且都校验过了：括号去掉（按钮自己就是一个整体）。 */
+  const JOINS = /^[\s、，,~～\-–—和及至到]*$/;
+  function parts(text, resolve) {
+    const s = String(text == null ? '' : text), hs = cites(s), out = [];
+    let pos = 0, lastRun = 0;
+    const total = {}, okN = {};
+    hs.forEach(h => { total[h.run] = (total[h.run] || 0) + 1; });
+    for (const h of hs) {
+      const r = h.start >= pos && resolve ? resolve(h.n, h.t) : null;
+      if (!r) continue;
+      if (h.start > pos) out.push({ text: s.slice(pos, h.start) });
+      const time = r.t == null ? '' : fmt(h.t);
+      out.push({ id: r.id, t: r.t, run: h.run, label: lastRun === h.run && time ? time : r.name + (time ? ' · ' + time : '') });
+      okN[h.run] = (okN[h.run] || 0) + 1; lastRun = h.run; pos = h.end;
+    }
+    if (pos < s.length) out.push({ text: s.slice(pos) });
+    for (let i = 1; i < out.length - 1; i++) {
+      if (out[i].id == null || out[i - 1].id != null) continue;
+      const run = out[i].run;
+      let j = i;
+      while (j + 2 < out.length && out[j + 1].id == null && JOINS.test(out[j + 1].text) && out[j + 2].id != null && out[j + 2].run === run) j += 2;
+      const a = out[i - 1], b = out[j + 1];
+      if (!b || b.id != null || okN[run] !== total[run]) { i = j; continue; }
+      const open = /([(（\[【])\s*$/.exec(a.text), rest = b.text.replace(/^\s+/, '');
+      if (open && rest[0] === OPENS[open[1]]) { a.text = a.text.slice(0, open.index); b.text = rest.slice(1); }
+      i = j;
+    }
+    return out.filter(p => p.id != null || p.text);
+  }
+  // 这条回答里用到了哪些编号（只留对照里有的）→ { 编号: 录音 id }；一个都没有 → null。跟着这条回答存起来，以后新录了课、编号变了也还对得上。
+  function cited(text, labels) {
+    const out = {}; let any = false;
+    for (const h of cites(text)) { const id = labels && labels[h.n]; if (id != null) { out[h.n] = String(id); any = true; } }
+    return any ? out : null;
+  }
+  /* 旧回答再发给 AI 当上文之前：把里面的编号换成现在的编号（中间新录过课、删过录音，编号会变）。
+     那段录音已经删了的、当时就是 AI 编出来的编号：换成不带编号的说法。不然旧编号会撞上现在的另一段录音，
+     AI 照着上文再引用一次，就成了一个「校验得过、但指错了录音」的出处。 */
+  function relabel(text, map, nowOf) {
+    const s = String(text == null ? '' : text); let out = '', pos = 0;
+    for (const h of cites(s)) {
+      if (h.ls < 0 || h.ls < pos) continue;
+      const id = map && map[h.n], nn = id != null && nowOf ? Number(nowOf[String(id)]) || 0 : 0;
+      if (nn === h.n) continue;
+      out += s.slice(pos, h.ls) + (nn ? '录音' + nn : id != null ? '已删除的录音' : '某段录音'); pos = h.le;
+    }
+    return out + s.slice(pos);
+  }
+  // 复制回答时：「录音3」换成那段录音的名字，别人（和以后的自己）才看得懂
+  function plain(text, resolve) {
+    const s = String(text == null ? '' : text); let out = '', pos = 0;
+    for (const h of cites(s)) {
+      if (h.ls < 0 || h.ls < pos) continue;
+      const r = resolve ? resolve(h.n, null) : null;
+      if (!r) continue;
+      out += s.slice(pos, h.ls) + '「' + r.name + '」'; pos = h.le;
+    }
+    return out + s.slice(pos);
+  }
+
+  /* ---------- 界面：把回答里校验过的出处换成能点的小按钮（.tref.cref，带 data-sid / data-t） ----------
+     和 Timeline.linkify 一个走法：只动文字节点，代码块、链接、按钮里的不碰；换过的不会再换。 */
+  const SKIP = { CODE: 1, PRE: 1, A: 1, BUTTON: 1, SCRIPT: 1, STYLE: 1, TEXTAREA: 1 };
+  function linkify(root, resolve) {
+    if (!root || !root.childNodes || !resolve) return 0;
+    const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return 0;
+    const nodes = [];
+    (function walk(el) {
+      for (const n of Array.from(el.childNodes || [])) {
+        if (n.nodeType === 3) { if (/录音\s*\d/.test(n.nodeValue || '')) nodes.push(n); }
+        else if (n.nodeType === 1) {
+          if (SKIP[String(n.tagName || '').toUpperCase()]) continue;
+          walk(n);
+        }
+      }
+    })(root);
+    let count = 0;
+    for (const node of nodes) {
+      const ps = parts(node.nodeValue, resolve);
+      if (!ps.some(p => p.id != null)) continue;
+      const parent = node.parentNode; if (!parent) continue;
+      for (const p of ps) {
+        if (p.id == null) { parent.insertBefore(doc.createTextNode(p.text), node); continue; }
+        const b = doc.createElement('button');
+        b.setAttribute('type', 'button');
+        b.className = 'tref cref';
+        b.setAttribute('data-sid', p.id);
+        if (p.t != null) b.setAttribute('data-t', String(p.t));
+        b.textContent = p.label;
+        parent.insertBefore(b, node);
+        count++;
+      }
+      parent.removeChild(node);
+    }
+    return count;
+  }
+
+  return { LIMIT, PLACES, RULE, stem, alike, number, listing, index, lexicon, units, corpus, rank, pick, search, usedLabel, cites, sentenceAt, resolver, parts, cited, relabel, plain, linkify };
+})();
+
+/* ======================================================================
    问 AI：围绕笔记 / 课件 / 全部录音；只有「老师刚才问了什么」这个快捷按钮只用最近一分钟的录音
    ====================================================================== */
 const CHAT_WINDOWS = [[0, '不限'], [10, '10秒'], [30, '30秒'], [60, '1分'], [120, '2分'], [180, '3分'], [300, '5分']];
@@ -2112,7 +2674,9 @@ const Chat = (() => {
      opts.session：问这段录音——聊天记录存在这段录音上，材料是它的速览 + 全部转写（+ opts.note：挂着这段录音的笔记和它的课件，只当材料）
      opts.onSeek(t)：回答里的时间被点了；opts.ask：装好后立刻替用户发出这个问题
      opts.scope：「AI 会读」那一行的说明，纯文字（这里统一转义，调用方不要自己 esc）；
-     opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra() 可以返回字符串，也可以返回 { text, label } */
+     opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra({ question, prev, scale }) 可以返回字符串，也可以返回 { text, label, tail, cite }
+       （tail：每次提问都不一样的那部分材料，排在所有材料的最后；cite：{ labels: { 编号: 录音 id }, index }，回答里的出处靠它校验）
+     opts.recall：课程级问 AI 用（翻原话）——{ index(ids) → Promise<Map> }，装好时读一次，旧回答里的出处才点得动 */
   // 问这段录音时加：让 AI 把录音位置写成（录音 12:30），界面才分得清哪些是录音位置、哪些是钟点（周五 17:00 前交）
   const CITE_TIME = '\n\n【引用录音位置】说到老师在录音里哪儿讲的，把时间写成（录音 12:30）这种样子，时间照抄转写行首的。作业截止、上课钟点这类不是录音位置的时间，照常写，不要加「录音」两个字。';
   // 正在回答的录音 id → 那次请求的 AbortController。同一段录音的另一个聊天框（抽屉关了又开、换页面再回来）这时不能拿库里的旧记录顶掉内存里的，
@@ -2121,7 +2685,7 @@ const Chat = (() => {
   const wipes = new Map();       // 聊天记录被「清空」过几次（表名:id → 次数）：清空以后才写完的回答不再放回去、不再存库
   const STALL_MS = 90000;        // 回答这么久一点动静都没有（思考内容、排队心跳都算动静）：当作连接挂住了，自己停下
 
-  function mount(host, { note, course, session, onSeek, ask, getLive, getPage, getFileIds, getExtra, extraLabel, compact, suggestions, scope: scopeText } = {}) {
+  function mount(host, { note, course, session, onSeek, ask, getLive, getPage, getFileIds, getExtra, extraLabel, compact, suggestions, scope: scopeText, recall } = {}) {
     const store = session || note || course; // 聊天记录存在录音 / 笔记里；都没有就存在课程里
     store.chat = store.chat || [];
     let busy = null;
@@ -2177,6 +2741,25 @@ const Chat = (() => {
       if (!o) return;
       $$('.msg.assistant:not(.busy) > .msg-body', log).forEach(el => { try { Timeline.linkify(el, o); } catch (e) {} });
     };
+    /* 课程级问 AI（翻原话）：回答里的（录音3 12:30）校验过以后换成「录音名 · 12:30」的小按钮。
+       每条回答自己记着当时的 { 编号: 录音 id }（m.cites），所以后来新录了课、编号变了也不会点错；
+       那段录音被删了、时间对不上一句话的，保持普通文字。citeIdx 还没读出来时先不换，读到了再画一遍。 */
+    let citeIdx = null;
+    const citeOf = m => (recall && citeIdx && m && m.cites && typeof Recall !== 'undefined' ? Recall.resolver(m.cites, citeIdx) : null);
+    const linkCites = () => {
+      if (!recall || !citeIdx) return;
+      $$('.msg.assistant[data-mi]', log).forEach(el => {
+        const r = citeOf(store.chat[Number(el.dataset.mi)]), body = r && el.querySelector('.msg-body');
+        if (body) { try { Recall.linkify(body, r); } catch (e) {} }
+      });
+    };
+    const openCite = async (id, t) => {
+      let s = null;
+      try { s = await DB.get('sessions', id); } catch (e) {}
+      if (!s) { toast('这段录音已经被删除了，跳不过去。', 5000); return; }
+      try { if (t != null && typeof SessionJump !== 'undefined' && SessionJump.set) SessionJump.set(id, t); } catch (e) {}
+      location.hash = 'session-' + id;
+    };
     const seekTo = t => {
       if (session) { if (onSeek) { try { onSeek(t); } catch (e) {} } return; }
       const ids = note ? noteSessionIds(note) : [];
@@ -2200,8 +2783,9 @@ const Chat = (() => {
         return `<div class="msg assistant" data-mi="${i}"><div class="msg-body">${md(m.content)}</div>${hint}${acts ? `<div class="msg-acts">${acts}</div>` : ''}</div>${next}`;
       }).join('')
         : session ? `<div class="chat-empty"><b>围绕这段录音提问</b><br>回答里的时间可以点，点一下就跳到那一句回听。${noKey()}</div>`
+        : recall ? `<div class="chat-empty"><b>围绕这门课提问</b><br>问「老师讲过 XX 吗」「哪节课说了 XX」这种细节时，会去这门课所有录音的逐句转写里找老师的原话。回答里带的出处可以点，点一下跳到那段录音的那一句。${noKey()}</div>`
         : `<div class="chat-empty"><b>围绕${note ? '这份笔记' : '这门课'}提问</b><br>解释、总结、翻译、出题都行。上课时点「老师刚才问了什么」，只用最近一分钟的录音来回答，又快又省。${noKey()}</div>`;
-      linkTimes();
+      linkTimes(); linkCites();
       if (busy) log.insertAdjacentHTML('beforeend', `<div class="msg assistant busy">${busyHTML()}</div>`);
       else if (elsewhere()) log.insertAdjacentHTML('beforeend', '<div class="msg assistant busy"><span class="spin"></span> <span class="hint">上一个问题还在回答，写完会显示在这里…</span> <button type="button" class="btn small" data-stop-else>停止</button></div>');
       if (stick || !busy) log.scrollTop = log.scrollHeight;
@@ -2211,6 +2795,8 @@ const Chat = (() => {
     // 聊天记录里的点击统一在这里接（时间、追问、复制、重新回答），整段重画以后不用重新绑
     log.addEventListener('click', e => {
       const el = e.target && e.target.closest ? e.target : null; if (!el) return;
+      const cr = el.closest('.cref');
+      if (cr) { if (!cr.closest('.msg.busy') && cr.dataset.sid) { const t = cr.dataset.t == null ? null : Number(cr.dataset.t); openCite(cr.dataset.sid, isFinite(t) ? t : null); } return; }
       const tr = el.closest('.tref');
       if (tr) { if (tr.closest('.msg.busy')) return; const t = Number(tr.dataset.t); if (isFinite(t)) seekTo(t); return; }
       // 别的聊天框里那次回答（抽屉重建过、换过页面）：在这里也能停。那边会照常收尾、存库，这边随后自己刷新
@@ -2222,7 +2808,7 @@ const Chat = (() => {
       const box = ab.closest('.msg'), m = box ? store.chat[Number(box.dataset.mi)] : null; if (!m) return;
       if (ab.dataset.act === 'copy') copyMsg(m); else if (ab.dataset.act === 'redo') redoLast();
     });
-    const copyMsg = async m => { try { await navigator.clipboard.writeText(peelNext(m.content).text); toast('已复制'); } catch (e) { toast('复制失败，长按文字手动复制'); } };
+    const copyMsg = async m => { try { const r = citeOf(m), body = peelNext(m.content).text; await navigator.clipboard.writeText(r ? Recall.plain(body, r) : body); toast('已复制'); } catch (e) { toast('复制失败，长按文字手动复制'); } };
     // 重新回答：删掉最后这条回答，用它上面那个问题重问一次（不再插一条用户消息）
     const redoLast = () => {
       if (busy) return;
@@ -2315,7 +2901,10 @@ const Chat = (() => {
       };
       const pg = wantRead && getPage ? await getPage() : null;   // 老师多半在讲你正在看的这一页，带上它回答才对得上
       /* compose(scale) → { context, noteLine }；scale 是材料上限的倍数，模型嫌太长时用 1/3 再来一次 */
-      let compose, canShrink = false;
+      let compose, canShrink = false, cite = null;
+      // 翻原话要按「这次的问题」去搜（重新回答、追问都是新的一次）；prev 是上一个问题，这次的问题里没有能搜的词时用
+      const asked = store.chat.filter(m => m.role === 'user').map(m => m.q || m.content);
+      const prevQ = asked[asked.length - (redo ? 2 : 1)] || '';
       if (!wantRead) {
         compose = async () => ({ context: '', noteLine: '直接聊 · 没读资料' });
       } else if (recentOnly) {
@@ -2339,8 +2928,10 @@ const Chat = (() => {
           const used = built.used.slice();
           let context = built.text;
           if (getExtra) {
-            const ex = await getExtra(), exObj = ex && typeof ex === 'object' ? ex : null;
-            context = [context, exObj ? exObj.text : ex].filter(Boolean).join('\n\n'); used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
+            const ex = await getExtra({ question: quote && !redo ? quote + '\n' + text : text, prev: prevQ, scale }), exObj = ex && typeof ex === 'object' ? ex : null;
+            // tail（按这次的问题搜到的原话）每次都不一样，排在最后：前面不变的大段材料才能命中 DeepSeek 的缓存
+            context = [context, exObj ? exObj.text : ex, exObj && exObj.tail].filter(Boolean).join('\n\n'); used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
+            cite = (exObj && exObj.cite) || null;
           }
           return { context, noteLine: used.length ? '读了：' + used.join('、') : session ? '没有可读的资料（这段录音还没有转写内容），按常识答的' : '没有可读的资料（笔记是空的，也没关联课件和录音），按常识答的' };
         };
@@ -2374,10 +2965,20 @@ const Chat = (() => {
       taken();   // 问题已经进了聊天记录：现在才清输入框（前面任何一步走不下去，打的字都还在）
       paint();
       // 上文：最近 8 条。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
-      const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.role === 'assistant' ? peelNext(m.content).text : m.content }));
+      // 旧回答里的（录音3 12:30）：编号换成这次材料里的编号（中间新录过课、删过录音，编号会变）；对不上任何录音的编号换成不带编号的说法
+      const nowOf = {};
+      if (cite && cite.labels) for (const n of Object.keys(cite.labels)) nowOf[String(cite.labels[n])] = Number(n);
+      const said = m => { const t = peelNext(m.content).text; try { return cite ? Recall.relabel(t, m.cites || {}, nowOf) : t; } catch (e) { return t; } };
+      const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.role === 'assistant' ? said(m) : m.content }));
+      // 这条回答用到了哪些录音编号：跟着回答存起来（m.cites），顺便把校验用的索引换成刚读到的
+      const keepCites = m => {
+        if (!cite) return m;
+        try { const c = Recall.cited(m.content, cite.labels); if (c) m.cites = c; if (cite.index) citeIdx = new Map([...(citeIdx || []), ...cite.index]); } catch (e) {}
+        return m;
+      };
       const ask = () => { alive(); return AI.deepseekStream({
         onAlive: alive,
-        system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。') + (session && wantRead ? CITE_TIME : '') + (wantNext ? NEXT_ASK : ''),
+        system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。') + (session && wantRead ? CITE_TIME : '') + (cite ? Recall.RULE : '') + (wantNext ? NEXT_ASK : ''),
         messages: [...history, { role: 'user', content: q }],
         thinking: opt.mode === 'deep', maxTokens: opt.mode === 'deep' ? 8000 : 1500, signal: busy.ctl.signal, purpose: 'chat',
         onThinking: opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
@@ -2398,14 +2999,14 @@ const Chat = (() => {
         if (!pe.text) throw new Error('AI 这次没有写出回答，再问一次试试');
         const am = { role: 'assistant', content: pe.text, t: Date.now(), note: [noteLine, opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') };
         if (wantNext && pe.next.length) am.next = pe.next;
-        add(am);
+        add(keepCites(am));
       } catch (e) {
         // 「重新回答」没成：原来那条回答放回去（它本身就是报错 / 聊天记录已被清空就不放了）
         const back = old && !old.err && store.chat.length ? old : null;
         if (busy.ctl.signal.aborted) {
           // 点了「停止」、或者太久没动静自己停下的：已经写出来的留着，标一下没写完（写到一半的追问标签不留）
           const part = hideNext(busy.text);
-          if (part) add({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, stalled ? '等了很久没有新内容，自动停下了，没写完' : '已停止，没写完'].filter(Boolean).join(' · ') });
+          if (part) add(keepCites({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, stalled ? '等了很久没有新内容，自动停下了，没写完' : '已停止，没写完'].filter(Boolean).join(' · ') }));
           else if (back) { add(back); if (stalled && !wiped()) toast('重新回答没成功：等了一分半 AI 没有回应。原来的回答还在，过一会儿再点一次「重新回答」。', 8000); }
           else if (stalled) add({ role: 'assistant', content: '（出错了：等了一分半 AI 一直没有回应，已经停下。可能是网络不好，也可能是 AI 服务正忙，过一会儿再问一次）', t: Date.now(), err: true });
           else add({ role: 'assistant', content: '（已停止）', t: Date.now(), err: true });
@@ -2456,6 +3057,12 @@ const Chat = (() => {
       if (k === 'quiz') return send('根据材料出 3 道考试风格的题（选择或计算），答案和解析直接写在每道题下面。', { read: true });
     });
     paint();
+    // 翻原话：读一次这门课的录音（名字、每句的时间），旧回答里的出处才能校验、才点得动
+    if (recall && recall.index) {
+      const ids = [];
+      store.chat.forEach(m => { if (m && m.cites) for (const n of Object.keys(m.cites)) ids.push(String(m.cites[n])); });
+      Promise.resolve().then(() => recall.index(ids)).then(ix => { if (!ix || !ix.get) return; citeIdx = new Map([...ix, ...(citeIdx || [])]); if (host.isConnected) paint(); }).catch(() => {});
+    }
     // 问这段录音：打开时把聊天记录换成库里最新的（原因同 send 里那一处）
     const reload = () => DB.get('sessions', session.id).then(cur => { if (cur && Array.isArray(cur.chat) && !busy && !answering.has(session.id) && host.isConnected && JSON.stringify(cur.chat) !== JSON.stringify(store.chat)) { store.chat = cur.chat; paint(); } else if (host.isConnected && !busy) paint(); }).catch(() => {});
     if (session) {
@@ -3825,43 +4432,78 @@ async function renderAsk(courseId) {
   if (here !== location.hash) return;
   try { localStorage.setItem('tingkeben.askCourse', course.id); } catch (e) {}
   view.innerHTML = `
-    <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课所有笔记的重点、截止日期、学习进度和每段课堂录音的速览</div></div>
+    <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课的笔记重点、截止日期、学习进度和每段录音的速览，并按你的问题去转写里找老师的原话</div></div>
       <div class="row">
         <select id="ak-c" aria-label="选择提问课程">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
     <div class="card ask-card" id="ak-chat"></div>`;
   $('#ak-c').onchange = e => { Nav.replace('ask-' + e.target.value); };
   const notes = (await DB.byIndex('notes', 'courseId', course.id)).sort((a, b) => a.createdAt - b.createdAt);
   if (here !== location.hash || !$('#ak-chat')) return;
+  // 这门课的全部录音，从早到晚编成 录音1、录音2…（给 AI 引用出处用；学生看到的是录音的名字）
+  const numberedRecs = async () => Recall.number(await DB.byIndex('sessions', 'courseId', course.id), fmtDate);
   Chat.mount($('#ak-chat'), {
     course,
-    scope: `「${course.name}」所有笔记和知识点掌握情况 + 截止日期 + 每段课堂录音的速览（不读课件原文和逐句转写；问具体某一讲，去那份笔记或那段录音里问更准）`,
+    scope: `「${course.name}」的笔记和掌握情况 + 截止日期 + 每段录音的速览 + 按你的问题在转写里搜到的老师原话（不读课件原文；细问某一讲，去那份笔记或那段录音里问更准）`,
     suggestions: ['最近有什么作业或考试要准备？', '最近几节课老师都讲了什么？', '我这门课的学习进度怎么样？哪些还没掌握？', '帮我安排下周的复习计划', '把这门课到现在的重点串起来讲一遍'],
     extraLabel: `这门课 ${notes.length} 份笔记的内容和掌握情况、截止日期`,
-    getExtra: async () => {
-      /* 这门课的课堂录音：只带每段的「课后速览」（从新到旧，合计不超过 4 万字），不带逐句转写。
-         每次提问时现读，刚整理好的速览马上读得到；没整理速览的只报个数，让 AI 能如实告诉学生。 */
-      let recTxt = '', recLabel = '';
+    recall: {
+      // 校验出处用：这门课现在的录音，加上旧回答里引用过、后来被挪到别的课的那几段
+      index: async ids => {
+        const idx = Recall.index(await numberedRecs());
+        for (const id of ids || []) {
+          if (idx.has(id)) continue;
+          let s = null;
+          try { s = await DB.get('sessions', id); } catch (e) {}
+          if (s) Recall.index(Recall.number([s], fmtDate)).forEach((v, k) => idx.set(k, v));
+        }
+        return idx;
+      },
+    },
+    getExtra: async ({ question, prev, scale = 1 } = {}) => {
+      /* 这门课的课堂录音，分两部分给：
+         ① 每段的「课后速览」（从新到旧，合计不超过 4 万字）。每次提问时现读，刚整理好的速览马上读得到；没整理速览的只报个数，让 AI 能如实告诉学生。
+         ② 按这次的问题，在所有录音的逐句转写里搜到的老师原话（Recall.search，最多 20 处、1.5 万字）。
+         顺序有讲究：笔记、速览这些不怎么变的放前面，今天几点、搜到的原话这些每次都变的放最后，前面一大段才能命中 DeepSeek 的缓存。
+         scale：模型嫌材料太长时用 1/3 再来一次，各部分的上限跟着缩。 */
+      let recTxt = '', tail = '', cite = null, briefs = 0;
+      let briefPart = '', nonePart = '', hitPart = '', missPart = '';   // 回答下面那行「读了什么」里，录音的几小段
       try {
-        const recs = (await DB.byIndex('sessions', 'courseId', course.id)).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
-        const blocks = []; let room = 40000, full = false, skipped = 0, none = 0;
-        for (const s of recs) {
+        const numbered = await numberedRecs();
+        const recs = numbered.slice().reverse();
+        const blocks = []; let room = Math.floor(40000 * scale), full = false, skipped = 0, none = 0;
+        for (const x of recs) {
+          const s = x.s;
           let bt = '';
           try { bt = s.brief && typeof Brief !== 'undefined' && Brief.text ? String(Brief.text(s) || '').trim() : ''; } catch (e) {}
           if (!bt) { if ((s.segments || []).length) none++; continue; }
-          const block = `### ${s.startedAt ? fmtDate(s.startedAt) + ' ' : ''}${s.title || '课堂录音'}\n${bt}`;
+          const block = `### 录音${x.n} · ${x.head}\n${bt}`;
           if (full || block.length > room) { full = true; skipped++; continue; }
           room -= block.length; blocks.push(block);
         }
+        briefs = blocks.length;
         if (blocks.length || none) {
+          const table = Recall.listing(numbered);
           recTxt = '## 这门课的课堂录音（每段的速览）\n'
-            + (blocks.length ? '（从新到旧；速览是 AI 整理的提纲，不是逐句转写，细节不够时让学生去那段录音里问）\n' + blocks.join('\n\n') : '')
+            + (table ? table + '\n\n' : '')
+            + (blocks.length ? '（下面从新到旧；速览是 AI 整理的提纲，不是逐句转写，细节不够时让学生去那段录音里问）\n' + blocks.join('\n\n') : '')
             + (skipped ? `\n\n（更早的 ${skipped} 段录音的速览放不下，没有给你）` : '')
             + (none ? `\n\n另有 ${none} 段录音还没整理速览，打开那段录音点「整理速览」后这里才读得到` : '');
-          recLabel = (blocks.length ? `${blocks.length} 段课堂录音的速览` : '') + (skipped ? `（更早的 ${skipped} 段放不下）` : '') + (none ? `${blocks.length ? '，' : ''}另有 ${none} 段录音还没整理速览` : '');
+          briefPart = (blocks.length ? `${blocks.length} 段课堂录音的速览` : '') + (skipped ? `（更早的 ${skipped} 段放不下）` : '');
+          nonePart = none ? `另有 ${none} 段录音还没整理速览` : '';
         }
+        // 搜原话出了岔子不能连累提问：这一块单独兜住，出错就当没搜（回答下面也不会写搜到了什么）
+        try {
+          const labels = {};
+          numbered.forEach(x => { labels[x.n] = x.s.id; });
+          cite = { labels, index: Recall.index(numbered) };
+          const hit = Recall.search({ question, prev, numbered, course, limit: Recall.LIMIT * scale });
+          tail = hit.text;
+          // 这次的问题搜到了：和速览并排写；没搜到、或者是按上一个问题搜的：放在最后单独说
+          if (hit.sentences && !hit.viaPrev) hitPart = Recall.usedLabel(hit, briefs > 0); else missPart = Recall.usedLabel(hit, briefs > 0);
+        } catch (e) { tail = ''; hitPart = ''; missPart = ''; }
       } catch (e) {}
       const dl = Deadlines.upcoming(12).map(d => `- ${new Date(d.due).toLocaleString('zh-CN')} · ${d.course || ''} · ${d.name}`).join('\n');
-      let notesTxt = '', budget = 60000;
+      let notesTxt = '', budget = Math.floor(60000 * scale);
       for (const n of notes) {
         const pg = Study.progress(n);
         const pts = n.study ? n.study.points.map(p => `  - ${(n.mastered || {})[p.id] ? '[已掌握]' : '[未掌握]'} ${p.title}`).join('\n') : '';
@@ -3869,8 +4511,12 @@ async function renderAsk(courseId) {
         notesTxt += `\n### 笔记：${n.title}（${fmtDate(n.createdAt)}，知识点掌握 ${pg.done}/${pg.total}）\n${pts}\n${body}\n`;
       }
       return {
-        text: `## 今天\n${new Date().toLocaleString('zh-CN')}\n\n## 截止日期\n${dl || '（没有记录）'}\n\n## 这门课的笔记\n${notesTxt || '（还没有笔记）'}${course.examDate ? `\n\n## 考试日期\n${course.examDate}` : ''}${recTxt ? '\n\n' + recTxt : ''}`,
-        label: `这门课 ${notes.length} 份笔记的内容和掌握情况、截止日期` + (recLabel ? '、' + recLabel : ''),
+        text: `## 这门课的笔记\n${notesTxt || '（还没有笔记）'}${course.examDate ? `\n\n## 考试日期\n${course.examDate}` : ''}${recTxt ? '\n\n' + recTxt : ''}\n\n## 截止日期\n${dl || '（没有记录）'}`,
+        tail: `## 今天\n${new Date().toLocaleString('zh-CN')}${tail ? '\n\n' + tail : ''}`,
+        // 例：这门课 5 份笔记的内容和掌握情况、截止日期、9 段课堂录音的速览 + 3 段录音里搜到的 24 句原话，另有 2 段录音还没整理速览
+        label: `这门课 ${notes.length} 份笔记的内容和掌握情况、截止日期` + (briefPart ? '、' + briefPart : '') + (hitPart ? (briefPart ? ' + ' : '、') + hitPart : '')
+          + (nonePart ? (briefPart || hitPart ? '，' : '、') + nonePart : '') + (missPart ? '；' + missPart : ''),
+        cite,
       };
     },
   });
