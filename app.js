@@ -491,7 +491,8 @@ function courseModal(course) {
 /* ---------- 课程页 ---------- */
 async function renderCourse(id, tab) {
   const here = location.hash;
-  if (!['files','notes','sessions'].includes(tab)) tab = 'files';
+  const hasTodos = typeof Todos !== 'undefined';   // 老师交代的事总表（todos.js）
+  if (!['files','notes','sessions'].concat(hasTodos ? ['todos'] : []).includes(tab)) tab = 'files';
   const [course, files, notes, sessions] = await Promise.all([DB.get('courses', id),
     ...['files','notes','sessions'].map(store => tab === store
       ? DB.byIndex(store, 'courseId', id) : DB.count(store, 'courseId', id).then(length => ({ length })))]);
@@ -515,6 +516,7 @@ async function renderCourse(id, tab) {
       <button data-tab="files" class="${tab === 'files' ? 'on' : ''}">课件 ${files.length}</button>
       <button data-tab="notes" class="${tab === 'notes' ? 'on' : ''}">笔记 ${notes.length}</button>
       <button data-tab="sessions" class="${tab === 'sessions' ? 'on' : ''}">课堂录音 ${sessions.length}</button>
+      ${hasTodos ? `<button data-tab="todos" class="${tab === 'todos' ? 'on' : ''}">交代的事<span id="c-todo-n"></span></button>` : ''}
     </div>
     <div id="tab-body"></div>`;
   $$('.course-tabs .on').forEach(b => b.setAttribute('aria-current','page'));
@@ -525,7 +527,11 @@ async function renderCourse(id, tab) {
   $('#c-mock').onclick = () => mockExamModal(course);
   $('#c-desk').onclick = () => openClassroom(course);
   const body = $('#tab-body');
-  if (tab === 'files') await renderFilesTab(course, body, files);
+  // 「交代的事」标签上的数字 = 这门课还没做完的条数（读的是各段录音的精简摘要，读不出就不写数字）
+  const todoN = n => { const el = $('#c-todo-n'); if (el && el.isConnected) el.textContent = n ? ' ' + n : ''; };
+  if (hasTodos && tab !== 'todos') Todos.countOpen(id).then(todoN).catch(() => {});
+  if (tab === 'todos') await Todos.renderCourse(course, body, todoN);
+  else if (tab === 'files') await renderFilesTab(course, body, files);
   else if (tab === 'notes') {
     notes.sort((a, b) => b.createdAt - a.createdAt);
     body.innerHTML = notes.length ? `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-export" title="选课件、笔记、录音，导出成 Word 讲义或者喂给 AI 的资料包">导出学习资料</button><button class="btn small primary" id="c-newnote">＋ 空白笔记</button></div><div class="card list">${notes.map(noteItem).join('')}</div>`
@@ -4084,6 +4090,13 @@ async function renderSession(id) {
         try { localStorage.setItem('tingkeben.briefFold', folded ? '1' : '0'); } catch (err) {}
         paintBrief();
       }
+    });
+    // 「老师交代的事」每条的勾、「加进截止」：只写这段录音的 todoEdits（todos.js），写完把卡片重画一遍
+    if (typeof Todos !== 'undefined') Todos.bind(briefHost, {
+      sid: id, session: s,
+      items: () => Todos.collect([s], course ? [course] : []),
+      after: saved => { if (!onPage()) return; if (saved) s.todoEdits = saved.todoEdits; paintBrief(); },
+      hear: x => { if (x.t != null) seekTo(x.t); },
     });
     let wanted = false, auto = false, running = false;
     try { wanted = !!Brief.wanted(id); running = !!Brief.running(id); auto = wanted && !running && !recordingNow && !!Brief.auto(s); } catch (e) {}

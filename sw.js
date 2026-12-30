@@ -14,7 +14,7 @@ const withV = p => abs(p) + '?v=' + V;
 const SHELL = [
   abs(''), abs('index.html'),
   withV('styles.css'), withV('device.js'), withV('db.js'), withV('sync.js'),
-  withV('extract.js'), withV('ai.js'), withV('interpreter.js'), withV('live.js'), withV('timeline.js'), withV('brief.js'), withV('retranscribe.js'), withV('study.js'), withV('schedule.js'), withV('export.js'), withV('transcript-import.js'), withV('home.js'), withV('playback.js'), withV('app.js'),
+  withV('extract.js'), withV('ai.js'), withV('interpreter.js'), withV('live.js'), withV('timeline.js'), withV('brief.js'), withV('todos.js'), withV('retranscribe.js'), withV('study.js'), withV('schedule.js'), withV('export.js'), withV('transcript-import.js'), withV('home.js'), withV('playback.js'), withV('app.js'),
   abs('manifest.webmanifest'), abs('campus.svg'),
   abs('icon-180.png'), abs('icon-192.png'), abs('icon-512.png'),
 ];

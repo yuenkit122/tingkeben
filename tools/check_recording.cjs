@@ -63,7 +63,7 @@ const make=()=>Object.assign(new LiveSession({}),{record:{id:'r1',highlights:[],
  assert.equal(s.pendingWrites.size,0);
  // 录音期间别处写到这条记录上的东西（课后速览、问这段录音的聊天、话题分段）不能被内存里的旧记录整条盖掉；补转的记号也不能丢
  {
-  let stored={id:'r1',title:'旧标题',highlights:[],confused:[],segments:[],brief:{v:1,tldr:'库里后来生成的速览'},chat:[{role:'user',content:'库里后来问的'}],topics:[{t:0,title:'库里的分段'}]};
+  let stored={id:'r1',title:'旧标题',highlights:[],confused:[],segments:[],brief:{v:1,tldr:'库里后来生成的速览'},chat:[{role:'user',content:'库里后来问的'}],topics:[{t:0,title:'库里的分段'}],todoEdits:{'480|交作业':{done:true,due:'2026-12-25',inDue:true}}};
   const puts=[];
   DB.patch=async (store,id,cb)=>{ if(store!=='sessions'||!stored||stored.id!==id) return null; const cur=structuredClone(stored); if(cb(cur)===false) return cur; stored=structuredClone(cur); return cur; };
   DB.put=async (store,obj)=>{ puts.push(store); if(store==='sessions') stored=structuredClone(obj); };
@@ -74,6 +74,7 @@ const make=()=>Object.assign(new LiveSession({}),{record:{id:'r1',highlights:[],
   assert.equal(stored.brief.tldr,'库里后来生成的速览'); assert.equal(stored.chat[0].content,'库里后来问的'); assert.equal(stored.topics[0].title,'库里的分段');
   assert.equal(stored.title,'录音时的标题','录音自己管的字段照常写');
   assert.equal(stored.segments[0].fix,'audio'); assert.equal(stored.segments[1].fixTried,true); assert.equal(stored.segments[1].gapSecs,20);
+  assert.deepEqual(stored.todoEdits,{'480|交作业':{done:true,due:'2026-12-25',inDue:true}},'接着录的时候，「老师交代的事」里勾掉的、确认过的截止日期不能被录音的保存冲掉');
   assert.equal(s.record.brief.tldr,'库里后来生成的速览','内存里那份也跟上，下次保存不会又变回旧的');
   assert.deepEqual(puts,[],'库里已有这条记录时在一个事务里读了再写，不整条覆盖');
   stored=null; s=make(); s.record={id:'r2',highlights:[],confused:[]}; await s.save();

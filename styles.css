@@ -3274,3 +3274,108 @@ html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
 }
 html.is-touch .tref.cref { font-size: 13.5px; padding: 1px 9px; }
 @media print { .tref.cref { color: #000; background: none; border-color: #999; } }
+
+/* ===== 2.9.0 老师交代的事：待办和截止日期总表 ===== */
+/* 一条待办：勾 · 类别 · 文字（下面是哪节课、截止日期）· 右边的小操作。窄屏时操作自己折到下一行，不把文字挤没 */
+.td-list { list-style: none; margin: 0; padding: 0; }
+.td-list .td-item {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 8px; padding: 4px 0;
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); font-size: 14.5px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.td-list .td-item:first-child { border-top: 0; }
+.td-item > .brief-kind { flex: none; margin-top: 8px; }
+.td-main { flex: 1 1 190px; min-width: 0; padding: 6px 0; }
+.td-main small { display: block; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
+.td-main .td-note { color: var(--faint); }
+.td-due { font-weight: 600; }
+.td-main .td-due { color: var(--accent); }
+.td-main .td-due.soon { color: var(--warn); }
+.td-main .td-due.late { color: var(--danger); }
+.td-item.done .td-text { color: var(--muted); text-decoration: line-through; }
+.td-item.done .td-main .td-due { color: var(--muted); font-weight: 400; }
+.td-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0 6px; margin-left: auto; min-height: 38px; }
+.td-acts .brief-mini, .td-hidden .brief-mini, .td-quote .brief-mini, .field .hint .brief-mini { min-height: 38px; padding: 6px 10px; }
+/* 勾：看着是个 22px 的圆圈，能点到的地方有 38px 见方 */
+.td-check {
+  -webkit-appearance: none; appearance: none; flex: none; display: grid; place-items: center; width: 38px; height: 38px; margin: 0 -4px 0 -8px; padding: 0;
+  border: 0; border-radius: 10px; background: none; color: transparent; cursor: pointer;
+}
+.td-check svg {
+  box-sizing: border-box; width: 22px; height: 22px; padding: 2px; border-radius: 50%; border: 1.6px solid var(--faint);
+  fill: none; stroke: currentColor; stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round;
+  transition: background-color .14s ease, border-color .14s ease;
+}
+.td-check:hover svg { border-color: var(--ok); }
+.td-check:active svg { background: color-mix(in srgb, var(--ok) 22%, transparent); }
+.td-check:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.td-check[aria-checked="true"] { color: var(--sheet); }
+.td-check[aria-checked="true"] svg { background: var(--ok); border-color: var(--ok); }
+.td-check:disabled { opacity: .55; cursor: default; }
+.td-hidden { margin: 6px 0 0; }
+
+/* 课程页的总表 */
+.td-board { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; min-width: 0; }
+.td-board-top { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 14px; }
+.td-board-top .hint { flex: 1 1 260px; min-width: 0; margin: 0; }
+.td-board-top .btn { flex: none; min-height: 38px; }
+.td-board > .hint { margin: 0; }
+.td-ics-tip { font-size: 12.5px; }
+.td-group { padding: 10px 16px; min-width: 0; }
+.td-group > h3, .td-group > summary {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 0; border: 0; min-height: 38px;
+  font-size: 14px; font-weight: 650; color: var(--ink); letter-spacing: 0;
+}
+.td-group > h3::before { display: none; }
+.td-group > h3 span, .td-group > summary span { font-size: 13px; font-weight: 500; color: var(--muted); }
+.td-group > summary { cursor: pointer; }
+.td-group > .hint { margin: 0 0 4px; font-size: 12.5px; }
+/* 「听原话 12:30」：和可点的时间是一家，只是带了字，高度够手指点 */
+.tref.td-hear { display: inline-flex; align-items: center; min-height: 38px; padding: 0 10px; font-family: inherit; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+html.is-touch .tref.td-hear { font-size: 13.5px; }
+html.is-touch .tref.td-hear::after { display: none; }
+
+/* 首页「即将截止」里老师说的那几条：比原来的行多一排小操作 */
+.due-row.td-due-row { align-items: flex-start; }
+/* 勾：圆圈和原来那几行的对齐（原来的按钮在电脑上只有 26px 宽，这里点得到的地方留足 38px） */
+.due-row.td-due-row > .done-task { width: 38px; min-height: 38px; margin: -2px -6px 0 -6px; }
+@media screen and (pointer:coarse) { .due-row.td-due-row > .done-task { margin: -2px 0 0; } }
+.due-row .td-left { display: block; color: var(--accent); font-size: 12px; }
+.due-row.urgent .td-left, .due-row .td-left.late { color: var(--danger); }
+/* 这一排在文字下面，右边那个勾够不到这么低，所以往右多占一点（不然「听原话 10:00 · 改日期 · 移除」在窄栏里要折成两行） */
+.due-row .td-acts { justify-content: flex-start; margin: 2px -40px -8px -8px; gap: 0 2px; }
+.due-row .td-acts button { width: auto; min-height: 38px; margin-left: 0; padding: 0 8px; font-size: 13px; color: var(--accent); border-radius: 8px; }
+.due-row .td-acts button:disabled { opacity: .55; }
+#dl-ics {
+  display: inline-flex; align-items: center; border: none; background: none; color: var(--accent);
+  padding: 0; font-size: 13px; font-weight: 550; min-height: 38px; cursor: pointer;
+}
+#dl-ics:hover { text-decoration: underline; }
+#dl-refresh + #dl-ics { margin-left: 16px; }
+
+/* 提示条里的「撤回」 */
+.toast .td-undo {
+  -webkit-appearance: none; appearance: none; margin: -6px -8px -6px 10px; min-height: 38px; padding: 0 12px; border: 0; border-radius: 999px;
+  background: rgba(255, 255, 255, .18); color: inherit; font: inherit; font-weight: 700; cursor: pointer;
+}
+.toast .td-undo:disabled { opacity: .5; }
+:root[data-theme="dark"] .toast .td-undo { background: rgba(127, 127, 127, .28); }
+
+/* 小表单（确认截止日期） */
+.td-from { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; overflow-wrap: anywhere; }
+.td-quote { padding: 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.td-quote-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--muted); }
+.td-quote p { margin: 2px 0 6px; }
+.td-quote-t { margin-right: 8px; font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.td-quote-zh { display: block; color: var(--muted); font-size: 13.5px; }
+#td-day { min-height: 42px; max-width: 100%; font-size: 16px; }
+#td-text { font-size: 16px; line-height: 1.6; }
+#td-day-hint.bad { color: var(--danger); font-weight: 600; }
+.td-form-acts { flex-wrap: wrap; gap: 8px; }
+.td-form-acts .btn { min-height: 40px; }
+.td-form-acts .td-drop { color: var(--danger); }
+@media (max-width: 560px) {
+  .td-group { padding: 8px 12px; }
+  .td-form-acts .grow { flex-basis: 100%; height: 0; }
+  .td-form-acts .btn:not(.td-drop) { flex: 1 1 auto; }
+}
+@media print { .td-check, .td-acts .brief-mini, .td-hidden, .td-board-top .btn, .td-ics-tip, #dl-ics { display: none !important; } }

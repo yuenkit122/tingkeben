@@ -26,6 +26,7 @@ class Fake:
     chunk_delay = 0.01
     recall_answer = ''  # 翻原话：课程级问 AI 的假回答（空 = 用默认的那句）
     recall_fail = False # 翻原话：让课程级问 AI 的请求报错
+    todo_brief = None   # 老师交代的事：「重新整理」速览时假接口给的新速览（None = 不管，走默认）
 
     @classmethod
     def of(cls, kind):
@@ -94,6 +95,9 @@ class Handler(SimpleHTTPRequestHandler):
             if Fake.recall_fail:
                 return self.reply(500, {'error': {'message': 'fake recall failure'}})
             text = Fake.recall_answer or text
+        # 老师交代的事：「重新整理」课后速览时，给一份写法变了的新速览
+        if Fake.todo_brief and '课后速览' in str((body.get('messages') or [{}])[0].get('content', '')):
+            text = json.dumps(Fake.todo_brief, ensure_ascii=False)
         events = [{'choices': [{'delta': {'content': text}}]},
                   {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}},
                   '[DONE]']
@@ -608,8 +612,366 @@ def check_recall(browser, base):
     finish(ctx, errors, blocked, '翻原话')
 
 
+# ======================================================================
+# 老师交代的事 → 待办和截止日期总表
+# ======================================================================
+def todo_days():
+    """测试里的日期都按「今天」往前往后推，哪天跑都一样。上课是前天。"""
+    import datetime
+    today = datetime.date.today()
+    d = lambda n: today + datetime.timedelta(days=n)
+    return {'today': today, 'class': d(-2), 'a': d(5), 'b': d(9), 'manual': d(7), 'c': d(12), 'past': d(-20)}
+
+
+def todo_seed(days):
+    cls, a = days['class'], days['a']
+    # 第 1 条：速览在括号里推好了日期；第 2 条：只有「下周五」这种相对说法；第 3 条：没有时间、带着 HTML
+    todos = [
+        {'t': 480, 'kind': '作业', 'text': f'next Friday（{a.month} 月 {a.day} 日）前交第 3 章练习'},
+        {'t': 600, 'kind': '考试', 'text': '下周五小测，范围是第 1–4 章'},
+        {'kind': '通知', 'text': '<img src=x onerror="window.__xss=1"> 下节课带计算器'},
+    ]
+    return """async () => {
+  const D = %s;
+  const at = (iso, h) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d, h, 5).getTime(); };
+  const seg = (i, en, zh) => ({ id: 'g' + i, t: i * 60, en, zh: zh || '', status: 'done' });
+  const lines = Array.from({ length: 16 }, (_, i) => seg(i, 'Filler sentence number ' + i + ' about elasticity.'));
+  lines[8] = seg(8, 'Chapter three exercises are due <b>next Friday</b>, hand them in before class.', '第三章练习下周五交，上课前交。');
+  lines[9] = Object.assign(seg(9, 'Do not forget to staple your pages.', '别忘了把纸订好。'), { t: 500 });   // 紧跟着的一句：原话里一并带上
+  lines[10] = seg(10, 'There will be a quiz next Friday covering chapters one to four.', '下周五有个小测，范围是第一到第四章。');
+  Settings.save({ deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real' });
+  await DB.put('courses', { id: 'c', name: 'ECO1010 Microeconomics', code: 'ECO1010', createdAt: 1, glossary: [] });
+  await DB.put('courses', { id: 'c2', name: 'ACC1010 Accounting', code: 'ACC1010', createdAt: 2, glossary: [] });
+  await DB.put('sessions', { id: 'w3', title: 'Week 3 Lecture', courseId: 'c', startedAt: at(D.cls, 10), duration: 960, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: lines,
+    brief: { v: 1, at: 1, segs: 16, dur: 960, tldr: '这节课讲了弹性。', chapters: [], points: [{ t: 60, text: '弹性的定义' }], todos: D.todos, terms: [], questions: [] } });
+  // 老录音：没有速览、没有 todoEdits；还有一条 todoEdits 是乱七八糟的东西
+  await DB.put('sessions', { id: 'old', title: 'Week 1 Lecture', courseId: 'c', startedAt: at(D.cls, 10) - 14 * 86400000, duration: 120, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: lines.slice(0, 3) });
+  await DB.put('sessions', { id: 'odd', title: 'Week 2 Lecture', courseId: 'c', startedAt: at(D.cls, 10) - 7 * 86400000, duration: 960, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: lines, todoEdits: 'oops',
+    brief: { v: 1, at: 1, segs: 16, dur: 960, tldr: '这节课讲了供需。', chapters: [], points: [], todos: [], terms: [], questions: [] } });
+  // 别的课上的一条，已经确认过日期（当作是另一台设备同步过来的）
+  await DB.put('sessions', { id: 'acc', title: 'Accounting Week 3', courseId: 'c2', startedAt: at(D.cls, 14), duration: 960, hasAudio: false, glossary: {}, highlights: [], confused: [], segments: lines,
+    brief: { v: 1, at: 1, segs: 16, dur: 960, tldr: '讲了分录。', chapters: [], points: [], todos: [{ t: 120, kind: '截止', text: '小组名单发给助教' }], terms: [], questions: [] },
+    todoEdits: { '120|小组名单发给助教': { due: D.c, inDue: true, at: 5, src: { kind: '截止', t: 120, text: '小组名单发给助教' } } } });
+  // 原有的那套截止日期（只存在本机）：一条手动加的，夹在两条老师说的中间
+  localStorage.setItem('tingkeben.deadlines', JSON.stringify({ items: [{ id: 'd_manual', name: 'Essay draft', courseId: 'c', course: 'ECO1010 Microeconomics', due: at(D.manual, 17), manual: true }] }));
+  await loadCourses(); await route();
+}""" % json.dumps({'cls': cls.isoformat(), 'c': days['c'].isoformat(), 'manual': days['manual'].isoformat(), 'todos': todos}, ensure_ascii=False)
+
+
+def check_todos(browser, base):
+    errors = []
+    ctx, p, blocked = open_page(browser, base)
+    p.on('pageerror', lambda e: errors.append(str(e)))
+    run, wait, click = p.evaluate, p.wait_for_selector, p.click
+    text = lambda sel: p.inner_text(sel).strip()
+    days = todo_days()
+    iso = lambda k: days[k].isoformat()
+    # 页面上的日期写法：不是今年的带上年份（年底跑测试时，下周就是明年了）
+    cn = lambda k: ('' if days[k].year == days['today'].year else f"{days[k].year} 年 ") + f"{days[k].month} 月 {days[k].day} 日"
+    start(p, base, todo_seed(days))
+    sess = lambda sid='w3': run("id => DB.get('sessions', id)", sid)
+    edits = lambda sid='w3': sess(sid).get('todoEdits') or {}
+    toast = lambda part: p.wait_for_function("t => !document.querySelector('#toast').hidden && document.querySelector('#toast').textContent.includes(t)", arg=part)
+    items = lambda: p.locator('#s-brief .td-item')
+    seed_todos = sess()['brief']['todos']
+
+    def undo():
+        click('#toast .td-undo')
+        toast('已撤回')
+
+    def sizes(sel, what):
+        """三种宽度：不横向溢出，按钮不小于 38px。"""
+        for w, h in ((1280, 900), (820, 1180), (390, 844)):
+            p.set_viewport_size({'width': w, 'height': h})
+            p.wait_for_timeout(120)
+            no_overflow(p, sel + ', ' + sel + ' *')
+            small = run("""sel => [...document.querySelectorAll(sel)].filter(b => b.getClientRects().length && !b.classList.contains('tref')).map(b => [b.textContent.trim() || b.className, Math.round(b.getBoundingClientRect().width), Math.round(b.getBoundingClientRect().height)]).filter(x => x[1] < 38 || x[2] < 38)""", what)
+            assert not small, f'{w} 宽时有小于 38px 的按钮：{small}'
+        p.set_viewport_size({'width': 1280, 'height': 900})
+
+    # ---------- 1) 老数据照常打开；速览卡片里每条多了勾和「加进截止」 ----------
+    for sid in ('old', 'odd'):
+        run("id => { location.hash = 'session-' + id; }", sid)
+        p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('#s-caps .cap')", arg=sid)
+        assert p.locator('.td-item').count() == 0
+    assert '老师交代的事' not in text('#s-brief'), '速览里没有交代的事：不多出一块空的'
+    run("location.hash='session-w3'")
+    wait('#s-brief .td-item')
+    assert items().count() == 3 and p.locator('.brief-todos li').count() == 3
+    assert [x.strip() for x in p.locator('#s-brief .td-item .brief-kind').all_inner_texts()] == ['作业', '考试', '通知']
+    assert p.locator('#s-brief .td-check[aria-checked="false"]').count() == 3 and p.locator('#s-brief [data-td-act="due"]').count() == 3
+    assert [b.strip() for b in p.locator('#s-brief [data-td-act="due"]').all_inner_texts()] == ['加进截止'] * 3
+    assert p.locator('#s-brief img').count() == 0 and '<img src=x' in items().nth(2).inner_text() and run('window.__xss') is None, '速览里的文字只当文字显示'
+    assert edits() == {} and 'todoEdits' not in sess(), '只是看：不往录音记录上写东西'
+    sizes('#s-brief', '#s-brief .td-item button')
+    print('OK 老录音（没有速览 / 没有 todoEdits / todoEdits 是乱的）照常打开；卡片里每条带勾和「加进截止」，三种宽度不溢出')
+
+    # ---------- 2) 加进截止：认出来的日期只是先填上，点了确认才算数 ----------
+    items().nth(0).locator('[data-td-act="due"]').click()
+    wait('#modal:not([hidden]) #td-day')
+    assert p.input_value('#td-day') == iso('a'), '括号里写明的日期：先填上'
+    assert '认出来的' in text('#td-day-hint') and '可能不准' in text('#td-day-hint')
+    assert 'ECO1010 Microeconomics' in text('.td-from') and 'Week 3 Lecture' in text('.td-from')
+    q = text('#td-quote')
+    assert '老师原话' in q and '8:00' in q and 'due <b>next Friday</b>' in q and '第三章练习下周五交' in q and 'staple your pages' in q, q
+    assert p.locator('#td-quote b').count() == 1, '原话里的 HTML 只当文字（只有「老师原话」那个标题是粗体）'
+    assert edits() == {}, '还没点确认：什么都没存'
+    sizes('#modal-box', '#modal-box button, #modal-box input, #modal-box textarea')
+    before = sess()
+    click('#td-ok')
+    toast('已经放进首页的「即将截止」')
+    p.wait_for_function("document.querySelector('#modal').hidden")
+    after = sess()
+    k1 = list(after['todoEdits'])[0]
+    assert after['todoEdits'][k1]['due'] == iso('a') and after['todoEdits'][k1]['inDue'] is True and 'text' not in after['todoEdits'][k1]
+    assert after['brief'] == before['brief'] and after['brief']['todos'] == seed_todos, '速览原文一个字不动'
+    assert after['updatedAt'] > (before.get('updatedAt') or 0), '这是学生自己的改动：要让云同步知道'
+    assert {k: v for k, v in after.items() if k not in ('todoEdits', 'updatedAt')} == {k: v for k, v in before.items() if k != 'updatedAt'}, '只写 todoEdits，别的字段不碰'
+    first = items().nth(0)
+    assert f'截止 {cn("a")}' in first.inner_text() and '还剩 5 天' in first.inner_text() and first.locator('[data-td-act="due"]').inner_text().strip() == '改日期'
+    # 撤回：回到没加之前
+    undo()
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-due').length === 0")
+    assert edits() == {}
+    items().nth(0).locator('[data-td-act="due"]').click()
+    wait('#td-day')
+    click('#td-ok')
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-due').length === 1")
+    print('OK 加进截止：括号里的日期先填上并提醒核对，带着老师原话；点确认才写进 todoEdits（只写这一个字段），能撤回')
+
+    # ---------- 3) 「下周五」这种不硬推：日期留空，不填不让加；顺手改文字 ----------
+    items().nth(1).locator('[data-td-act="due"]').click()
+    wait('#td-day')
+    assert p.input_value('#td-day') == '', '相对说法：日期留空让学生自己填'
+    assert '没有写明确的日期' in text('#td-day-hint') and '这节课是' in text('#td-day-hint') and cn('class') in text('#td-day-hint')
+    n = len(edits())
+    click('#td-ok')
+    toast('先选一个截止日期')
+    assert not run("document.querySelector('#modal').hidden") and len(edits()) == n, '没填日期：不存，小窗还开着'
+    # 填了一个已经过去的日期：先拦一下
+    p.fill('#td-day', iso('past'))
+    click('#td-ok')
+    p.wait_for_function("document.querySelector('#td-day-hint').classList.contains('bad')")
+    assert '已经过了' in text('#td-day-hint') and len(edits()) == n
+    p.fill('#td-day', iso('b'))
+    p.fill('#td-text', '小测：第 1–4 章 <i>别忘了</i>')
+    click('#td-ok')
+    p.wait_for_function("document.querySelector('#modal').hidden")
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-due').length === 2")
+    e2 = [v for v in edits().values() if v.get('text')][0]
+    assert e2['due'] == iso('b') and e2['inDue'] is True and e2['text'] == '小测：第 1–4 章 <i>别忘了</i>' and e2['src']['text'] == seed_todos[1]['text']
+    assert '<i>别忘了</i>' in items().nth(1).inner_text() and p.locator('#s-brief i:not(.brief-kind)').count() == 0, '自己改的文字也只当文字显示'
+    # 勾掉第 3 条、再撤回、再勾
+    items().nth(2).locator('.td-check').click()
+    toast('已标记完成')
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-item.done').length === 1")
+    assert len(edits()) == 3 and p.locator('#s-brief .td-item.done [data-td-act="due"]').count() == 0
+    undo()
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-item.done').length === 0")
+    assert len(edits()) == 2
+    items().nth(2).locator('.td-check').click()
+    p.wait_for_function("document.querySelectorAll('#s-brief .td-check[aria-checked=\"true\"]').length === 1")
+    # 复制：带上改过的文字、截止日期、做完没
+    run("window.__clip = []")
+    click('#bf-copy-todos')
+    p.wait_for_function("window.__clip.length === 1")
+    clip = run("window.__clip[0]")
+    assert f'- 【考试】小测：第 1–4 章 <i>别忘了</i>（截止 {iso("b")}）（录音 10:00）' in clip and f'（截止 {iso("a")}）（录音 8:00）' in clip and '下节课带计算器（已完成）' in clip, clip
+    print('OK 相对说法不硬推（日期留空、不填不让加、过去的日期先拦一下）；改的文字照样转义；勾选能撤回；复制带上日期和完成情况')
+
+    # ---------- 4) 重新整理速览：写法变了，勾选和日期还在 ----------
+    Fake.todo_brief = {'tldr': '这节课讲了弹性（重新整理）。', 'chapters': [], 'points': [{'t': '1:00', 'text': '弹性的定义'}], 'todos': [
+        {'t': '10:00', 'kind': '考试', 'text': '下周五小测，范围是第 1–4 章'},
+        {'t': '8:00', 'kind': '作业', 'text': f'第 3 章练习要在 next Friday（{days["a"].month} 月 {days["a"].day} 日）上课前交'},
+        {'t': '14:00', 'kind': '通知', 'text': '期末复习课改到周三'},
+    ], 'terms': [], 'questions': []}
+    old_edits = edits()
+    click('#bf-redo')
+    p.wait_for_function("document.querySelector('#s-brief .brief-tldr') && document.querySelector('#s-brief .brief-tldr').textContent.includes('重新整理') && !document.querySelector('#s-brief .brief-busy')")
+    Fake.todo_brief = None
+    assert [d['text'] for d in sess()['brief']['todos']][2] == '期末复习课改到周三' and edits() == old_edits, '更新速览只换速览，不动 todoEdits'
+    rows = [r.inner_text() for r in items().all()]
+    assert len(rows) == 4, rows
+    assert '小测：第 1–4 章' in rows[0] and f'截止 {cn("b")}' in rows[0], '键对得上的：改的文字和日期还在'
+    assert '上课前交' in rows[1] and f'截止 {cn("a")}' in rows[1] and '改日期' in rows[1], '同一句话、写法变了：日期认回来了'
+    assert '期末复习课改到周三' in rows[2] and '加进截止' in rows[2] and '截止 ' not in rows[2], '新冒出来的一条：干干净净'
+    assert '下节课带计算器' in rows[3] and '新的速览里没有这一条了' in rows[3] and p.locator('#s-brief .td-item.done').count() == 1, '新速览里没有了、但勾过的：留着'
+    p.reload(wait_until='networkidle')
+    wait('#s-brief .td-item')
+    assert items().count() == 4 and p.locator('#s-brief .td-due').count() == 2 and p.locator('#s-brief .td-item.done').count() == 1, '刷新以后也一样'
+    print('OK 重新整理速览以后：键对得上的、写法变了的都保住了勾选 / 日期 / 改的文字；速览里没有了但动过的留着')
+
+    # ---------- 5) 首页「即将截止」：和原有的排在一起，听原话 / 勾完成 / 改日期 / 移除 / 撤回 ----------
+    home_rows = lambda: [r.inner_text() for r in p.locator('#agenda-due .due-row').all()]
+    run("location.hash='home'")
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
+    rows = home_rows()
+    assert len(rows) == 4 and '上课前交' in rows[0] and 'Essay draft' in rows[1] and '小测：第 1–4 章' in rows[2] and '小组名单发给助教' in rows[3], rows
+    assert 'ECO1010 · 老师课上说的 · Week 3 Lecture' in rows[0] and '还剩 5 天' in rows[0] and '听原话 8:00' in rows[0] and 'ACC1010' in rows[3]
+    assert p.locator('#agenda-due .due-row:not(.td-due-row) [data-dl-done]').count() == 1 and p.locator('#agenda-due .due-row:not(.td-due-row) [data-dl-del]').count() == 1, '原有的那条还是原来的样子'
+    assert p.locator('#agenda-due img').count() == 0 and p.locator('#agenda-due .td-due-row i').count() == 0 and '<i>别忘了</i>' in rows[2], '首页这几行里的文字也只当文字显示'
+    sizes('#agenda-due', '#agenda-due .td-due-row button, #dl-ics')
+    # 听原话：跳到那段录音的那一句
+    p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="hear"]').click()
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '8', '跳到老师说这件事的那一句'
+    run("location.hash='home'")
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
+    # 勾完成 → 撤回
+    p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="done"]').click()
+    toast('已标记完成')
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 2")
+    assert [v for v in edits().values() if v.get('due') == iso('a')][0]['done'] is True
+    undo()
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
+    assert 'done' not in [v for v in edits().values() if v.get('due') == iso('a')][0]
+    # 改日期：改到最后面，顺序跟着变
+    p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="due"]').click()
+    wait('#td-day')
+    assert p.input_value('#td-day') == iso('a') and '之前确认过的日期' in text('#td-day-hint') and text('#modal-box h2') == '改截止日期'
+    late = (days['c'] + __import__('datetime').timedelta(days=3)).isoformat()
+    p.fill('#td-day', late)
+    click('#td-ok')
+    p.wait_for_function("document.querySelector('#modal').hidden")
+    p.wait_for_function("document.querySelectorAll('#agenda-due .due-row')[3] && document.querySelectorAll('#agenda-due .due-row')[3].textContent.includes('上课前交')")
+    assert 'Essay draft' in home_rows()[0]
+    # 移除 → 撤回
+    p.locator('#agenda-due .td-due-row', has_text='小组名单发给助教').locator('[data-td-act="off"]').click()
+    toast('已经从「即将截止」里移除')
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 2")
+    acc = list(edits('acc').values())[0]
+    assert acc['due'] == iso('c') and 'inDue' not in acc, '移除只是不在首页放了，日期还留着'
+    undo()
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
+    assert list(edits('acc').values())[0]['inDue'] is True
+    # 原有的那条：勾完成 / 撤销照旧
+    click('#agenda-due [data-dl-done="d_manual"]')
+    p.wait_for_function("document.querySelectorAll('#agenda-due .due-row').length === 3 && !document.querySelector('[data-dl-done]')")
+    click('#undo-deadline')
+    p.wait_for_function("!!document.querySelector('[data-dl-done=\"d_manual\"]')")
+    assert len(home_rows()) == 4
+    # 别的设备同步过来一条改动（这里直接改库）：回到首页能看到
+    run("""DB.patch('sessions', 'acc', x => { x.todoEdits['120|小组名单发给助教'].done = true; })""")
+    run("location.hash='settings'")
+    p.wait_for_function("!document.querySelector('.study-home')")
+    run("location.hash='home'")
+    p.wait_for_function("document.querySelectorAll('#agenda-due .due-row').length === 3 && !document.querySelector('#agenda-due').textContent.includes('小组名单')")
+    # 读全部录音是件重活：自己勾一下不重读；正在上课录音时（录音每隔一两秒自动存一次）一分钟内也不重读
+    run("(() => { window.__all = 0; const real = DB.all; DB.all = (...a) => { if (a[0] === 'sessions') window.__all++; return real(...a); }; })()")
+    go_home = lambda n: (run("location.hash='settings'"), p.wait_for_function("!document.querySelector('.study-home')"), run("location.hash='home'"),
+                         p.wait_for_function("n => document.querySelectorAll('#agenda-due .td-due-row').length === n", arg=n))
+    p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="done"]').click()
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 1")
+    undo()
+    p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 2")
+    go_home(2)
+    assert run("window.__all") == 0, '自己勾 / 撤回 / 来回切页面：都不用重读全部录音'
+    run("State.live = { record: { id: 'someone-else' } }")
+    run("DB.patch('sessions', 'old', x => { x.duration = 121; })")   # 录音的自动保存
+    go_home(2)
+    assert run("window.__all") == 0, '正在录音：一分钟内不重读'
+    run("State.live = null")
+    go_home(2)
+    assert run("window.__all") == 1, '不在录音了：录音有过改动，重读一次'
+    go_home(2)
+    assert run("window.__all") == 1, '没有新改动：不再重读'
+    print('OK 首页：老师说的和原有的按日期排在一起；听原话跳到那一句；勾完成 / 改日期 / 移除都落库，能撤回；原有那条的行为没变；不为勾一下重读全部录音')
+
+    # ---------- 6) 存进日历：点的那一下就下载，内容是合规的日历文件 ----------
+    with p.expect_download() as dl:
+        click('#dl-ics')
+    ics = Path(dl.value.path()).read_bytes().decode('utf-8')
+    assert dl.value.suggested_filename == '听课本-即将截止.ics'
+    assert ics.startswith('BEGIN:VCALENDAR\r\n') and ics.endswith('END:VCALENDAR\r\n') and '\n' not in ics.replace('\r\n', ''), '行尾都是 CRLF'
+    flat = ics.replace('\r\n ', '')
+    assert flat.count('BEGIN:VEVENT') == 3, flat
+    assert f'DTSTART;VALUE=DATE:{iso("b").replace("-", "")}' in flat and f'DTSTART;VALUE=DATE:{late.replace("-", "")}' in flat and 'SUMMARY:【考试】ECO1010 小测：第 1–4 章 <i>别忘了</i>' in flat
+    assert 'SUMMARY:【截止】ECO1010 Microeconomics Essay draft' in flat and '小组名单' not in flat, '原有的截止日期也带上；做完的不带'
+    toast('iPad')
+    print('OK 存进日历：下载一个 .ics（全天事件、CRLF），提示里说了 iPad 上怎么加进系统日历')
+
+    # ---------- 7) 课程页的总表 ----------
+    run("location.hash='course-c'")
+    p.wait_for_function("document.querySelector('#c-todo-n') && document.querySelector('#c-todo-n').textContent.trim() === '3'")
+    tabs = run("(() => { const b = document.querySelector('.course-tabs [data-tab=\"todos\"]').getBoundingClientRect(); return { right: b.right, w: innerWidth }; })()")
+    assert tabs['right'] <= tabs['w'], '「交代的事」标签要看得到'
+    click('.course-tabs [data-tab="todos"]')
+    wait('.td-board .td-group')
+    assert run("location.hash") == '#course-c~todos'
+    groups = p.locator('.td-board > .td-group')
+    assert groups.count() == 3 and '定了日期的' in groups.nth(0).inner_text() and '还没定日期' in groups.nth(1).inner_text() and '做完的' in groups.nth(2).inner_text()
+    dated = [r.inner_text() for r in groups.nth(0).locator('.td-item').all()]
+    assert len(dated) == 2 and '小测：第 1–4 章' in dated[0] and '上课前交' in dated[1], dated
+    assert 'Week 3 Lecture' in dated[0] and cn('class') in dated[0] and '听原话 10:00' in dated[0] and f'截止 {cn("b")}' in dated[0]
+    assert '期末复习课改到周三' in groups.nth(1).inner_text() and '加进截止' in groups.nth(1).inner_text()
+    assert not run("document.querySelector('.td-done').open") and '小组名单' not in text('.td-board'), '做完的折起来；别的课的不在这里'
+    assert p.locator('.td-board img').count() == 0
+    sizes('.td-board', '.td-board button, .td-board summary')
+    for w in (820, 390):   # 窄屏时标签栏可以横着滑，但这一页不能把整页撑宽
+        p.set_viewport_size({'width': w, 'height': 900})
+        p.wait_for_timeout(100)
+        no_overflow(p, '.td-board')
+    p.set_viewport_size({'width': 1280, 'height': 900})
+    # 没定日期的那条：在这里定日期 → 排到上面，标签上的数字不变（还是没做完）
+    groups.nth(1).locator('[data-td-act="due"]').click()
+    wait('#td-day')
+    p.fill('#td-day', iso('manual'))
+    click('#td-ok')
+    p.wait_for_function("document.querySelectorAll('.td-board > .td-group')[0].querySelectorAll('.td-item').length === 3")
+    assert '期末复习课改到周三' in p.locator('.td-board > .td-group').nth(0).locator('.td-item').nth(0).inner_text()
+    # 在总表里勾掉 → 挪到「做完的」；这条不要了 → 收起来，能都放回来
+    p.locator('.td-board > .td-group').nth(0).locator('.td-item').nth(0).locator('.td-check').click()
+    p.wait_for_function("document.querySelector('#c-todo-n').textContent.trim() === '2'")
+    assert p.locator('.td-done .td-item').count() == 2
+    p.locator('.td-board > .td-group').nth(0).locator('[data-td-act="due"]').nth(0).click()
+    wait('#td-hide')
+    click('#td-hide')
+    toast('收起来了')
+    wait('.td-board .td-hidden')
+    assert p.locator('.td-board > .td-group').nth(0).locator('.td-item').count() == 1 and '有 1 条' in text('.td-hidden')
+    click('.td-hidden [data-td-act="unhide"]')
+    p.wait_for_function("!document.querySelector('.td-board .td-hidden') && document.querySelectorAll('.td-board > .td-group')[0].querySelectorAll('.td-item').length === 2")
+    # 听原话 + 存进日历
+    with p.expect_download() as dl:
+        click('.td-board [data-td-act="ics"]')
+    assert dl.value.suggested_filename == '听课本-ECO1010-老师交代的事.ics'
+    one = Path(dl.value.path()).read_bytes().decode('utf-8').replace('\r\n ', '')
+    assert one.count('BEGIN:VEVENT') == 2 and 'Essay draft' not in one, '课程页只存这门课老师交代的事'
+    p.locator('.td-board > .td-group').nth(0).locator('[data-td-act="hear"]').nth(0).click()
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '10'
+    # 一条都没有的课：说明白这里以后会有什么
+    run("location.hash='course-c2~todos'")
+    wait('.td-board')
+    run("DB.patch('sessions', 'acc', x => { x.brief.todos = []; delete x.todoEdits; })")
+    run("location.hash='course-c2'")
+    p.wait_for_function("location.hash === '#course-c2' && !!document.querySelector('#drop')")
+    click('.course-tabs [data-tab="todos"]')
+    p.wait_for_function("location.hash === '#course-c2~todos' && !!document.querySelector('#tab-body .empty') && document.querySelector('#tab-body .empty').textContent.includes('还没有老师交代的事')")
+    assert run("document.querySelector('#c-todo-n').textContent") == '', '一条都没有：标签上不写数字'
+    print('OK 课程页「交代的事」：按日期排、没定日期的单列、做完的折起来；每条带哪节课、能点回原话；能定日期 / 勾掉 / 收起 / 存进日历')
+
+    # ---------- 8) 深色、窄屏各看一眼不出错；录音被删了有着落 ----------
+    ctx2, p2, blocked2 = open_page(browser, base, width=390, height=844, scheme='dark')
+    p2.on('pageerror', lambda e: errors.append(str(e)))
+    start(p2, base, todo_seed(days))
+    p2.evaluate("location.hash='session-w3'")
+    p2.wait_for_selector('#s-brief .td-item')
+    p2.locator('#s-brief .td-item').nth(0).locator('[data-td-act="due"]').click()
+    p2.wait_for_selector('#td-day')
+    no_overflow(p2, '#modal-box, #modal-box *')
+    p2.evaluate("DB.del('sessions', 'w3')")
+    p2.click('#td-ok')
+    p2.wait_for_function("document.querySelector('#toast').textContent.includes('已经被删除')")
+    blocked.extend(blocked2)
+    ctx2.close()
+    print('OK 深色 + 手机宽度下小窗不溢出；确认时录音已经被删掉：说明白，不卡住')
+
+    finish(ctx, errors, blocked, '老师交代的事')
+
+
 # 每个功能一段，按顺序跑
-CHECKS = [check_learnfix, check_recall]
+CHECKS = [check_learnfix, check_recall, check_todos]
 
 
 def serve():
