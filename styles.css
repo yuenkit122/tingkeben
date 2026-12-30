@@ -3216,3 +3216,52 @@ html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
   .chapter-head { break-after: avoid; }
   body.drawer-side main { padding-right: 0; }
 }
+
+/* ===== 2.9.0 改一处、学一处（转写改错后记成这门课的听写纠错规则） ===== */
+/* 卡片放在回看页置顶的那一条里（「保存修改」正下方），翻到转写中间也看得到；内容多了自己滚，不把整屏占满 */
+#s-learn { flex: 1 1 100%; min-width: 0; }
+#s-learn:empty, #s-learn-log:empty { display: none; }
+.learn {
+  max-height: min(52vh, 460px); overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  padding: 10px 12px 0; border-radius: 10px; font-size: 14px; line-height: 1.6; color: var(--ink);
+  background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.learn::after { content: ''; display: block; height: 10px; }   /* 底边的留白放在内容里：预览里停在底边的按钮下面就不会露出滚过去的字 */
+.learn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
+.learn-head b { min-width: 0; }
+.learn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--accent) 16%, transparent); }
+.learn > .learn-row:first-child { border-top: 0; padding-top: 0; }
+.learn-row.kept { display: block; }
+.learn-q { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.learn-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.learn-row.kept .learn-acts, .learn-preview .learn-acts { margin: 8px 0 0; }
+.learn .btn, .learn-log .btn { min-height: 38px; flex: none; }
+/* 问句里「错的」要看得清，不划掉；预览里逐句对照时才划掉 */
+.learn del, .learn-log del { color: var(--danger); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.learn-line del { text-decoration: line-through; font-weight: 400; }
+.learn ins, .learn-log ins { color: var(--ok); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.learn-ok { color: var(--ok); font-weight: 700; }
+.learn-note { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+.learn-note.bad { color: var(--danger); }
+.learn-foot { margin: 6px 0 0; }
+.learn-preview { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--sheet); border: 1px solid var(--line); }
+.learn-preview p { margin: 0 0 8px; }
+/* 预览长了要在卡片里滚：「确认修改 / 先不改」一直停在卡片底边，不用滚到最下面才找得到 */
+.learn-preview .learn-acts { position: sticky; bottom: 0; margin: 8px -12px -10px; padding: 8px 12px 10px; background: var(--sheet); border-top: 1px solid var(--line); border-radius: 0 0 10px 10px; }
+.learn-sess { border-top: 1px solid var(--line-soft); }
+.learn-sess summary { cursor: pointer; padding: 9px 0; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.learn-place { display: flex; gap: 10px; padding: 4px 0 6px 4px; font-size: 13.5px; }
+.learn-t { flex: none; min-width: 3.2em; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+.learn-line { min-width: 0; overflow-wrap: anywhere; }
+.learn-line ins { margin-left: 3px; }
+.learn-sess + p.hint { margin-top: 8px; }
+.learn-log { margin: 10px 0 0; padding: 0 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; background: var(--sheet); border: 1px solid var(--line); }
+.learn-log summary { cursor: pointer; padding: 9px 0; line-height: 20px; font-weight: 600; color: var(--muted); }
+.learn-logrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 0; border-top: 1px solid var(--line-soft); }
+.learn-logrow .grow { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.learn-log p.hint { margin: 4px 0 10px; }
+@media (max-width: 560px) {
+  .learn-acts { margin-left: 0; width: 100%; }
+  .learn-acts .btn { flex: 1 1 auto; }
+}
+@media print { #s-learn, #s-learn-log { display: none !important; } }
