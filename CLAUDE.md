@@ -8,13 +8,13 @@
 
 - 导入 Moodle 课件（PDF / PPTX / DOCX），用 DeepSeek 生成中英对照笔记
 - 上课实时转写 + 中文翻译（Gemini Live）
-- iPad 手写画板、重点 / 记忆卡 / 测验 / 思维导图、问 AI
+- iPad 手写画板、重点 / 测验 / 生词本 / 思维导图、问 AI
 - Cloudflare R2 云同步（Mac ⇄ iPad）
 - 部署方式：GitHub Pages，直接把根目录的文件放上去就能跑
 
 用户界面和代码注释都是**简体中文**，请保持。面向的用户不是程序员，提示文字要说人话。
 
-当前版本：**2.8.0（构建号 12301030）**，见 `index.html` 里的 `<meta name="tkb-build">`。
+当前版本：**2.8.0（构建号 12301515）**，见 `index.html` 里的 `<meta name="tkb-build">`。
 
 ## 2. 文件地图
 
