@@ -3,6 +3,9 @@ const fs = require('fs'), path = require('path'), vm = require('vm'), assert = r
 const src = fs.readFileSync(process.argv[2] || path.join(__dirname, '..', 'app.js'), 'utf8');
 const a = src.indexOf('const SessionTr = (() => {'), b = src.indexOf('/* ---------- 录音回看 ---------- */');
 assert(a > 0 && b > a, '没在 app.js 里找到 SessionTr（这个测试靠「const SessionTr = (() => {」和「/* ---------- 录音回看 ---------- */」两处定位，挪动代码后要同步改这里）');
+// 没跑到最后就退出：有个 Promise 一直没结束（比如 halt 没把挂着的请求掐掉），事件循环空了，node 会安静地以 0 退出，看着像通过。这里兜住
+let finished = false;
+process.on('exit', c => { if (!finished && !c) { console.error('FAIL 没跑完就退出了（有 Promise 一直没结束）'); process.exitCode = 1; } });
 const toasts = [], calls = [], synced = [], subs = [];
 let rec, fail = null, gapMs = 1;
 const clone = x => JSON.parse(JSON.stringify(x));
@@ -174,6 +177,7 @@ const wait = async id => { for (let i = 0; i < 2000 && T.running(id); i++) await
   T.stop('s'); await wait('s');
   assert(sig.aborted); assert.strictEqual(toasts.pop(), '已停止翻译');
   ctx.AI.translateBatch = real; gapMs = 1;
+  finished = true;
   console.log('OK SessionTr：待翻判断、失败优先、分批落库、停止、出错保留、下标变化、不覆盖、删除不复活、中文原文不翻、坏批次不挡路、接着录时不写、halt');
   console.log('OK SessionTr：连不上自动重试（最多 3 次）、提示说中文、限流照旧停下、等重试 / 请求挂住时点停止或接着录马上停、翻译期间告知云同步');
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

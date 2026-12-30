@@ -49,7 +49,7 @@ ANSWER = '老师在（录音 0:30）先讲了机会成本的定义，后面 [1:1
 class Fake:
     """假 AI 接口的开关和收到的请求（测试线程和服务器线程共用）。"""
     log = []            # [{ kind: 'brief' | 'chat' | 'translate' | 'audio', body }]
-    brief = 'ok'        # 'ok' | 'fail'
+    brief = 'ok'        # 'ok' | 'fail'（回 500）| 'drop'（一个字节都不回就把连接关掉：页面那边是没有状态码的连接失败）
     audio = 'ok'        # 'ok' | 'fail'
     chat = 'ok'         # 'ok' | 'hang'（连接开着但一个字都不出，直到改回 'ok' 或 20 秒）
     brief_delay = 0.35
@@ -133,6 +133,9 @@ class Handler(SimpleHTTPRequestHandler):
             time.sleep(Fake.brief_delay)
             if Fake.brief == 'fail':
                 return self.reply(500, {'error': {'message': 'fake brief failure'}})
+            if Fake.brief == 'drop':
+                self.close_connection = True
+                return
             text = json.dumps(BRIEF, ensure_ascii=False)
             parts = [text[i:i + 60] for i in range(0, len(text), 60)]
         else:
@@ -839,13 +842,37 @@ def check2(browser, base):
     assert p.locator('#tr-go').count() == 0 and '翻译' in text('#modal-box h2') and p.get_attribute('#ak-go', 'href') == '#settings~translate'
     assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
     click('#modal-box button[data-close]')
+    # 只填了 DeepSeek key、又开着「课堂翻译不用 DeepSeek」：课后翻译也归这个开关管，一样是一家能用的都没有。
+    # 以前这里照样先弹「大约 N 分钟」的确认框，点了开始才报「还没有可用的翻译模型」
+    run("Settings.save({ deepseekKey: 'test-key-not-real', geminiKey: '', blockClassDeepSeek: true })")
+    click('#s-fix')
+    wait('#ak-go')
+    assert p.locator('#tr-go').count() == 0 and '大约要' not in text('#modal-box'), text('#modal-box')
+    assert '课堂翻译不用 DeepSeek' in text('#modal-box h2') and '只有 DeepSeek' in text('#modal-box') and p.get_attribute('#ak-go', 'href') == '#settings~translate'
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    click('#modal-box button[data-close]')
+    # 选了「只用 DeepSeek」、同时开着这个开关：两个设置冲突，同样当场说清楚
+    run("Settings.save({ translateProvider: 'deepseek' })")
+    click('#s-fix')
+    wait('#ak-go')
+    assert p.locator('#tr-go').count() == 0 and '只用 DeepSeek' in text('#modal-box') and '课堂翻译不用 DeepSeek' in text('#modal-box') and p.get_attribute('#ak-go', 'href') == '#settings~translate'
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    click('#modal-box button[data-close]')
+    # 把开关关掉（只用 DeepSeek、key 也填了）就能翻了：照常弹确认框，写明会花一点钱
+    run("Settings.save({ blockClassDeepSeek: false })")
+    click('#s-fix')
+    wait('#tr-go')
+    assert p.locator('#ak-go').count() == 0 and '大约要' in text('#modal-box') and 'DeepSeek' in text('#modal-box')
+    click('#modal-box button[data-close]')
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    run("Settings.save({ deepseekKey: '', translateProvider: 'pool' })")
     click('#s-caps .cap.gap [data-gapfix]')
     wait('#ak-go')
     assert 'Gemini' in text('#modal-box') and p.get_attribute('#ak-go', 'href') == '#settings~ai' and len(Fake.of('audio')) == 0
     click('#ak-go')
     p.wait_for_function("location.hash === '#settings~ai' && document.querySelector('#modal').hidden")
     run("Settings.save({ deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real' })")
-    print('OK 没填 key 时点翻译 / 补转：一步到设置，不先谎报「大约 N 分钟」')
+    print('OK 没填 key、或者唯一能用的 DeepSeek 被「课堂翻译不用 DeepSeek」挡住时点翻译 / 补转：一步到设置，不先谎报「大约 N 分钟」')
 
     # ---------- 6) 回看页点「优化笔记」又取消：不留下空的「课堂笔记」；点了开始的照常留着 ----------
     run("location.hash='session-A'")
@@ -888,7 +915,7 @@ def check2(browser, base):
     Fake.chunk_delay = 0.012
     print('OK 笔记页：生成进行中进来，按钮写明正在生成，写完自动显示正文')
 
-    # ---------- 8) 下课自动整理速览时切到后台、请求断了：回来自己再整理一次 ----------
+    # ---------- 8) 下课自动整理速览时切到后台：连接被掐的，回来自己再整理一次；接口明确报错的照常报错，不再花一次钱重试 ----------
     run("""async () => {
       const a = await DB.get('sessions', 'A');
       const e = Object.assign({}, a, { id: 'E', title: '刚下课的', chat: [] });
@@ -898,7 +925,7 @@ def check2(browser, base):
       Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__vis });
       window.__toasts.length = 0;
     }""")
-    Fake.brief, Fake.brief_delay = 'fail', 0.8
+    Fake.brief, Fake.brief_delay = 'drop', 0.8   # 连接被掐掉（iPad 切到后台时系统会这样），不是接口报错
     before = len(Fake.of('brief'))
     run("() => { Brief.want('E'); location.hash = 'session-E'; }")
     wait('#bf-stop')
@@ -909,6 +936,22 @@ def check2(browser, base):
     run("() => { window.__vis = 'visible'; document.dispatchEvent(new Event('visibilitychange')); }")
     wait('#s-brief .brief-tldr')
     assert len(Fake.of('brief')) == before + 2 and run("DB.get('sessions','E')").get('brief')
+    # 同样是切到后台，但接口回的是明确的报错（500）：不是连接断了，照常报错；回到前台也不自己再试（再试也是白花一次钱）
+    run("""async () => {
+      const a = await DB.get('sessions', 'E'); const g = Object.assign({}, a, { id: 'G', title: '后台时接口报错的' }); delete g.brief; delete g.topics;
+      await DB.put('sessions', g); window.__toasts.length = 0;
+    }""")
+    Fake.brief, Fake.brief_delay = 'fail', 0.8
+    run("() => { Brief.want('G'); location.hash = 'session-G'; }")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === '后台时接口报错的'")
+    wait('#bf-stop')
+    run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
+    toasted('速览没整理成')
+    assert '会自动再整理一次' not in text('#s-brief .brief-error'), text('#s-brief .brief-error')
+    Fake.brief_delay = 0.35
+    run("() => { window.__vis = 'visible'; document.dispatchEvent(new Event('visibilitychange')); }")
+    p.wait_for_timeout(2500)   # 要是会自己再试，回到前台 1.5 秒后请求就发出来了
+    assert len(Fake.of('brief')) == before + 3 and not run("DB.get('sessions','G')").get('brief'), '接口明确报错的，回到前台不该自动再试'
     # 在前台、联着网时失败：照旧报错，不反复自己试
     run("""async () => {
       const a = await DB.get('sessions', 'E'); const f = Object.assign({}, a, { id: 'F', title: '前台失败的' }); delete f.brief; delete f.topics;
@@ -918,9 +961,9 @@ def check2(browser, base):
     run("() => { Brief.want('F'); location.hash = 'session-F'; }")
     toasted('速览没整理成')
     p.wait_for_timeout(2000)
-    assert len(Fake.of('brief')) == before + 3, '在前台失败不该自动重试'
+    assert len(Fake.of('brief')) == before + 4, '在前台失败不该自动重试'
     Fake.brief = 'ok'
-    print('OK 自动整理速览时切到后台失败：回到前台自动再整理一次；前台失败照旧只报错')
+    print('OK 自动整理速览时切到后台：连接被掐的回到前台自动再整理一次；接口明确报错（500）的照常报错、不再重试；前台失败照旧只报错')
 
     # ---------- 9) 课间点了「全部补上」，回工作台接着录：补转直接停掉，马上录上；接着录的那段在回看页不让改名 / 改转写 ----------
     run(FAKE_MIC)

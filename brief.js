@@ -211,7 +211,7 @@ const Brief = (() => {
   // 这么久连接上一点动静都没有：当作连接挂住了，自己停下（不然卡片会永远停在「正在整理」）。
   // AI 服务忙的时候会先发一阵「还在排队」的心跳、或者先输出思考内容，这些都算动静，不会被误当成挂住
   const QUIET_MS = 45000;
-  const HARD_MS = 240000;   // 一直有动静但 4 分钟还没写完：也停下，不无限等
+  const HARD_MS = 240000;   // 一直有动静但这一次请求 4 分钟还没写完：也停下，不无限等。每发一次请求各算各的（太长少带一些重试、写不完换精简版重试，都会再等一轮）
   const MAX_OUT = 8000;     // 输出上限（按实际写出来的字数计费，上限高不多花钱）；4000 时长课偶尔写不完
   const TIMED_OUT = '等太久没有回应，已经停下，没有改动原来的速览。可能是网络不好，也可能是 AI 服务正忙，过一会儿再点一次试试';
   const CUT_OFF = '这节课内容太多，速览写到一半被截断了（换成精简版又试了一次，还是没写完），没有改动原来的速览。过一会儿再点一次试试';
@@ -232,7 +232,7 @@ const Brief = (() => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, QUIET_MS);
     };
-    // 每发一次请求调一次：两个表都从头算
+    // 每发一次请求调一次：两个表都从头算。4 分钟不是几次请求加起来的总数——换精简版重试的那一次要是只剩前一次用剩的时间，多半刚开始就被掐掉，白花一次钱
     const arm = () => {
       if (typeof setTimeout !== 'function') return;
       if (hard) clearTimeout(hard);
@@ -307,7 +307,10 @@ const Brief = (() => {
       e => {
         running.delete(id);
         const aborted = !!(e && e.name === 'AbortError');
-        emit({ id, error: aborted ? '已经停下来了，没有改动原来的速览' : String((e && e.message) || e || '出错了，再点一次试试'), aborted });
+        // net：没连上、连接中途断了、或者等太久没回应——对方没有明确回一个出错的状态码。下课自动整理时切到后台 / 断网的失败就是这一类，
+        // 页面据此决定回到前台后要不要自己再整理一次；key 不对、余额不足、服务出错这些明确的报错，再试也是白花一次钱，不带这个记号
+        const net = !aborted && !!e && (e.net === true || e.message === TIMED_OUT);
+        emit({ id, error: aborted ? '已经停下来了，没有改动原来的速览' : String((e && e.message) || e || '出错了，再点一次试试'), aborted, net });
         throw e;
       });
     if (id != null) running.set(id, p);

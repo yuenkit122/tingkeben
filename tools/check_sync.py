@@ -217,6 +217,24 @@ def run(browser):
         await advance(31000);
         assert(polls()===idle+1,'翻完以后轮询没有恢复');
     """)
+    check(browser, "翻译开始前挂上的轮询到点不跑、也不空转；翻译期间不写库就一次都不同步，结束后轮询恢复", CLOCK + """
+        Sync.setAuto(true); Sync.start(); await advance(3000);
+        const idle=polls();
+        assert(idle===1,'开头应该同步过一次');
+        // 轮询已经挂上（30 秒后那一轮）。这时开始翻译，但一直没落库（比如连不上翻译服务、正等着重试）：schedule 不会被叫到，先前挂的轮询定时器照常到点
+        let busy=true; window.SessionTr={busy:()=>busy};
+        await advance(65000);
+        assert(polls()===idle && !calls.some(c=>c.startsWith('PUT')),'翻译进行中不该轮询，实际多看了 '+(polls()-idle)+' 次索引');
+        assert(!queue.size,'翻译进行中还挂着空转的定时器');
+        // 翻译结束：SessionTr 会叫一次 schedule(2000)，那一轮同步完轮询恢复
+        busy=false; Sync.schedule(2000);
+        await advance(2200);
+        assert(polls()===idle+1,'翻译结束后的那一轮同步没跑');
+        await advance(30500);
+        assert(polls()===idle+2,'翻译结束后轮询没有恢复');
+        await advance(30000);
+        assert(polls()===idle+3,'轮询恢复后没有接着一轮一轮跑');
+    """)
     check(browser, "旧版设备传来的录音没有速览和聊天这两栏时保住本机的；清空聊天、新速览照常同步；笔记不受影响", """
         const segs=[{id:'g',t:0,en:'a'}];
         await seed('sessions',{id:'s',title:'原名',updatedAt:10,segments:segs,brief:{v:1,tldr:'本机的速览'},chat:[{role:'user',content:'问'},{role:'assistant',content:'答'}]},

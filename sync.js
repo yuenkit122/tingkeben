@@ -792,7 +792,8 @@ const Sync = (() => {
         document.hidden || (lastErr && timer)) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
-      if (trBusy()) return armPoll();   // 这 30 秒里开始翻译了：这一轮不跑，接着等
+      // 这 30 秒里开始翻译了：这一轮不跑，也不再挂定时器空等。翻译结束时 SessionTr 会 schedule(2000)，那一轮同步完（syncNow 收尾的 armPoll）自然恢复轮询
+      if (trBusy()) return;
       if (!document.hidden && !liveNow() && auto() && ready() && online() && !running) {
         return syncNow({ silent: true, auto: true });
       }

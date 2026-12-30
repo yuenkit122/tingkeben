@@ -2964,9 +2964,9 @@ const SessionTr = (() => {
 })();
 
 /* 要用的功能还没填 key：弹一个小窗，一步跳到设置里填 key 的那一栏（只弹一句提示的话，还得自己去找设置在哪） */
-function askForKey(title, text, cat = 'ai') {
+function askForKey(title, text, cat = 'ai', go = '去设置填 key', later = '先不填') {
   modal(`<h2>${esc(title)}</h2><p style="margin:0">${esc(text)}</p>
-    <div class="row" style="justify-content:flex-end"><button class="btn" data-close>先不填</button><a class="btn primary" id="ak-go" href="#settings~${cat}" data-close>去设置填 key</a></div>`);
+    <div class="row" style="justify-content:flex-end"><button class="btn" data-close>${esc(later)}</button><a class="btn primary" id="ak-go" href="#settings~${cat}" data-close>${esc(go)}</a></div>`);
 }
 
 /* 回看页点「优化笔记」时，这段录音还没挂在任何笔记上，会先建一份空笔记给弹窗用。
@@ -3324,12 +3324,15 @@ async function renderSession(id) {
     if (!n || editing) return;
     if (navigator.onLine === false) { toast('现在没联网，翻译要联网。连上网后再点一次。', 5000); return; }
     const st = Settings.load(), ds = st.translateProvider === 'deepseek';
-    // 一家能用的翻译服务都没有（没填 key）：直接说，并给一步到设置的按钮。以前先弹确认框说「大约 N 分钟」，点了开始才告诉你没有可用的翻译模型
-    let canTr = true;
-    try { canTr = ds ? !!String(st.deepseekKey || '').trim() : st.poolFallback === 'local' || AI.poolStatus().some(x => x.hasKey && !x.off); } catch (e) {}
-    if (!canTr) {
-      if (ds) askForKey('翻译要先填 DeepSeek 的 key', '你在设置里选了翻译「只用 DeepSeek」，但还没填 DeepSeek 的 API key。填好以后回到这一页再点一次「翻译成中文」。');
-      else askForKey('翻译要先填一个翻译服务的 key', '课后翻译和上课时的中文翻译用的是同一批翻译服务，现在一家都还没填 key（Gemini 的免费 key 就行）。填好以后回到这一页再点一次「翻译成中文」。', 'translate');
+    // 按现在的设置一家能用的翻译服务都没有：直接说，并给一步到设置的按钮。以前先弹确认框说「大约 N 分钟」，点了开始才告诉你没有可用的翻译模型。
+    // 问的是 ai.js 里和 translateBatch 同一套判断，参数也和 SessionTr 真正发请求时一样（课后翻译算课堂翻译，受「课堂翻译不用 DeepSeek」管）
+    let why = '';
+    try { why = AI.translateBlocker({ classroom: true, blockDeepSeek: st.blockClassDeepSeek === true }); } catch (e) {}
+    if (why) {
+      if (why === 'ds-guard') askForKey('翻译被「课堂翻译不用 DeepSeek」挡住了', '你在设置里选了翻译「只用 DeepSeek」，同时又开着「课堂翻译不用 DeepSeek」（课后翻译也归这个开关管），两个设置互相冲突，所以现在翻不了。去设置把「翻译方式」改成模型池，或者关掉「课堂翻译不用 DeepSeek」，再回到这一页点一次「翻译成中文」。', 'translate', '去设置改一下', '先不改');
+      else if (why === 'ds-key') askForKey('翻译要先填 DeepSeek 的 key', '你在设置里选了翻译「只用 DeepSeek」，但还没填 DeepSeek 的 API key。填好以后回到这一页再点一次「翻译成中文」。');
+      else if (why === 'guard') askForKey('翻译被「课堂翻译不用 DeepSeek」挡住了', '现在能用的翻译服务只有 DeepSeek（别的都还没填 key，或者被关掉了），但你开着「课堂翻译不用 DeepSeek」（课后翻译也归这个开关管），所以现在翻不了。去设置填一个免费翻译服务的 key（Gemini 的免费 key 就行），或者关掉这个开关，再回到这一页点一次「翻译成中文」。', 'translate', '去设置改一下', '先不改');
+      else askForKey('翻译要先填一个翻译服务的 key', '课后翻译和上课时的中文翻译用的是同一批翻译服务，现在一家能用的都没有（还没填 key，或者在设置里都关掉了）。填一个 key 就行（Gemini 的免费 key 也可以），填好以后回到这一页再点一次「翻译成中文」。', 'translate');
       return;
     }
     const go = () => { SessionTr.start(id, trUi, { rec: s, course }); paintFix(); };
@@ -3338,7 +3341,7 @@ async function renderSession(id) {
     let paidBackup = false;
     try { paidBackup = !ds && st.blockClassDeepSeek !== true && (st.poolFallback || 'deepseek') === 'deepseek' && AI.poolStatus().some(x => x.id === 'deepseek' && x.hasKey && !x.off); } catch (e) {}
     const who = ds ? '用的是你在设置里选的 DeepSeek（和上课时一样，会花一点钱）'
-      : paidBackup ? '先用免费的翻译服务（和上课时一样）；免费额度不够用时会自动改用 DeepSeek（要花一点钱，不想花钱可以先去<a href="#settings~ai" data-close>设置</a>打开「课堂翻译不用 DeepSeek」）'
+      : paidBackup ? '先用免费的翻译服务（和上课时一样）；免费额度不够用时会自动改用 DeepSeek（要花一点钱，不想花钱可以先去<a href="#settings~translate" data-close>设置</a>打开「课堂翻译不用 DeepSeek」）'
       : '用的是免费的翻译服务（和上课时一样）';
     modal(`<h2>把这节课翻译成中文</h2>
       <p>一共 ${n} 句要翻，${who}，大约要 ${SessionTr.mins(n)} 分钟。</p>
@@ -3530,8 +3533,9 @@ async function renderSession(id) {
     const a = briefAuto; briefAuto = null;
     if (a && a.off) a.off();
     if (d.brief) { s.brief = d.brief; briefErr = ''; if (hasChapters()) s.topics = s.brief.chapters.map(({ t, title }) => ({ t, title })); briefChanged(false); }
-    else if (d.error && a && !a.used && !d.aborted && !s.brief && (a.hid || navigator.onLine === false)) {
-      // 自动整理时切到了后台 / 断了网：不弹报错，等回来自己再整理一次
+    else if (d.error && d.net && a && !a.used && !d.aborted && !s.brief && (a.hid || navigator.onLine === false)) {
+      // 自动整理时切到了后台 / 断了网，而且确实是连接断了或等太久没回应（d.net，见 brief.js）：不弹报错，等回来自己再整理一次。
+      // 接口明确报了错（key 不对、余额不足、服务出错）的不在这里，走下面照常报错：那种再试一次也是白花钱
       a.used = true;
       briefErr = '刚才切到后台（或者断网）时连接断了。回到这一页、连上网以后会自动再整理一次，不用点';
       paintBrief(false);

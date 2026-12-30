@@ -81,7 +81,8 @@ const AI = (() => {
       });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
-      throw new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0);
+      // net：没连上（下面「写到一半断了」也带）。对方根本没回状态码，和 key 不对、余额不足那种明确的报错不是一回事，课后速览据此决定要不要自己再试一次
+      throw Object.assign(new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0), { net: true });
     }
     if (!res.ok) {
       const raw = await res.text();
@@ -101,7 +102,7 @@ const AI = (() => {
       catch (e) {
         if (e.name === 'AbortError' || (signal && signal.aborted)) throw e;
         // 写到一半网络断了：Safari 报的是英文「Load failed」，换成人话（已经写出来的部分调用方会留着）
-        throw new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0);
+        throw Object.assign(new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0), { net: true });
       }
       if (done) break;
       if (onAlive) { try { onAlive(); } catch (e) {} }
@@ -317,6 +318,22 @@ const AI = (() => {
   function blockClassDeepSeek(opts, settings) {
     return opts.classroom === true && (opts.blockDeepSeek === true || settings.blockClassDeepSeek === true);
   }
+  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上
+  const candidates = (onlyDs, blocked) => POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
+  /* 按现在的设置，这次翻译有没有一家能用（opts 和 translateBatch 的一样，只看 classroom / blockDeepSeek）。
+     界面上先问这里，就不会「先弹确认框说大约 N 分钟，点了开始才报没有可用的翻译模型」。
+     能翻 → ''；不能翻 → 原因：
+       'ds-guard' 选了「只用 DeepSeek」，但课堂翻译不许用 DeepSeek      'ds-key' 选了「只用 DeepSeek」，没填 key
+       'guard'    能用的只有 DeepSeek，但课堂翻译不许用它               'none'   一家能用的都没有（没填 key / 都关掉了） */
+  function translateBlocker(opts = {}) {
+    const s = Settings.load();
+    const onlyDs = s.translateProvider === 'deepseek', blocked = blockClassDeepSeek(opts, s);
+    if (onlyDs) return blocked ? 'ds-guard' : s.deepseekKey?.trim() ? '' : 'ds-key';
+    if (candidates(onlyDs, blocked).some(p => enabled(p, s))) return '';
+    if (s.poolFallback === 'local' && localT) return '';   // Chrome 内置翻译已经就绪
+    return blocked && enabled(POOL.find(p => p.id === 'deepseek'), s) ? 'guard' : 'none';
+  }
+  const canTranslate = opts => !translateBlocker(opts);
 
   async function translateBatch(opts) {
     const s = Settings.load();
@@ -325,7 +342,7 @@ const AI = (() => {
     const blocked = blockClassDeepSeek(opts, s);
     if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
-    const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
+    const list = candidates(onlyDs, blocked);
     let lastErr = null, tried = 0, netFails = 0;
     const slowed = [];
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
@@ -910,5 +927,5 @@ ${context}
     }));
   }
 
-  return { Costs, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
+  return { Costs, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
 })();

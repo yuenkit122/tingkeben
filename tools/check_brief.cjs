@@ -524,6 +524,7 @@ const goodRaw = () => ({
     assert.equal(env.Brief.running('ses1'), false); same(env.patches, []);
     same(env.store.sessions.get('ses1').brief.tldr, '旧速览');
     assert.ok(/等太久/.test(env.events[0].detail.error));
+    assert.equal(env.events[0].detail.net, true, '等太久没回应算连接问题（页面据此决定要不要回前台再试一次）');
     same(env.jobs.map(j => j.done), [1]);
     // 点「停止」
     p = env.Brief.generate(clone(old), course);
@@ -532,6 +533,7 @@ const goodRaw = () => ({
     e = await p.then(() => null, x => x);
     assert.equal(e && e.name, 'AbortError');
     assert.ok(env.events[1].detail.aborted && /已经停下来了/.test(env.events[1].detail.error));
+    assert.equal(env.events[1].detail.net, false);
     assert.equal(timers.length, 0, '停下后看门狗要清掉'); assert.equal(env.Brief.stop('ses1'), false);
     same(env.patches, []);
     // AI 服务在排队（一直发心跳）或者先输出思考内容：连接是活的，不能在 45 秒时误杀。
@@ -545,7 +547,7 @@ const goodRaw = () => ({
     live.opts.onAlive();
     const quiet1 = timers.find(t => t.ms === 45000);
     assert.ok(quiet1 && quiet1 !== quiet0, '来了心跳 / 思考内容：45 秒的表要重新算');
-    assert.equal(timers.find(t => t.ms === 240000), hard0, '4 分钟的总表不因为心跳往后推');
+    assert.equal(timers.find(t => t.ms === 240000), hard0, '这次请求 4 分钟的表不因为心跳往后推');
     assert.equal(timers.length, 2);
     live.res(JSON.stringify(goodRaw()));
     b = await p;
@@ -559,6 +561,24 @@ const goodRaw = () => ({
     e = await p.then(() => null, x => x);
     assert.ok(e && /等太久/.test(e.message) && /AI 服务正忙/.test(e.message), e && e.message);
     assert.ok(live.opts.signal.aborted);
+    assert.equal(env.events.at(-1).detail.net, true);
+    // 4 分钟是每一次请求各算各的：第一次写到上限被掐断、换精简版重试时，两个表都重新挂（不是接着用第一次剩下的时间）
+    live = null;
+    env.sandbox.AI.deepseekStream = opts => { env.calls.push(opts); return new Promise(res => { live = { opts, res }; }); };
+    p = env.Brief.generate(clone(old), course);
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    const firstHard = timers.find(t => t.ms === 240000), firstLive = live;
+    assert.ok(firstHard);
+    live = null;
+    firstLive.opts.onFinish('length'); firstLive.res('{"tldr":"写到一半');
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    assert.ok(live && live !== firstLive, '被掐断后应该发出第二次（精简版）请求');
+    const secondHard = timers.find(t => t.ms === 240000);
+    assert.ok(secondHard && secondHard !== firstHard, '第二次请求要有自己的 4 分钟');
+    same(timers.map(t => t.ms).sort((a, b) => a - b), [45000, 240000], '旧的表要清掉，不能两套一起走');
+    live.opts.onFinish('stop'); live.res(JSON.stringify(goodRaw()));
+    b = await p;
+    assert.equal(b.chapters.length, 3); assert.equal(timers.length, 0);
   }
   // 写到输出上限被掐断（JSON 不完整）：换精简版（段数减半）再试一次，不原样重来
   {
@@ -581,7 +601,7 @@ const goodRaw = () => ({
     await rejects(env.Brief.generate(clone(long), course), /没能整理出速览/);
     assert.equal(env.calls.length, 1);
   }
-  console.log('OK 排队心跳 / 思考内容不会被 45 秒看门狗误杀，4 分钟总上限仍然有效；输出被掐断时换精简版重试一次');
+  console.log('OK 排队心跳 / 思考内容不会被 45 秒看门狗误杀，每次请求 4 分钟的上限仍然有效（重试时重新算）；输出被掐断时换精简版重试一次');
   console.log('OK generate 成功：用库里最新记录、只 patch 自己的字段、写回页面对象、发事件、进度条收尾；挂住 45 秒自己停、可以手动停');
 
   /* ---------- generate：太长重试 ---------- */
@@ -630,11 +650,21 @@ const goodRaw = () => ({
   await fail(e => { e.reply = () => '{"tldr":"","chapters":[],"points":[]}'; }, /AI 没能整理出速览，再点一次试试/, 1);
   await fail(e => { e.reply = () => '[1,2,3]'; }, /AI 没能整理出速览，再点一次试试/, 1);
   await fail(e => { e.reply = () => { throw new Error('连不上 DeepSeek（Failed to fetch）。检查网络'); }; }, /连不上 DeepSeek/, 1);
+  // 失败事件里的 net 记号：只有「没连上 / 连接中途断了 / 等太久」才带（ai.js 给这类错误标了 net）。页面靠它决定下课自动整理失败后要不要回到前台自己再试一次；
+  // 接口明确报错（带状态码）、AI 回的东西不能用、录音没了这些，再试也是白花钱，都不带
+  const netOf = async setup => (await fail(setup, /./, 1)).e.events[0].detail.net;
+  assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('连不上 DeepSeek（Failed to fetch）。检查网络'), { status: 0, net: true }); }; }), true, '没连上要带 net');
+  assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('和 DeepSeek 的连接中途断了（网络不稳？）。'), { status: 0, net: true }); }; }), true, '中途断了要带 net');
+  assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('DeepSeek 服务出错（500），过一会儿再试'), { status: 500 }); }; }), false, '接口报 500 不算连接问题');
+  assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('DeepSeek 余额不足，去充值后再试'), { status: 402 }); }; }), false, '接口报 402 不算连接问题');
+  assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('DeepSeek 没有返回内容，换个模型再试。'), { status: 0 }); }; }), false, '回了个空的不算连接问题');
+  assert.equal(await netOf(e => { e.reply = () => '我整理不出来，抱歉'; }), false, '格式不对不算连接问题');
   // AI 写完之后、存之前录音被删了
   await fail(e => { e.reply = () => { e.store.sessions.delete('ses1'); return JSON.stringify(goodRaw()); }; }, /这段录音已经被删除了/, 1);
   // 用户取消
   const { e: abortEnv, err: abortErr } = await fail(e => { e.reply = () => { const x = new Error('The operation was aborted'); x.name = 'AbortError'; throw x; }; }, /./, 1);
   assert.equal(abortErr.name, 'AbortError', '取消的错误原样抛出'); assert.equal(abortEnv.events[0].detail.aborted, true);
+  assert.equal(abortEnv.events[0].detail.net, false, '自己点停止的不算连接问题');
   // 传进来的东西不对
   env = makeEnv();
   await rejects(env.Brief.generate(null), /这段录音已经被删除了/);
@@ -692,6 +722,23 @@ const goodRaw = () => ({
     assert.ok(seen.filter(x => x === 'alive').length >= 1 && seen.includes('think'));
     assert.equal(seen.at(-1), 'finish:length', '写到上限被掐断要告诉调用方');
     console.log('OK ai.js deepseekStream：心跳 / 思考内容触发 onAlive，被掐断经 onFinish 传出');
+    // 没连上、写到一半断了：带 net（没有状态码的连接问题）；接口回了状态码、或者回了个空的：不带
+    const errOf = async fetch => { box.fetch = fetch; try { await AI.deepseekStream({ system: 's', user: 'u', json: true, thinking: false, purpose: 'brief' }); } catch (e) { return e; } return null; };
+    let e = await errOf(async () => { throw new TypeError('Load failed'); });
+    assert.ok(e && e.net === true && e.status === 0 && /连不上/.test(e.message), '没连上要带 net');
+    e = await errOf(async () => new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(data({ choices: [{ delta: { content: '{"tldr":"半' } }] }))); }, pull(c) { c.error(new TypeError('network error')); } })));
+    assert.ok(e && e.net === true && e.status === 0 && /连接中途断了/.test(e.message), '写到一半断了要带 net：' + (e && e.message));
+    e = await errOf(async () => new Response('{"error":{"message":"boom"}}', { status: 500 }));
+    assert.ok(e && e.status === 500 && !e.net, '接口报 500 不带 net');
+    e = await errOf(async () => new Response('{"error":{"message":"Insufficient Balance"}}', { status: 402 }));
+    assert.ok(e && e.status === 402 && !e.net, '接口报 402 不带 net');
+    e = await errOf(async () => new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode('data: [DONE]\n\n')); c.close(); } })));
+    assert.ok(e && /没有返回内容/.test(e.message) && !e.net, '回了个空的不带 net');
+    const gone = new AbortController(); gone.abort();
+    box.fetch = async (u, o) => { const x = new Error('aborted'); x.name = 'AbortError'; throw x; };
+    e = await AI.deepseekStream({ system: 's', user: 'u', signal: gone.signal }).then(() => null, x => x);
+    assert.ok(e && e.name === 'AbortError' && !e.net, '自己取消的原样抛出');
+    console.log('OK ai.js deepseekStream：没连上 / 中途断了带 net 记号，状态码报错、空回复、取消不带');
   }
 
   console.log('全部通过：check_brief');
