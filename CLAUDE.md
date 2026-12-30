@@ -14,7 +14,7 @@
 
 用户界面和代码注释都是**简体中文**，请保持。面向的用户不是程序员，提示文字要说人话。
 
-当前版本：**2.7.2（构建号 12161459）**，见 `index.html` 里的 `<meta name="tkb-build">`。
+当前版本：**2.8.0（构建号 12301030）**，见 `index.html` 里的 `<meta name="tkb-build">`。
 
 ## 2. 文件地图
 
@@ -29,6 +29,9 @@
 | `ai.js` | AI 调用：DeepSeek（笔记）、Gemini（翻译、扫描件识别） |
 | `interpreter.js` | 可选本机普通话播报，仅在麦克风录音期间手动开启 |
 | `live.js` | 课堂实时转写 + 翻译（麦克风 → 16kHz PCM → Gemini Live，9 分钟自动换连接） |
+| `timeline.js` | 时间轴小工具：认出文字里的录音时间（12:30）并换成可点的按钮、按时间找句子 / 章节 |
+| `brief.js` | 课后速览：下课后把转写整理成总结、分段、重点、老师交代的事、术语（存在录音记录的 `brief` 字段） |
+| `retranscribe.js` | 用本机存着的录音补转断网漏掉的段落（切出那一段交给 Gemini 重听） |
 | `db.js` | IndexedDB 本地数据库（v2：课件原文件放在单独的 blobs 表） |
 | `sync.js` | Cloudflare R2 云同步（浏览器直连，最后修改为准） |
 | `extract.js` | 课件文字提取：PDF / PPTX / DOCX / TXT / MD / ZIP |
@@ -44,7 +47,7 @@
 | `tingkeben-update 3/` | **旧版本存档，不要改、不要引用** |
 | `tools/` | 打包 / 同步回来的脚本（给主人用的） |
 
-脚本加载顺序（有依赖关系）：`device → db → sync → extract → ai → interpreter → live → study → schedule → export → transcript-import → home → playback → app`。
+脚本加载顺序（有依赖关系）：`device → db → sync → extract → ai → interpreter → live → timeline → brief → retranscribe → study → schedule → export → transcript-import → home → playback → app`。
 
 ## 3. 必须遵守的约定
 
@@ -67,7 +70,7 @@ python3 -m http.server 8000
 
 然后浏览器打开 http://localhost:8000 。录音需要 https 或 localhost。
 
-开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。另有 `python3 tools/check_workflows.py` 测试检索回放及模考，`python3 tools/check_sync.py` 测试模拟云同步，`node tools/check_recording.cjs` 测试录音收尾。用 `node tools/check_dictation.cjs`、`node tools/check_stream.cjs` 和 `node tools/check_vocabulary.cjs` 验证草稿修订、重连、采样和专业词筛选。`node tools/check_translate.cjs`、`node tools/check_interpreter.cjs` 和 `python3 -B tools/check_simultaneous.py` 覆盖同传、限流、播报、续录和课后补翻。均使用模拟数据，不能换算成真实课堂字错率。`node tools/check_desk_recording.cjs` 验证录音关联不会覆盖待保存的手写笔迹。`node tools/check_echo.cjs` 验证识别词表回声会被摘掉且不误删正常讲课内容，`node tools/check_pace.cjs` 用虚拟时钟验证翻译组批、限流恢复、重连和模型池冷却的节奏。用 `node tools/bench_audio.cjs` 对比 2.6 和当前版本的合成音频处理 CPU 时间。源码包无 Git 历史时，传入受信任的 2.6 版 live.js 文件路径。
+开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。另有 `python3 tools/check_workflows.py` 测试检索回放及模考，`python3 tools/check_sync.py` 测试模拟云同步，`node tools/check_recording.cjs` 测试录音收尾。用 `node tools/check_dictation.cjs`、`node tools/check_stream.cjs` 和 `node tools/check_vocabulary.cjs` 验证草稿修订、重连、采样和专业词筛选。`node tools/check_translate.cjs`、`node tools/check_interpreter.cjs` 和 `python3 -B tools/check_simultaneous.py` 覆盖同传、限流、播报、续录和课后补翻。均使用模拟数据，不能换算成真实课堂字错率。`node tools/check_desk_recording.cjs` 验证录音关联不会覆盖待保存的手写笔迹。`node tools/check_timeline.cjs`、`node tools/check_brief.cjs`、`node tools/check_retranscribe.cjs`、`node tools/check_chat.cjs`、`node tools/check_session_translate.cjs` 覆盖时间识别、课后速览、录音补转、问 AI 的追问标签 / 材料裁剪，以及回看页课后翻译的分批落库。`python3 -B tools/check_after_class.py` 在无头浏览器里把课后这一套（速览、问这段录音、翻译成中文、补转、老数据）走一遍，AI 接口是本地假的。`node tools/check_echo.cjs` 验证识别词表回声会被摘掉且不误删正常讲课内容，`node tools/check_pace.cjs` 用虚拟时钟验证翻译组批、限流恢复、重连和模型池冷却的节奏。用 `node tools/bench_audio.cjs` 对比 2.6 和当前版本的合成音频处理 CPU 时间。源码包无 Git 历史时，传入受信任的 2.6 版 live.js 文件路径。
 
 ## 5. 每次开工 / 收工（重要，多个 Claude 在同时开发）
 
