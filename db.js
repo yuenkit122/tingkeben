@@ -256,6 +256,7 @@ const Settings = (() => {
     maxWaitSec: 6,
     translatePace: 'balanced',
     autoStudy: false,
+    autoBrief: true,   // 下课后自动整理「课后速览」
     autoDiff: true,
     liveEnglishOnly: true, // 仅听写不调用翻译。用户主动选择同传后，在本机记住该选择
     micId: '',

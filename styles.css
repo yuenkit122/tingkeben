@@ -2997,3 +2997,222 @@ h1 .ren-x:hover { opacity: 1; }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .en { font-size:calc(var(--cap) * .9); }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .only-en .en { font-size:calc(var(--cap) * 1.2); }
 }
+
+/* ===== 2.8.0 课后速览 / 问这段录音 / 补转 ===== */
+
+/* 可点的时间：小号等宽数字胶囊。行内出现时不撑高行距 */
+.tref {
+  position: relative; display: inline-block; flex: none; -webkit-appearance: none; appearance: none; margin: 0 1px;
+  font: 600 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--sheet)); border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  border-radius: 6px; padding: 0 6px; cursor: pointer; vertical-align: baseline;
+  transition: background-color .14s ease, border-color .14s ease;
+}
+.tref:hover { background: color-mix(in srgb, var(--accent) 16%, var(--sheet)); }
+.tref:active { background: color-mix(in srgb, var(--accent) 24%, var(--sheet)); }
+.tref:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+html.is-touch .tref { font-size: 13px; padding: 0 8px; }
+html.is-touch .tref::after { content: ""; position: absolute; inset: -10px -5px; }   /* 看着还是小胶囊，手指能点到的区域有 40px 高 */
+
+/* ---------- 课后速览卡片 ---------- */
+.brief { display: flex; flex-direction: column; gap: 12px; }
+.brief:empty { display: none; }
+#s-brief-host:empty { display: none; }   /* 录音太短没有速览卡片时，不占一行空位 */
+.brief-head { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; }
+.brief-title { font-size: 16px; font-weight: 700; letter-spacing: -.005em; }
+.brief-meta { font-size: 12.5px; color: var(--faint); }
+.brief-body { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.brief-tldr { margin: 0; font-size: 15.5px; line-height: 1.75; overflow-wrap: anywhere; }
+.brief-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px 32px; }
+@media (min-width: 900px) { .brief-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.brief-col { min-width: 0; }
+.brief h3 { margin: 0 0 4px; padding: 0; border: 0; font-size: 12.5px; font-weight: 600; color: var(--muted); letter-spacing: .06em; }
+.brief h3::before { display: none; }
+.brief-col h3:not(:first-child) { margin-top: 16px; }
+/* 小标题右边的小操作（复制 / 记到本课术语表）：和回答下面的小按钮一个样子 */
+.brief h3 { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-height: 28px; }
+.brief-mini {
+  -webkit-appearance: none; appearance: none; border: 0; background: transparent; box-shadow: none; color: var(--accent); font: inherit; font-size: 12.5px; font-weight: 600; letter-spacing: 0;
+  min-height: 28px; padding: 3px 8px; border-radius: 7px; cursor: pointer;
+}
+.brief-mini:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.brief-mini:active { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.brief-mini:disabled { opacity: .55; cursor: default; }
+html.is-touch .brief-mini { min-height: 38px; padding: 6px 12px; font-size: 13.5px; }
+.brief-chapters, .brief-points, .brief-todos { list-style: none; margin: 0; padding: 0; }
+.brief-chapters li, .brief-points li, .brief-todos li {
+  display: grid; grid-template-columns: 3.6em minmax(0, 1fr); gap: 10px; align-items: baseline;
+  padding: 7px 0; border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); font-size: 14.5px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.brief-chapters li:first-child, .brief-points li:first-child, .brief-todos li:first-child { border-top: 0; }
+.brief-chapters li > .tref, .brief-points li > .tref { justify-self: start; }
+.brief-chapters li b { display: block; font-weight: 600; }
+.brief-chapters li div > span { display: block; color: var(--muted); font-size: 13.5px; }
+.brief-todos li { grid-template-columns: max-content minmax(0, 1fr) max-content; }
+.brief-kind {
+  font-style: normal; font-size: 12px; font-weight: 600; line-height: 1.7; padding: 0 8px; border-radius: 999px; white-space: nowrap;
+  color: var(--muted); background: color-mix(in srgb, var(--muted) 12%, transparent);
+}
+.brief-kind[data-kind="作业"] { color: var(--accent); background: var(--accent-soft); }
+.brief-kind[data-kind="考试"] { color: var(--warn); background: var(--marker-soft); }
+.brief-kind[data-kind="截止"] { color: var(--danger); background: color-mix(in srgb, var(--danger) 11%, transparent); }
+.brief-kind[data-kind="通知"] { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.brief-terms .chips { gap: 6px; }
+.brief-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line); }
+.brief-ask .hint { flex: none; margin-right: 2px; }
+.brief .chip { color: var(--ink); font-family: inherit; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+.brief-q, .msg-next .chip { color: var(--accent); }
+.brief .brief-q { color: var(--accent); }
+
+.brief-stale {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; border-radius: 10px; font-size: 13.5px;
+  background: var(--marker-soft); border: 1px solid color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.brief-stale .btn { margin-left: auto; flex: none; }
+.brief-busy { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-height: 44px; }
+.brief-busy > [data-job-slot]:empty { display: none; }
+.brief-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; }
+.brief-empty .grow { min-width: min(240px, 100%); }
+.brief-empty .hint { margin-top: 2px; }
+.brief-empty .btn { flex: none; }
+.brief-error {
+  font-size: 13.5px; line-height: 1.6; color: var(--danger); overflow-wrap: anywhere;
+  padding: 7px 12px; border-radius: 10px; background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+/* 收起：只留标题行和总结的第一行 */
+.brief.folded { gap: 6px; }
+.brief.folded .brief-body > :not(.brief-tldr) { display: none; }
+.brief.folded .brief-tldr { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 14.5px; }
+.brief.folded .brief-meta { display: none; }
+html.is-touch .brief .chip, html.is-touch .msg-next .chip { min-height: 38px; padding: 6px 13px; font-size: 14px; }
+html.is-touch .brief-chapters li, html.is-touch .brief-points li, html.is-touch .brief-todos li { padding: 10px 0; grid-template-columns: 4.2em minmax(0, 1fr); }
+html.is-touch .brief-todos li { grid-template-columns: max-content minmax(0, 1fr) max-content; }
+/* 时间列按最长的那个对齐（上过一小时的课会出现 1:02:05）；老 iPadOS 不认 subgrid 时用上面的固定列宽 */
+@supports (grid-template-columns: subgrid) {
+  .brief-chapters, .brief-points { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 10px; }
+  .brief-todos { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; column-gap: 10px; }
+  .brief-chapters li, .brief-points li, .brief-todos li,
+  html.is-touch .brief-chapters li, html.is-touch .brief-points li, html.is-touch .brief-todos li { grid-column: 1 / -1; grid-template-columns: subgrid; }
+}
+@media (max-width: 560px) {
+  .brief.pad { padding: 14px; }
+  .brief-meta { order: 9; flex-basis: 100%; }
+  .brief-head .grow { min-width: 0; }
+  .brief-stale .btn, .brief-empty .btn { margin-left: 0; width: 100%; }
+}
+
+/* ---------- 转写列表里的章节小标题（细线 + 小标题 + 时间；不吸顶） ---------- */
+.chapter-head { display: flex; align-items: center; gap: 10px; padding: 20px 18px 6px; min-width: 0; }
+.chapter-head:first-child { padding-top: 10px; }
+.chapter-head b { font-size: 13px; font-weight: 700; color: var(--accent); letter-spacing: .02em; min-width: 0; overflow-wrap: anywhere; }
+.chapter-head::after { content: ""; order: 1; flex: 1; min-width: 16px; height: 1px; background: var(--line); }
+.chapter-head span { order: 2; flex: none; font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; color: var(--faint); }
+
+/* ---------- 问 AI：回答下面的小操作、追问建议 ---------- */
+.msg-acts { display: flex; flex-wrap: wrap; gap: 2px; align-self: flex-start; }
+.msg > .msg-acts { margin: 6px 0 -3px -7px; }
+.chat-log > .msg-acts { margin: -7px 0 0 4px; }
+.msg-acts button, .msg-acts .btn {
+  -webkit-appearance: none; appearance: none; border: 0; background: transparent; box-shadow: none; color: var(--muted); font: inherit; font-size: 12.5px; line-height: 1.4;
+  min-height: 28px; padding: 3px 8px; border-radius: 7px; cursor: pointer;
+}
+.msg-acts button:hover, .msg-acts .btn:hover { background: color-mix(in srgb, var(--muted) 13%, transparent); color: var(--ink); }
+.msg-acts button:active, .msg-acts .btn:active { background: color-mix(in srgb, var(--muted) 22%, transparent); }
+html.is-touch .msg-acts button, html.is-touch .msg-acts .btn { min-height: 38px; padding: 6px 12px; font-size: 13.5px; }
+.msg-next { display: flex; flex-wrap: wrap; gap: 6px; align-self: flex-start; max-width: 92%; }
+.msg > .msg-next { margin-top: 8px; max-width: 100%; }
+.msg-next .chip {
+  font-family: inherit; text-align: left; max-width: 100%; overflow-wrap: anywhere; line-height: 1.45;
+  background: color-mix(in srgb, var(--accent) 7%, var(--sheet)); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.msg-next .chip:hover { background: color-mix(in srgb, var(--accent) 14%, var(--sheet)); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.chat.compact .msg-acts button, .chat.compact .msg-acts .btn { font-size: 12px; padding: 2px 6px; min-height: 24px; }
+html.is-touch .chat.compact .msg-acts button, html.is-touch .chat.compact .msg-acts .btn { min-height: 38px; padding: 6px 10px; font-size: 13px; }
+.chat.compact .chat-log > .msg-acts { margin-top: -8px; }
+.chat.compact .msg-next { gap: 4px; max-width: 100%; }
+.chat.compact .msg-next .chip { font-size: 12.5px; padding: 3px 9px; }
+html.is-touch .chat.compact .msg-next .chip { font-size: 13.5px; padding: 6px 11px; }
+html.is-touch .chat-quick button { min-height: 38px; padding: 6px 13px; font-size: 13.5px; }   /* 快捷问题：手指点得准 */
+/* 手机上录音页顶部那排按钮：前面「.head .row .btn」的 36px 比 .session-actions 的 42px 优先级高，这里补回来 */
+@media (max-width: 760px) { .head .session-actions .btn { min-height: 42px; } }
+/* 抽屉又窄又矮（iPad 横屏只有 800 来高）：已经有聊天记录时，快捷问题收成一行横着滑，把地方让给回答（还没聊时照旧换行排开）。
+   「资料」「模式」两组选项在抽屉里并成一行。 */
+#drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; margin-right: -4px; padding-right: 4px; }
+#drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick::-webkit-scrollbar { display: none; }
+#drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick button { flex: none; white-space: nowrap; }
+@media (min-width: 561px) { #drawer .chat-opt { flex: 0 1 auto; } }
+
+/* ---------- 断网空档：空档句、提示条、「用录音补上这段」 ---------- */
+.cap.gap {
+  margin: 6px 12px; padding: 9px 12px; border: 1px dashed color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius: 10px;
+  background: color-mix(in srgb, var(--marker-soft) 45%, transparent);
+}
+.cap.gap .zh { font-size: 14.5px; font-weight: 500; color: var(--warn); line-height: 1.55; }
+.cap.gap .en { font-size: 13px; color: var(--muted); }
+.cap.gap.playing { border-style: solid; border-color: var(--accent); }
+[data-gapfix] {
+  -webkit-appearance: none; appearance: none; display: inline-flex; align-items: center; margin-top: 8px; min-height: 32px; padding: 0 12px;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--warn); cursor: pointer;
+  background: var(--sheet); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-radius: 999px;
+}
+[data-gapfix]:hover { background: color-mix(in srgb, var(--warn) 10%, var(--sheet)); }
+[data-gapfix]:disabled { opacity: .6; cursor: default; background: transparent; }
+html.is-touch [data-gapfix] { min-height: 40px; padding: 0 16px; font-size: 14px; }
+.gap-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin: 10px 12px; padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6;
+  background: var(--marker-soft); border: 1px solid color-mix(in srgb, var(--warn) 25%, transparent);
+}
+.gap-bar > :first-child:not(.btn) { flex: 1; min-width: min(240px, 100%); }
+.gap-bar .btn { flex: none; margin-left: auto; }
+@media (max-width: 560px) { .gap-bar .btn { width: 100%; margin-left: 0; } }
+
+/* 回看页的空档句：只留那句中文说明，不显示录音时存下的中英夹杂占位句（三种显示语言下都一样） */
+#s-caps .cap.gap .en { display: none !important; }
+#s-caps .cap.gap .zh { display: block !important; }
+
+/* 速览里的术语：一句大白话解释直接写在旁边（iPad 没有悬停） */
+.brief-terms .chips:has(.brief-term) { flex-direction: column; align-items: flex-start; }
+.brief-term { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; max-width: 100%; }
+.brief-note { font-style: normal; font-size: 13.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.brief-termhint { margin-top: 6px; font-size: 12.5px; }
+.brief.folded .brief-termhint { display: none; }
+.brief-busy #bf-stop { flex: none; }
+
+/* 窄屏点了回答里的时间、抽屉自动收起后：留在播放条上方的「回到问答」 */
+/* 选择器要写成 .btn.ask-back：只写 .ask-back 会被 .btn.primary 的 position: relative 盖掉，按钮就掉到整页转写的最底下去了。
+   bottom 是兜底值，实际位置由 app.js 按播放条 / 底部导航的真实位置算 */
+.btn.ask-back {
+  position: sticky; bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 7; display: flex; width: fit-content; margin: 10px 4px 10px auto;
+  box-shadow: var(--shadow);
+}
+@media (max-width: 760px) { .btn.ask-back { bottom: calc(174px + env(safe-area-inset-bottom)); } }
+html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
+
+/* ---------- 「问这段录音」抽屉停在右边时：宽屏给正文让出位置，底部播放条跟着正文走，不会被盖住 ---------- */
+@media (min-width: 1100px) {
+  body.drawer-side main { padding-right: calc(440px + 28px); }
+  body.drawer-side .wrap { margin-right: auto; }
+}
+@media (min-width: 1100px) and (max-width: 1559px) {
+  body.drawer-side .brief-grid { grid-template-columns: minmax(0, 1fr); }   /* 正文被抽屉挤窄了，速览退回单列 */
+}
+/* iPad 横屏（1180 宽）这一档：让位后的正文只剩四百多像素，和手机差不多宽，按窄屏收拾（视口宽度的那批规则在这里不生效） */
+@media (min-width: 1100px) and (max-width: 1279px) {
+  body.drawer-side .player { flex-wrap: nowrap; gap: 6px; padding: 8px 10px; }
+  body.drawer-side .player #p-back, body.drawer-side .player #p-fwd { display: none; }
+  body.drawer-side .player input[type=range] { min-width: 60px; }
+  body.drawer-side .brief-meta { order: 9; flex-basis: 100%; }
+  body.drawer-side .session-actions { flex-wrap: wrap; }
+}
+
+@media print {
+  .brief { break-inside: auto; box-shadow: none; }
+  .brief button:not(.tref):not(.chip), .brief a.btn, .brief-stale, .brief-busy, .brief-empty, .brief-ask, .brief-termhint, .msg-acts, .msg-next, .gap-bar, [data-gapfix], .ask-back { display: none !important; }
+  .brief.folded .brief-body > :not(.brief-tldr) { display: revert; }
+  .brief.folded .brief-grid { display: grid; }
+  .brief.folded .brief-tldr { white-space: normal; overflow: visible; color: inherit; font-size: 15.5px; }
+  .brief .tref, .chapter-head b { color: #000; background: none; border-color: #999; }
+  .brief .chip { border: 1px solid #999; background: none; }
+  .chapter-head { break-after: avoid; }
+  body.drawer-side main { padding-right: 0; }
+}

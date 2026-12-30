@@ -283,6 +283,78 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
   }
   console.log('OK 停止录音时空队列立即收尾，限流加半句草稿也不空等');
 
+  // 6d. 中文同传时断网：手上的那一批放回队列过几秒再试（同一句最多 3 次），状态写「连不上」而不是「限流」
+  {
+    let n = 0; const st = [];
+    const t = live(FAST, o => { if (++n <= 2) throw new TypeError('Failed to fetch'); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; });
+    const s = t.begin({ onStatus: x => st.push(x) });
+    s.onFinalText('First sentence here.'); await settle();
+    assert.equal(s.segments[0].status, 'pending', '断网那一刻的句子不直接判失败'); assert.equal(st.join(), 'offline');
+    assert.equal(s.gap, 3000); assert.ok(!s.rateLimited, '连不上不算限流');
+    await t.advance(2900); assert.equal(t.calls.length, 1, '不到 3 秒不重试');
+    await t.advance(200); assert.equal(t.calls.length, 2); assert.equal(s.segments[0].status, 'pending');
+    s.onFinalText('Second sentence here.');
+    await t.advance(3000); assert.equal(t.calls.length, 3);
+    assert.deepEqual([...t.calls[2]], ['First sentence here.', 'Second sentence here.'], '网好了，先前那句排在前面一起翻');
+    assert.ok(s.segments.every(g => g.status === 'done' && g.zh === '译文')); assert.equal(st.at(-1), 'live', '翻成了就把状态改回来');
+    assert.ok(!s.netDown);
+  }
+  {
+    const t = live(FAST, () => { throw new TypeError('Failed to fetch'); }), s = t.begin();
+    s.onFinalText('First sentence here.'); await settle();
+    await t.advance(3000); assert.equal(s.segments[0].status, 'pending');
+    await t.advance(3000); assert.equal(t.calls.length, 3);
+    assert.equal(s.segments[0].status, 'failed', '一直连不上：试满 3 次才标失败，界面上有重试按钮'); assert.equal(s.segments[0].error, 'Failed to fetch');
+    await t.advance(120000); assert.equal(t.calls.length, 3, '之后不再自己重试'); assert.equal(s.translating, false);
+  }
+  {
+    // 所有翻译服务都超时（没有 HTTP 回应）也算连不上；别的错误照旧直接标失败，不反复重试
+    let n = 0;
+    // 超时的错误形状照 ai.js 实际抛的写：普通 Error、status 0、带 timeout 记号（不是 AbortError）
+    const t = live(FAST, o => { if (++n === 1) throw Object.assign(new Error('翻译超时，请稍后再试'), { status: 0, timeout: true }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin();
+    s.onFinalText('First sentence here.'); await settle();
+    assert.equal(s.segments[0].status, 'pending', '网卡住（超时）也放回队列');
+    await t.advance(3000); assert.equal(s.segments[0].status, 'done');
+    // 同样没有状态码、但不是网络的事（数据不完整、没返回内容）：不反复试
+    for (const err of [Object.assign(new Error('server'), { status: 500 }), new Error('boom'), Object.assign(new Error('翻译数据不完整，请稍后补翻。'), { status: 0 }), Object.assign(new TypeError('bad output'), { invalidTranslation: true })]) {
+      const u = live(FAST, () => { throw err; }), v = u.begin();
+      v.onFinalText('First sentence here.'); await settle();
+      assert.equal(v.segments[0].status, 'failed'); await u.advance(60000); assert.equal(u.calls.length, 1);
+    }
+  }
+  {
+    // ai.js 说「刚才都连不上、现在都在歇」（429 + offline）：照旧放慢重试，但状态写连不上；真限流还是写限流
+    const st = [];
+    const t = live(FAST, () => { throw Object.assign(new Error('offline'), { status: 429, offline: true }); }), s = t.begin({ onStatus: x => st.push(x) });
+    s.onFinalText('First sentence here.'); await settle();
+    assert.equal(st.join(), 'offline'); assert.equal(s.gap, 6000); assert.equal(s.segments[0].status, 'pending');
+    const st2 = [];
+    const u = live(FAST, () => { throw Object.assign(new Error('limited'), { status: 429 }); }), v = u.begin({ onStatus: x => st2.push(x) });
+    v.onFinalText('First sentence here.'); await settle();
+    assert.equal(st2.join(), 'slow');
+  }
+  {
+    // 连不上的时候点停止：不再等、不再试，剩下的标成没翻成（课后补翻）
+    const t = live(FAST, () => { throw new TypeError('Failed to fetch'); }), s = t.begin();
+    s.onFinalText('First sentence here.'); await settle();
+    assert.ok(s.netDown);
+    let done = false;
+    s.finish().then(() => { done = true; }, e => { done = e; });
+    await settle(20); await t.advance(700, 20);
+    assert.equal(done, true, '连不上时停止：不用等'); assert.equal(t.calls.length, 1);
+    assert.equal(s.segments[0].status, 'failed'); assert.equal(s.translating, false);
+  }
+  {
+    // 麦克风断开后重新打不开（captureDead）：转写连接之后再报什么状态，界面收到的都是「已停止」
+    const st = [];
+    const t = live(FAST), s = t.begin({ onStatus: x => st.push(x) });
+    s.report('live', true); s.report('slow');
+    s.captureDead = true;
+    s.report('rotating', true); s.report('live', true); s.report('slow'); s.report('offline');
+    assert.equal(st.join(), 'live,slow,error,error,error,error'); assert.equal(s.connectionStatus, 'error', '页面重画时读到的也是已停止');
+  }
+  console.log('OK 断网时翻译放回队列重试 3 次、状态写连不上、网好后自动补上，其他错误照旧；麦克风失效后状态不会变回绿色');
+
   // 7. 用了一阵的连接断开后第一次重连只等 0.25 秒；10 秒发不出去算假死
   {
     const t = live(FAST), sockets = [];
@@ -317,6 +389,21 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     await t.advance(2000);
     ws.readyState = 3; ws.onclose({ code: 1006, reason: '' }); await settle();
     assert.ok(![...t.timers.values()].some(x => x.ms === 250)); assert.ok([...t.timers.values()].some(x => x.ms === 1000), '刚连上就断：照旧等 1 秒');
+    tr.stopping = true;
+  }
+  {
+    // 连着断 7 次才提醒一句，而且带 'link' 记号：界面据此在连上以后把这条横幅收起来
+    const t = live(FAST), sockets = [], told = [];
+    class Socket { constructor() { sockets.push(this); this.readyState = 0; } send() {} close() { this.readyState = 3; } }
+    t.ctx.WebSocket = Socket;
+    const tr = new t.LiveTranscriber({ vocab: [], mode: 'VERBATIM', onStatus() {}, onError(m, kind) { told.push([m, kind]); } });
+    tr.start();
+    for (let i = 0; i < 7; i++) {
+      assert.equal(told.length, 0, '前 6 次不打扰');
+      const ws = sockets.at(-1); ws.readyState = 3; ws.onclose({ code: 1006, reason: '' }); await settle();
+      await t.advance(10000);
+    }
+    assert.equal(told.length, 1); assert.match(told[0][0], /正在每 10 秒重连/); assert.equal(told[0][1], 'link');
     tr.stopping = true;
   }
   console.log('OK 用了一阵的连接断开后 0.25 秒重连，刚连上就断的照旧 1 秒起退避；10 秒发不出去判假死');
@@ -411,6 +498,29 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     offline = false;
     const r = await p.AI.translateBatch(ask()); assert.equal(r.items[0].zh, '译文');
   }
+  {
+    // 断网后大家都在歇的那 20 秒：再来一批时没有一家可试。状态码仍是 429（照旧等一会儿再试），但带 offline 记号、话也说成连不上
+    let offline = true;
+    const p = pool(() => { if (offline) throw new TypeError('Load failed'); return good(); });
+    const first = await p.AI.translateBatch(ask()).catch(e => e);
+    assert.equal(first.name, 'TypeError'); assert.equal(first.status, undefined);
+    await p.advance(3e3);
+    const second = await p.AI.translateBatch(ask()).catch(e => e);
+    assert.equal(second.status, 429); assert.equal(second.offline, true); assert.match(second.message, /连不上/);
+    offline = false; await p.advance(18e3);
+    const r = await p.AI.translateBatch(ask()); assert.equal(r.items[0].zh, '译文');
+    // 真的被限流（每一家都回 429）不带这个记号
+    const q = pool(() => fail(429, 'limited'));
+    const limited = await q.AI.translateBatch(ask()).catch(e => e);
+    assert.equal(limited.status, 429); assert.ok(!limited.offline); assert.match(limited.message, /暂时受限/);
+    const again = await q.AI.translateBatch(ask()).catch(e => e);
+    assert.equal(again.status, 429); assert.ok(!again.offline, '都在限流冷却里：还是限流');
+    // 有一家是服务器出错（有 HTTP 回应）、其余连不上：不算断网
+    const m = pool(model => { if (model === FIRST) return fail(503, 'overloaded'); throw new TypeError('Load failed'); });
+    await m.AI.translateBatch(ask()).catch(e => e);
+    const mixed = await m.AI.translateBatch(ask()).catch(e => e);
+    assert.equal(mixed.status, 429); assert.ok(!mixed.offline);
+  }
   console.log('OK 慢或出错的服务冷却逐次加长，成功后清零；整批都失败（断网）时不加长');
 
   // 10. 出了几个字就卡住：5 秒没有新内容就换下一家，不用等满 20 秒
@@ -447,4 +557,43 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     assert.equal(r.items[0].zh, '译文'); assert.equal(p.calls.length, 1);
   }
   console.log('OK 中途卡住 5 秒换下一家并翻完；只用 DeepSeek 时不提前放弃');
+
+  // 11. 真的 ai.js + 真的 live.js 连在一起：网「卡住」（请求发出去不回，被 4 秒超时掐掉）时句子放回队列，网好了自己翻出来。
+  //     以前只用假的 translateBatch 抛 AbortError 测过，而 ai.js 实际抛的是包过的超时错误，那条重试从没生效
+  {
+    const c = clockwork(Date.UTC(2026, 11, 30, 2)), storage = new Map();
+    let uid = 0, stuck = true, sent = 0;
+    const settings = { ...FAST, translateProvider: 'pool', geminiKey: 'k', poolFallback: 'pause' };
+    const ctx = vm.createContext({
+      AbortController, DOMException, TextDecoder, Blob, Response, Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout, setInterval: () => 0, clearInterval: () => {},
+      localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+      Settings: { load: () => settings }, DB: { uid: p => (p || '') + (++uid), put: async () => {} },
+      window: { addEventListener() {}, removeEventListener() {} },
+      fetch: (url, o) => {
+        sent++;
+        if (!stuck) return Promise.resolve(good());
+        return new Promise((_, reject) => o.signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError'))));
+      },
+    });
+    const api = vm.runInContext(aiSrc + '\n' + liveSrc + '\n;({ LiveSession, AI })', ctx);
+    const shape = api.AI.translateBatch(ask()).catch(e => e);
+    await settle(20); await c.advance(25000, 20);
+    const e = await shape;
+    assert.equal(e.name, 'Error'); assert.equal(e.status, 0); assert.equal(e.timeout, true, 'ai.js 的超时错误带 timeout 记号'); assert.match(e.message, /翻译超时/);
+    await c.advance(120000, 20);   // 让各家的冷却过去
+    const st = [];
+    const s = new api.LiveSession({ onStatus: x => st.push(x) });
+    s.record = { highlights: [], confused: [] }; s.newSamples = 16000 * 75;
+    const pump = s.pump.bind(s); s.pump = () => pump().catch(() => {});
+    s.onFinalText('First sentence here.'); await settle(20);
+    await c.advance(25000, 20);
+    assert.equal(s.segments[0].status, 'pending', '网卡住时这一句还在排队，没有被判成翻译失败');
+    assert.ok(s.segments[0].netTries >= 1); assert.ok(st.includes('offline'), '状态写的是连不上');
+    stuck = false;
+    await c.advance(60000, 20);
+    assert.equal(s.segments[0].status, 'done', '网好了自己翻出来，不用点重试'); assert.equal(s.segments[0].zh, '译文');
+    assert.equal(st.at(-1), 'live'); assert.ok(sent >= 3);
+    s.closed = true;
+  }
+  console.log('OK 真 ai.js + 真 live.js：请求卡住超时后句子放回队列，网恢复后自动翻出');
 })().catch(e => { console.error(e); process.exitCode = 1; });

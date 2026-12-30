@@ -58,7 +58,9 @@ const AI = (() => {
   }
 
   /* ---------- 流式生成笔记 ---------- */
-  async function deepseekStream({ system, user, messages, onText, onThinking, signal, thinking, json, maxTokens, purpose }) {
+  /* onAlive：连接上每来一点数据就叫一次（排队时的 keep-alive、思考内容也算），给调用方判断「连接是不是挂死了」用；
+     onFinish(原因)：流结束时叫一次，原因是 'length' 表示写到字数上限被掐断（json 模式下正文里不会加提示，调用方自己处理） */
+  async function deepseekStream({ system, user, messages, onText, onThinking, onAlive, onFinish, signal, thinking, json, maxTokens, purpose }) {
     const p = notesProvider();
     const key = needKey(p.id);
     const useThink = thinking === undefined ? p.thinking : thinking;
@@ -79,7 +81,8 @@ const AI = (() => {
       });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
-      throw new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0);
+      // net：没连上（下面「写到一半断了」也带）。对方根本没回状态码，和 key 不对、余额不足那种明确的报错不是一回事，课后速览据此决定要不要自己再试一次
+      throw Object.assign(new AIError(`连不上 ${p.label}（${e.message}）。检查网络；如果一直这样，可能是 ${p.label} 不允许网页直接调用，去「设置」换另一个模型。`, 0), { net: true });
     }
     if (!res.ok) {
       const raw = await res.text();
@@ -99,9 +102,10 @@ const AI = (() => {
       catch (e) {
         if (e.name === 'AbortError' || (signal && signal.aborted)) throw e;
         // 写到一半网络断了：Safari 报的是英文「Load failed」，换成人话（已经写出来的部分调用方会留着）
-        throw new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0);
+        throw Object.assign(new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0), { net: true });
       }
       if (done) break;
+      if (onAlive) { try { onAlive(); } catch (e) {} }
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop();
@@ -120,6 +124,7 @@ const AI = (() => {
         } catch (e) { /* 半行，忽略 */ }
       }
     }
+    if (onFinish) { try { onFinish(finish); } catch (e) {} }
     if (!text.trim()) throw new AIError(`${p.label} 没有返回内容，换个模型或少选几个文件再试。`, 0);
     // 写到字数上限被掐断：以前照常当成写完了，笔记 / 回答缺了后半截也没人知道
     if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。'; onText && onText(text); }
@@ -252,6 +257,7 @@ const AI = (() => {
   ];
   const USAGE_KEY = 'tingkeben.usage';
   const recent = {}, recentTok = {}, cooldown = {}, strikes = {}, slow = {};
+  let netDownUntil = 0;   // 上一批每一家都连不上（多半是本机断网）：这个时间之前，「没有一家可试」要如实说成连不上，不说成限流
   /* 某一家出错后先歇多久。连着出错才越歇越久，成功一次就清零：
      · 明说是每天的额度用完 → 6 小时
      · 其他限流（429）→ 1 分钟、5 分钟、30 分钟、6 小时。Gemini 每分钟限流的报错里也带 quota 这个词，
@@ -312,6 +318,22 @@ const AI = (() => {
   function blockClassDeepSeek(opts, settings) {
     return opts.classroom === true && (opts.blockDeepSeek === true || settings.blockClassDeepSeek === true);
   }
+  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上
+  const candidates = (onlyDs, blocked) => POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
+  /* 按现在的设置，这次翻译有没有一家能用（opts 和 translateBatch 的一样，只看 classroom / blockDeepSeek）。
+     界面上先问这里，就不会「先弹确认框说大约 N 分钟，点了开始才报没有可用的翻译模型」。
+     能翻 → ''；不能翻 → 原因：
+       'ds-guard' 选了「只用 DeepSeek」，但课堂翻译不许用 DeepSeek      'ds-key' 选了「只用 DeepSeek」，没填 key
+       'guard'    能用的只有 DeepSeek，但课堂翻译不许用它               'none'   一家能用的都没有（没填 key / 都关掉了） */
+  function translateBlocker(opts = {}) {
+    const s = Settings.load();
+    const onlyDs = s.translateProvider === 'deepseek', blocked = blockClassDeepSeek(opts, s);
+    if (onlyDs) return blocked ? 'ds-guard' : s.deepseekKey?.trim() ? '' : 'ds-key';
+    if (candidates(onlyDs, blocked).some(p => enabled(p, s))) return '';
+    if (s.poolFallback === 'local' && localT) return '';   // Chrome 内置翻译已经就绪
+    return blocked && enabled(POOL.find(p => p.id === 'deepseek'), s) ? 'guard' : 'none';
+  }
+  const canTranslate = opts => !translateBlocker(opts);
 
   async function translateBatch(opts) {
     const s = Settings.load();
@@ -320,8 +342,8 @@ const AI = (() => {
     const blocked = blockClassDeepSeek(opts, s);
     if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
-    const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
-    let lastErr = null;
+    const list = candidates(onlyDs, blocked);
+    let lastErr = null, tried = 0, netFails = 0;
     const slowed = [];
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
@@ -334,7 +356,7 @@ const AI = (() => {
       try {
         const r = await translateWith(p, opts, prompt, until - Date.now(), !onlyDs);
         bump(p.id, tokens);
-        strikes[p.id] = 0; slow[p.id] = 0;
+        strikes[p.id] = 0; slow[p.id] = 0; netDownUntil = 0;
         r.provider = p.label;
         return r;
       } catch (e) {
@@ -342,12 +364,14 @@ const AI = (() => {
         lastErr = e;
         bump(p.id, tokens);
         if (onlyDs || e.invalidTranslation) throw e;
+        tried++; if (!e.status) netFails++;   // 没有任何 HTTP 回应：断网或超时
         cooldown[p.id] = Date.now() + rest(p, e);   // 歇多久见 rest()
         if (e.status !== 429) slowed.push(p);
       }
     }
     // 这一批没有一家翻成：多半是本机断网，不是哪一家特别慢。这次不算进「越歇越久」，都只歇 20 秒，网一恢复就能接上
     for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
+    if (tried && netFails === tried) netDownUntil = Date.now() + 20e3;
     // 免费额度都用完了
     if (!onlyDs && s.poolFallback === 'local' && localT) {
       const zh = {};
@@ -359,6 +383,8 @@ const AI = (() => {
     }
     if (lastErr && lastErr.status !== 429) throw lastErr;
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
+    // 刚才每一家都连不上、现在都在歇：不是额度的事。状态码照旧是 429（各处照旧「等一会儿再试」），多带一个 offline 记号，界面上才不会写成「限流」
+    if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true });
     throw new AIError('可用的翻译服务暂时受限' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
   }
 
@@ -429,7 +455,8 @@ const AI = (() => {
       if (truncated && !text.includes('###')) text = text.slice(0, text.lastIndexOf('\n') + 1);
       return finishOutput(text, items, translationLines(text));
     } catch (e) {
-      if (e.name === 'AbortError' && !signal?.aborted) throw new AIError(`${p.label} 翻译超时，请稍后再试`, 0);
+      // 超时（4 秒没出第一个字、或出字后卡住）：带个 timeout 记号。同传那边据此把句子放回队列重试，不直接判失败
+      if (e.name === 'AbortError' && !signal?.aborted) throw Object.assign(new AIError(`${p.label} 翻译超时，请稍后再试`, 0), { timeout: true });
       throw e;
     } finally {
       clearTimeout(firstTimer); clearTimeout(totalTimer); clearTimeout(stallTimer);
@@ -900,5 +927,5 @@ ${context}
     }));
   }
 
-  return { Costs, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
+  return { Costs, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
 })();

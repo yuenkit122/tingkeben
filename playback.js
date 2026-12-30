@@ -1,9 +1,16 @@
 /* 课堂回放。只在首次播放或拖动时拼接 WAV，一个页面只持有一份音频。 */
 const SessionPlayer = (() => {
-  let dispose = null;
+  let dispose = null, seekTo = null;
   function close() {
     dispose?.();
-    dispose = null;
+    dispose = null; seekTo = null;
+  }
+  // 从 t 秒开始播（速览、问 AI 回答里的时间点会调）。这一页没有播放器时返回 false，调用方自己决定怎么提示。
+  function seek(t, { duration = 0 } = {}) {
+    t = Number(t);
+    if (!seekTo || !Number.isFinite(t)) return false;
+    seekTo(Math.max(0, t), Number(duration) > 0 ? Number(duration) : 0);
+    return true;
   }
   function bind(s, caps, jumpTo) {
     close();
@@ -104,7 +111,11 @@ const SessionPlayer = (() => {
         stopAt = 0;
         await action(a);
       } catch (e) {
-        if (active() && e.name !== 'AbortError') toast('未能播放录音，请再点一次播放');
+        if (!active() || e.name === 'AbortError') return;
+        // iPad / iPhone 的 Safari 会拒绝「不是点击当场发起的播放」（这页第一次点时间要先把录音读出来、从别的页面点时间跳过来都算）。
+        // 位置其实已经定好了，播放条也显示着：说清楚点哪里，而不是「再点一次」（窄屏上那个时间按钮可能已经随抽屉收起来了）
+        if (e.name === 'NotAllowedError') toast(`已经定位到 ${fmtTime(audio ? audio.currentTime : 0)}，点一下播放条上的 ▶ 就从这里开始播`, 5000);
+        else toast('未能播放录音，请再点一次播放');
       }
     }
     const playAt = (t, duration = 0) => control(a => {
@@ -113,6 +124,7 @@ const SessionPlayer = (() => {
       stopAt = duration ? start + duration : 0;
       return a.play();
     });
+    seekTo = playAt;
     player.hidden = false;
     setFollow(true);
     speed.textContent = rate + '×';
@@ -139,5 +151,21 @@ const SessionPlayer = (() => {
       if (row) playAt(s.segments[row.dataset.i].t);
     });
   }
-  return { bind, close };
+  return { bind, close, seek };
+})();
+
+/* 从别的页面跳到某段录音的某个时间：先记一下，录音页画好后取走（只用一次，录音对不上就不给）。 */
+const SessionJump = (() => {
+  let want = null;
+  return {
+    set(id, t) {
+      t = Number(t);
+      want = id != null && Number.isFinite(t) && t >= 0 ? { id: String(id), t } : null;
+    },
+    take(id) {
+      if (!want || want.id !== String(id)) return null;
+      const t = want.t; want = null;
+      return t;
+    },
+  };
 })();

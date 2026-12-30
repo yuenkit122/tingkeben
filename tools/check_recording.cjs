@@ -18,6 +18,7 @@ const make=()=>Object.assign(new LiveSession({}),{record:{id:'r1',highlights:[],
  let stop=s.stop(), again=s.stop(), done=false;
  stop.then(()=>done=true);
  assert.equal(again,stop);
+ await next();   // 存录音记录前先在同一个事务里读一眼库里最新的（见 live.js 的 writeRecord），所以比音频晚一拍
  assert.deepEqual(calls.map(([store])=>store),['audio','audio','sessions']);
  assert.equal(calls[1][1].blob.size,32000);
  assert.equal(calls[2][1].duration,2);
@@ -60,5 +61,25 @@ const make=()=>Object.assign(new LiveSession({}),{record:{id:'r1',highlights:[],
  s.audioChunks.push(new Int16Array(16000)); await s.stop();
  assert.equal(warnings,1);assert.equal(s.saveError.message,'Quota exceeded');
  assert.equal(s.pendingWrites.size,0);
+ // 录音期间别处写到这条记录上的东西（课后速览、问这段录音的聊天、话题分段）不能被内存里的旧记录整条盖掉；补转的记号也不能丢
+ {
+  let stored={id:'r1',title:'旧标题',highlights:[],confused:[],segments:[],brief:{v:1,tldr:'库里后来生成的速览'},chat:[{role:'user',content:'库里后来问的'}],topics:[{t:0,title:'库里的分段'}]};
+  const puts=[];
+  DB.patch=async (store,id,cb)=>{ if(store!=='sessions'||!stored||stored.id!==id) return null; const cur=structuredClone(stored); if(cb(cur)===false) return cur; stored=structuredClone(cur); return cur; };
+  DB.put=async (store,obj)=>{ puts.push(store); if(store==='sessions') stored=structuredClone(obj); };
+  s=make();
+  s.record={id:'r1',title:'录音时的标题',highlights:[],confused:[],brief:{v:1,tldr:'开始录音时读到的旧速览'},chat:[]};
+  s.segments=[{id:'a',t:1,en:'Recovered from audio.',zh:'',status:'done',fix:'audio'},{id:'g',t:5,gap:true,gapSecs:20,fixTried:true,en:'[gap]',zh:'',status:'done'}];
+  await s.save();
+  assert.equal(stored.brief.tldr,'库里后来生成的速览'); assert.equal(stored.chat[0].content,'库里后来问的'); assert.equal(stored.topics[0].title,'库里的分段');
+  assert.equal(stored.title,'录音时的标题','录音自己管的字段照常写');
+  assert.equal(stored.segments[0].fix,'audio'); assert.equal(stored.segments[1].fixTried,true); assert.equal(stored.segments[1].gapSecs,20);
+  assert.equal(s.record.brief.tldr,'库里后来生成的速览','内存里那份也跟上，下次保存不会又变回旧的');
+  assert.deepEqual(puts,[],'库里已有这条记录时在一个事务里读了再写，不整条覆盖');
+  stored=null; s=make(); s.record={id:'r2',highlights:[],confused:[]}; await s.save();
+  assert.deepEqual(puts,['sessions']); assert.equal(stored.id,'r2','库里还没有这条记录时照常新建');
+  assert.equal(s.pendingWrites.size,0);
+  console.log('OK 保存录音不盖掉库里的速览 / 聊天 / 话题分段，补转记号 fix / fixTried 保留');
+ }
  console.log('OK close connecting sockets, report audio and session storage errors');
 })().catch(e=>{console.error(e);process.exitCode=1})

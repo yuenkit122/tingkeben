@@ -4,7 +4,8 @@ const fs = require('node:fs'), crypto = require('node:crypto'), assert = require
 const baseline = process.argv[2] ? fs.readFileSync(process.argv[2], 'utf8') :
   require('node:child_process').execFileSync('git', ['show', 'd407d99:live.js'], {cwd:__dirname,encoding:'utf8'});
 function load(code) {
-  const {src,T}=new Function(code+'\nreturn {src:WORKLET_SRC, T:LiveTranscriber};')();
+  // 2.7.2 起 LiveTranscriber 构造时会读一次设置（听写模式）；这里只比音频处理的耗时，给一个空设置就行
+  const {src,T}=new Function('Settings',code+'\nreturn {src:WORKLET_SRC, T:LiveTranscriber};')({load:()=>({})});
   return {T,proc:(sampleRate,postMessage)=>{
     let Worklet;
     class Base {constructor(){this.port={postMessage}}}

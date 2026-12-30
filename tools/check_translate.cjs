@@ -141,4 +141,47 @@ function stream(text,size=7) {
     assert.ok(h.calls.length>0 && h.calls.every(c=>!c.url.includes('deepseek')));
     console.log('OK 课堂本机限制和单次限制阻断 DeepSeek 正式翻译、草稿及中途回退，其他翻译不受影响');
   }
+  {
+    // translateBlocker / canTranslate（界面上点「翻译成中文」前先问的那个）和 translateBatch 必须是同一套判断：
+    // 它说不能翻的，translateBatch 一定一个请求都不发就报 401 / 403；它说能翻的，一定翻得出来。把各种设置组合都过一遍
+    const ok=url=>url.includes('googleapis')
+      ?stream(data({candidates:[{content:{parts:[{text:'s0：中文翻译'}]}}]})+'\n\ndata: [DONE]\n')
+      :stream(token('<s0> 正常译文'));
+    const geminiOff={gemini:true,gemini2:true,gemini3:true,gemini4:true};
+    const seen=new Set();let n=0;
+    for (const translateProvider of ['pool','deepseek'])
+    for (const deepseekKey of ['','mock'])
+    for (const geminiKey of ['','mock'])
+    for (const blockClassDeepSeek of [false,true])
+    for (const poolFallback of [undefined,'local','pause'])
+    for (const poolOff of [undefined,{deepseek:true},geminiOff])
+    for (const localReady of [false,true])
+    for (const o of [{},{classroom:true},{classroom:true,blockDeepSeek:true}]) {
+      const settings={translateProvider,deepseekKey,geminiKey,blockClassDeepSeek,poolFallback,poolOff};
+      const f=fixture(settings,ok);
+      if (localReady) await f.AI.prepareLocalTranslator();
+      const why=f.AI.translateBlocker(o), tag=JSON.stringify({...settings,localReady,o,why});
+      assert.equal(f.AI.canTranslate(o),!why,tag);
+      const got=await f.AI.translateBatch({...opts(),...o}).then(r=>({r}),e=>({e}));
+      if (why) {
+        assert.ok(got.e&&(got.e.status===401||got.e.status===403),'说不能翻，translateBatch 却没报「没有可用的翻译」：'+tag);
+        assert.equal(f.calls.length,0,'说不能翻，却发了请求：'+tag);
+      } else assert.ok(got.r&&got.r.items[0].zh,'说能翻，translateBatch 却没翻出来（'+(got.e&&got.e.message)+'）：'+tag);
+      seen.add(why);n++;
+    }
+    assert.deepEqual([...seen].sort(),['','ds-guard','ds-key','guard','none'],'五种结果都要走到');
+    // 几个要紧的具体情形（课后「翻译成中文」传的就是 classroom:true + 本机的「课堂翻译不用 DeepSeek」开关）
+    const why=(settings,o={classroom:true,blockDeepSeek:settings.blockClassDeepSeek===true})=>fixture(settings,ok).AI.translateBlocker(o);
+    assert.equal(why({deepseekKey:'mock',blockClassDeepSeek:true}),'guard','只填了 DeepSeek key 又不许课堂翻译用它');
+    assert.equal(why({deepseekKey:'mock'}),'');
+    assert.equal(why({deepseekKey:'mock',blockClassDeepSeek:true},{}),'','不是课堂翻译（划词翻译这些）不受这个开关管');
+    assert.equal(why({deepseekKey:'mock',geminiKey:'mock',blockClassDeepSeek:true}),'');
+    assert.equal(why({translateProvider:'deepseek',deepseekKey:'mock',blockClassDeepSeek:true}),'ds-guard');
+    assert.equal(why({translateProvider:'deepseek',deepseekKey:' '}),'ds-key');
+    assert.equal(why({translateProvider:'deepseek',deepseekKey:'mock'}),'');
+    assert.equal(why({}),'none');
+    assert.equal(why({deepseekKey:'mock',poolFallback:'pause'}),'none','回退选了「暂停翻译」时 DeepSeek 不算能用');
+    assert.equal(why({geminiKey:'mock',poolOff:geminiOff}),'none','填了 key 但都关掉了');
+    console.log('OK translateBlocker / canTranslate 与 translateBatch 判断一致（'+n+' 种设置组合），课后翻译被「课堂翻译不用 DeepSeek」挡住时能提前说明');
+  }
 })().catch(e=>{console.error(e);process.exitCode=1;});

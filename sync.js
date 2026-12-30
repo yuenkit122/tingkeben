@@ -81,7 +81,7 @@ const Sync = (() => {
       if (r.status === 404 && opts.allow404) return null;
       if (r.status === 401) {
         if (cloud()?.token === c.token && cloud()?.url === c.url) Settings.save({ cloudToken: '' });
-        emit(); throw new Error('云端登录过期了，到「设置 → 云服务」重新输入密码');
+        emit(); throw new Error('云端登录过期了，到「设置 → 云同步」重新输入密码');
       }
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error('云服务出错：' + (j.error || r.status)); }
       return r;
@@ -178,6 +178,8 @@ const Sync = (() => {
   DB.onChange(invalidate);
   const online = () => navigator.onLine !== false;
   const liveNow = () => typeof State !== 'undefined' && State.live;
+  // 课后「翻译成中文」正在跑（app.js 的 SessionTr；它比这个文件晚加载，所以用到时才取）
+  const trBusy = () => { try { return typeof SessionTr !== 'undefined' && !!SessionTr.busy(); } catch (e) { return false; } };
   function cancelScheduled() {
     clearTimeout(timer); timer = null; nextAt = 0;
     clearTimeout(pollTimer); pollTimer = null;
@@ -278,7 +280,9 @@ const Sync = (() => {
     if (!auto() || !online()) return;
     // 录音时每句都会存一次转写：最多一分钟同步一次。已经排上、一分钟内就到的那一轮不往后推（不然一直讲就一直同步不了）；
     // 排得更晚的（比如断网后出错重试退避到 5、10 分钟）拉回到一分钟后
-    if (liveNow()) {
+    // 课后「翻译成中文」也一样：每翻完一批（6 句）存一次。不限的话一节长课要把整条录音重新上传几百遍，很费流量和电；
+    // 翻完 / 停下时那边会再叫一次 schedule(2000)，最后的结果两秒内就传上去
+    if (liveNow() || trBusy()) {
       clearTimeout(pollTimer); pollTimer = null;
       ms = Math.max(ms, 60000);
       if (timer && nextAt && nextAt <= Date.now() + ms) return;
@@ -290,7 +294,7 @@ const Sync = (() => {
   const size = v => v == null ? 0 : v instanceof Blob ? v.size : typeof v === 'string' ? v.length : 0;
 
   async function syncNow({ silent = false, onProgress, auto: isAuto = false } = {}) {
-    if (!ready()) { if (!silent) toast('先在「设置 → 云服务」登录'); return; }
+    if (!ready()) { if (!silent) toast('先在「设置 → 云同步」登录'); return; }
     if (running) {
       if (!isAuto) invalidate();
       if (sameAccount()) return running.catch(() => null);
@@ -400,8 +404,14 @@ const Sync = (() => {
           }
           const saved = await DB.patch(o.store, r.id, cur => {
             checkLocal(o, cur);
+            // 2.8.0 起录音记录上多了课后速览（brief）和问这段录音的聊天记录（chat）。还在用旧版（2.7.x）的设备不认识这两栏：
+            // 它手上是旧的就改了这段录音（改名、标重点）再传上来时，云端那份压根没有这两栏，整条换掉就把本机花钱整理的速览和聊天无声弄没了。
+            // 所以：云端这份「没有这一栏」而本机有，就留本机的。清空聊天存的是空数组（不是没有这一栏），照常同步过来。
+            // 保住的内容只在本机，要等本机下次改这段录音才会再传上云。
+            const keep = {};
+            if (o.store === 'sessions') for (const k of ['brief', 'chat']) if (r[k] === undefined && cur[k] !== undefined) keep[k] = cur[k];
             for (const k of Object.keys(cur)) delete cur[k];
-            Object.assign(cur, r);
+            Object.assign(cur, r, keep);
           }, { fromSync: true });
           if (!saved) throw new Error('本机已删除，跳过下载');
         }
@@ -777,10 +787,13 @@ const Sync = (() => {
   function armPoll(delay = 30000) {
     clearTimeout(pollTimer); pollTimer = null;
     // 关闭同步、退登、断网、切后台或录音时不挂空转的定时器；出错时遵守退避时间。
-    if (!started || !auto() || !ready() || !online() || running || liveNow() ||
+    // 课后翻译进行中也不轮询：那期间改动一分钟同步一次（见 schedule），轮询只会每 30 秒把整条录音多传一遍
+    if (!started || !auto() || !ready() || !online() || running || liveNow() || trBusy() ||
         document.hidden || (lastErr && timer)) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
+      // 这 30 秒里开始翻译了：这一轮不跑，也不再挂定时器空等。翻译结束时 SessionTr 会 schedule(2000)，那一轮同步完（syncNow 收尾的 armPoll）自然恢复轮询
+      if (trBusy()) return;
       if (!document.hidden && !liveNow() && auto() && ready() && online() && !running) {
         return syncNow({ silent: true, auto: true });
       }
