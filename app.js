@@ -2745,6 +2745,7 @@ function renderLiveRunning() {
       <div class="captions" id="captions"></div>
       <div class="interim" id="interim"></div>
       <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>
+      <div class="catchup" id="l-catchup" hidden></div>
     </div>`;
   const box = $('#captions');
   const applyView = () => { box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); if (box._live) liveUI.queue(box); };
@@ -2761,11 +2762,18 @@ function renderLiveRunning() {
   $('#l-minus').onclick = () => { s.captionSize = Math.max(14, s.captionSize - 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-plus').onclick = () => { s.captionSize = Math.min(40, s.captionSize + 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-mark').onclick = () => { const t = sess.mark(); toast('已标记 ' + fmtTime(t)); };
-  $('#l-confused').onclick = () => { const t = sess.confused(); toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」'); };
+  $('#l-confused').onclick = () => {
+    const t = sess.confused();   // 先照旧把位置记下来（不靠网络）
+    // 再看要不要在字幕下面出一张「老师刚才在讲什么」的中文小卡片（catchup.js）。它出不出、成不成都不影响上面记位置
+    let card = false;
+    try { card = typeof CatchUp !== 'undefined' && CatchUp.after(sess, t) === true; } catch (e) {}
+    if (!card) toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」');   // 出了卡片就不弹提示条：提示条正好会盖住卡片，「记下了」写在卡片标题里
+  };
   $('#l-quiet-cont').onclick = () => { $('#l-quiet').hidden = true; sess.quietWarned = false; sess.quietSnoozeUntil = Date.now() + 10 * 60000; };
   $('#l-quiet-stop').onclick = () => { $('#l-quiet').hidden = true; $('#l-stop').click(); };
   liveUI.attach(box, sess);
   liveUI.status(sess.connectionStatus || 'connecting');
+  try { if (typeof CatchUp !== 'undefined') CatchUp.mount(sess); } catch (e) {}
   const clock = $('#l-clock');
   let tick;
   clock._syncClock = () => {
@@ -3543,7 +3551,7 @@ async function renderSession(id) {
     ${!s.brief && (s.segments || []).length >= 12 && ((s.topics || []).length || !briefOk()) ? `<div class="topics noprint" id="s-topicbar">${(s.topics || []).length
       ? s.topics.map((t, i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('')
       : `<button class="btn small" id="s-topics" title="按老师换话题的位置切段，每段一个标题">${ICON.spark}按话题分段</button>`}</div>` : ''}
-    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
+    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain || c.catchup ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.catchup ? `<div class="cf-quick"><b>课上看到的中文要点</b>${esc(c.catchup)}</div>` : ''}${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
     ${(s.highlights || []).length ? `<div class="card pad marks-card">
       <div class="row" style="justify-content:space-between"><b>${ICON.star}标记重点 · ${s.highlights.length}</b><span class="hint">只回看你按过标记的时间点，不用从头听</span></div>
       <div class="mark-list">${s.highlights.map((h, i) => `<div class="mark-item"><button class="mark-time" data-hl="${i}" title="跳到这一句">${fmtTime(h.t)}</button><span class="grow mark-near">${esc((h.near || '').slice(0, 90) || '（这里没识别到文字）')}</span><button class="btn small ghost" data-hl-play="${i}">听 30 秒</button></div>`).join('')}</div>
@@ -4234,6 +4242,7 @@ function renderSettings(cat = '') {
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（用 DeepSeek，一节课约几分钱；关掉后可以在录音页手动点）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
@@ -4334,7 +4343,7 @@ function renderSettings(cat = '') {
     else if (p !== 'granted') toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
   };
   bind('#m-ds', 'deepseekModel', v => v.trim()); bind('#ds-think', 'deepseekThinking');
-  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-autobrief', 'autoBrief'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
+  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-autobrief', 'autoBrief'); bind('#s-catchup', 'liveCatchup'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
   $('#t-pace').addEventListener('change', () => Settings.save({paceChosen:true}));
   $('#s-mic-scan').onclick = async () => {
     try {
@@ -4600,7 +4609,7 @@ function bindR2() {
 }
 
 /* 用量与费用看板 */
-const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
+const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', catchup: '课上没跟上', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
 function renderCosts() {
   const box = $('#costs'); if (!box) return;
   const all = AI.Costs.all(); const months = Object.keys(all).sort().reverse();

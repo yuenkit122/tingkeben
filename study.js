@@ -4371,13 +4371,21 @@ function deskLive(note, course, el) {
     <div class="banner" id="l-err" hidden></div>
     <div class="captions dk-caps" id="captions"></div>
     <div class="interim" id="interim"></div>
-    <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>`;
+    <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>
+    <div class="catchup" id="l-catchup" hidden></div>`;
   const box = $('#captions', el);
   box.style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px'); $('#interim', el).style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px');
   $('#dk-mark', el).onclick = () => toast('已标记 ' + fmtTime(sess.mark()));
-  $('#dk-cf', el).onclick = () => toast('记下了 ' + fmtTime(sess.confused()) + '，课后用中文重讲');
+  $('#dk-cf', el).onclick = () => {
+    const t = sess.confused();   // 先照旧把位置记下来（不靠网络）
+    // 再看要不要在字幕下面出一张「老师刚才在讲什么」的中文小卡片（catchup.js），出不出都不影响上面记位置
+    let card = false;
+    try { card = typeof CatchUp !== 'undefined' && CatchUp.after(sess, t) === true; } catch (e) {}
+    if (!card) toast('记下了 ' + fmtTime(t) + '，课后用中文重讲');   // 出了卡片就不弹提示条（会盖住卡片），「记下了」写在卡片标题里
+  };
   liveUI.attach(box, sess);
   liveUI.status(sess.connectionStatus || 'connecting');
+  try { if (typeof CatchUp !== 'undefined') CatchUp.mount(sess); } catch (e) {}
   const clock = $('#l-clock', el);
   let tick;
   clock._syncClock = () => {

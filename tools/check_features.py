@@ -27,6 +27,10 @@ class Fake:
     recall_answer = ''  # 翻原话：课程级问 AI 的假回答（空 = 用默认的那句）
     recall_fail = False # 翻原话：让课程级问 AI 的请求报错
     todo_brief = None   # 老师交代的事：「重新整理」速览时假接口给的新速览（None = 不管，走默认）
+    catchup_text = '在讲：这是本地假接口的中文要点。'   # 课上没跟上：假回答
+    catchup_delay = 0.01  # 课上没跟上：每一小块之间隔多久（调大就能看到「正在出字」）
+    catchup_hang = 0      # 课上没跟上：先晾这么多秒再回（模拟网络卡住）
+    catchup_status = 0    # 课上没跟上：不是 0 就回这个错误码
 
     @classmethod
     def of(cls, kind):
@@ -90,6 +94,9 @@ class Handler(SimpleHTTPRequestHandler):
     def deepseek(self, body):
         Fake.log.append({'kind': 'deepseek', 'path': self.path, 'body': body})
         text = '{}' if body.get('response_format') else '这是本地假接口的回答。'
+        # 课上没跟上：系统提示词里有这一句的，是上课点「没听懂」后要的中文要点
+        if '没跟上，点了「没听懂」' in str((body.get('messages') or [{}])[0].get('content', '')):
+            return self.catchup()
         # 翻原话：系统提示词里带着引用规则的，是课程级问 AI
         if '【引用老师原话】' in str((body.get('messages') or [{}])[0].get('content', '')):
             if Fake.recall_fail:
@@ -102,6 +109,17 @@ class Handler(SimpleHTTPRequestHandler):
                   {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}},
                   '[DONE]']
         self.sse(events, Fake.chunk_delay)
+
+    def catchup(self):
+        if Fake.catchup_hang:
+            time.sleep(Fake.catchup_hang)
+        if Fake.catchup_status:
+            return self.reply(Fake.catchup_status, {'error': {'message': 'fake catchup failure'}})
+        text = Fake.catchup_text
+        n = max(1, len(text) // 5)
+        events = [{'choices': [{'delta': {'content': text[i:i + n]}}]} for i in range(0, len(text), n)]
+        events += [{'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 900, 'completion_tokens': 120, 'total_tokens': 1020}}, '[DONE]']
+        self.sse(events, Fake.catchup_delay)
 
     def gemini(self, body):
         Fake.log.append({'kind': 'gemini', 'path': self.path, 'body': body})
@@ -970,8 +988,318 @@ def check_todos(browser, base):
     finish(ctx, errors, blocked, '老师交代的事')
 
 
+# ======================================================================
+# 课上没跟上：上课点「没听懂」，马上在字幕下面看到刚才一两分钟的中文要点
+# ======================================================================
+CU_MARK = '没跟上，点了「没听懂」'
+CU_LATER = '已经记下位置，下课后可以在回看页用中文重讲。'
+CU_ANSWER = '在讲：折旧是把买设备的钱摊到每一年\n术语：Depreciation（折旧）；<img src=x onerror="window.__xss=1">\n要做的事：周四前读第五章\n没听清：中间有一句数字没听清'
+CU_SEED = """async () => {
+  await DB.put('courses', { id: 'c', name: 'MMD1010 Financial Accounting', code: 'MMD1010', color: COLORS[2], createdAt: Date.now() });
+  await DB.put('notes', { id: 'nq', courseId: 'c', title: '工作台录音', markdown: '# x', createdAt: Date.now() });
+  await loadCourses();
+  Settings.save({ geminiKey: 'simulated', deepseekKey: '', liveEnglishOnly: true, draftMode: 'off', captionView: 'en', saveAudio: false, autoBrief: false });
+  // 假麦克风、假转写连接：不收音、不连网（和 check_simultaneous.py 一样的做法）
+  window.micState = async () => 'granted';
+  AudioCapture.prototype.start = async function () { this.stop = () => {}; };
+  LiveTranscriber.prototype.start = function () { this.stop = async () => {}; this.sendAudio = () => {}; this.unsentSec = () => 0; this.ready = () => true; };
+  // 老师说了一句话（secs = 这句话占了多少秒录音）
+  window.say = (text, secs = 6) => { const s = State.live; s.newSamples += 16000 * secs; s.transcriber.onInterim(text); s.transcriber.onFinal(text); };
+  window.toasts = [];
+  new MutationObserver(() => { const t = document.querySelector('#toast'); if (t && !t.hidden && t.textContent && toasts[toasts.length - 1] !== t.textContent) toasts.push(t.textContent); })
+    .observe(document.querySelector('#toast'), { childList: true, characterData: true, subtree: true, attributes: true });
+}"""
+# 卡片和周围东西的位置：都在屏幕里、不盖住最新的字幕、不盖住按钮和底部导航
+CU_LAYOUT = """scope => {
+  const R = el => el.getBoundingClientRect(), vis = el => !!el && el.getClientRects().length > 0;
+  const card = document.querySelector('#l-catchup'), caps = document.querySelector('#captions'), interim = document.querySelector('#interim');
+  const c = R(card), bad = [];
+  if (!vis(card)) return ['卡片没显示'];
+  if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) bad.push('页面横向溢出');
+  if (c.left < -1 || c.right > innerWidth + 1 || c.top < -1 || c.bottom > innerHeight + 1) bad.push('卡片伸到屏幕外 ' + JSON.stringify(c));
+  const wrap = R(document.querySelector(scope));
+  if (c.left < wrap.left - 1 || c.right > wrap.right + 1 || c.bottom > wrap.bottom + 1) bad.push('卡片伸出了它所在的栏');
+  if (caps.clientHeight < 80) bad.push('字幕区被挤得只剩 ' + caps.clientHeight + 'px');
+  if (R(caps).bottom > c.top + 1) bad.push('卡片盖住了字幕区');
+  if (vis(interim) && R(interim).bottom > c.top + 1) bad.push('卡片盖住了正在识别的那半句');
+  const last = caps.lastElementChild;
+  if (last && !(R(last).bottom <= R(caps).bottom + 1 && R(last).bottom > R(caps).top)) bad.push('最新一句字幕不在字幕区里（没贴到底）');
+  if (!caps._live.follow) bad.push('字幕不再跟着最新一句');
+  const hit = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+  for (const sel of ['#l-stop', '#dk-stop', '#l-mark', '#dk-mark', '#l-confused', '#dk-cf', '#l-focus', '#tabbar', '#l-jump']) {
+    const el = document.querySelector(sel);
+    if (vis(el) && hit(R(el), c)) bad.push('卡片盖住了 ' + sel);
+  }
+  for (const el of card.querySelectorAll('*')) { const b = R(el); if (vis(el) && (b.left < c.left - 1 || b.right > c.right + 1)) bad.push('卡片里的字横着溢出'); }
+  const head = card.querySelector('.cu-head');
+  if (R(head).height < 38 || R(head).width < 120) bad.push('「收起」太小，手指点不准：' + R(head).width + 'x' + R(head).height);
+  const body = card.querySelector('.cu-body');
+  if (body.clientHeight < 40) bad.push('卡片正文被挤得只剩 ' + body.clientHeight + 'px');
+  const toast = document.querySelector('#toast');
+  if (vis(toast) && hit(R(toast), c)) bad.push('提示条盖住了卡片');
+  return bad;
+}"""
+
+
+def check_catchup(browser, base):
+    cu = lambda: [b for b in Fake.of('deepseek') if CU_MARK in str((b.get('messages') or [{}])[0].get('content', ''))]
+    for device, w, h in (('desktop', 1280, 900), ('ipad', 820, 1180), ('phone', 390, 844)):
+        errors = []
+        Fake.catchup_text, Fake.catchup_delay, Fake.catchup_hang, Fake.catchup_status = CU_ANSWER, 0.01, 0, 0
+        ctx = browser.new_context(service_workers='block', reduced_motion='reduce', locale='zh-CN', viewport={'width': w, 'height': h},
+                                  has_touch=device != 'desktop', is_mobile=device != 'desktop',
+                                  color_scheme='dark' if device == 'ipad' else 'light')
+        ctx.add_init_script(INIT)
+        blocked = []
+        ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(base) else (blocked.append(r.request.url), r.abort()))
+        p = ctx.new_page()
+        p.set_default_timeout(7000)
+        p.on('pageerror', lambda e: errors.append(str(e)))
+        run, wait, click = p.evaluate, p.wait_for_selector, p.click
+        p.goto(base + '?device=' + device, wait_until='networkidle')
+        wait('.welcome')
+        run(CU_SEED)
+        marks = lambda: run("State.live.record.confused.map(c => ({ t: c.t, catchup: c.catchup || '' }))")
+        layout = lambda scope: run(CU_LAYOUT, scope)
+
+        # ---------- 1) 没填 key / 设置里关了 / 断着网：和以前完全一样，只记位置 ----------
+        run("location.hash='live-c'")
+        wait('#l-start')
+        click('#l-start')
+        wait('#l-stop')
+        run("window.rec = State.live; rec.transcriber.onStatus('live'); say('Ancient history sentence about the syllabus.'); rec.newSamples += 16000 * 200;")
+        for i in range(12):
+            run("i => say('Filler sentence number ' + i + ' about the course outline.', 3)", i)
+        run("say('Depreciation spreads the cost of an asset over its useful life.'); say('Please read chapter five before Thursday.'); rec.transcriber.onInterim('so the carrying amount');")
+        p.wait_for_function("document.querySelectorAll('#captions .cap').length === 15")
+        assert p.is_hidden('#l-catchup'), '没点之前不出卡片'
+        n0 = len(cu())
+        for name, on, off in (('没填 key', "Settings.save({ deepseekKey: '' })", "Settings.save({ deepseekKey: 'test-key-not-real' })"),
+                              ('设置里关了', "Settings.save({ liveCatchup: false })", "Settings.save({ liveCatchup: true })"),
+                              ('断着网', "Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false })", "Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true })")):
+            run(on)
+            before = len(marks())
+            click('#l-confused')
+            assert len(marks()) == before + 1, name + '：位置照记'
+            assert run("toasts[toasts.length - 1]").endswith('课后在录音页点「用中文重讲」'), (name, run('toasts'))
+            assert p.is_hidden('#l-catchup'), name + '：不出卡片'
+            run(off)
+        p.wait_for_timeout(150)
+        assert len(cu()) == n0, '没 key / 关掉 / 断网时不发请求'
+        assert run("CatchUp.state()") is None
+
+        # ---------- 2) 开着：出字（流式）、写完、存到这次「没听懂」上；期间转写照常 ----------
+        Fake.catchup_delay = 0.2
+        run("document.querySelector('#toast').hidden = true; window.nToast = toasts.length")
+        click('#l-confused')
+        wait('#l-catchup.cu-wait, #l-catchup.cu-write')
+        assert run("toasts.length === nToast && document.querySelector('#toast').hidden"), '出了卡片就不弹提示条（提示条会盖住卡片）'
+        assert '记下了' in p.inner_text('#l-catchup .cu-title') and '收起' in p.inner_text('#l-catchup .cu-head')
+        assert not layout('.live-sheet'), layout('.live-sheet')
+        wait('#l-catchup.cu-write')
+        part = p.inner_text('#l-catchup .cu-text')
+        assert part and CU_ANSWER.startswith(part[:6]) and len(part) < len(CU_ANSWER), part   # 还没写完就已经看得到前半截
+        run("say('This sentence arrives while the card is still writing.', 2)")   # 旁路：出字的时候老师接着讲，字幕照常出
+        p.wait_for_function("document.querySelectorAll('#captions .cap').length === 16")
+        assert '实时转写中' in p.inner_text('#l-status')
+        wait('#l-catchup.cu-done')
+        assert p.inner_text('#l-catchup .cu-text') == CU_ANSWER
+        assert run("window.__xss") is None and p.locator('#l-catchup img').count() == 0, 'AI 的字只当文字'
+        assert '可能有错' in p.inner_text('#l-catchup .cu-foot') and '没听懂的地方' in p.inner_text('#l-catchup .cu-foot')
+        assert len(cu()) == n0 + 1
+        body = cu()[-1]
+        assert body['max_tokens'] == 400 and body['thinking'] == {'type': 'disabled'} and body['stream'] is True
+        user = body['messages'][1]['content']
+        assert 'Depreciation spreads the cost' in user and 'Please read chapter five before Thursday.' in user and 'so the carrying amount' in user, user
+        assert 'Ancient history' not in user, '90 秒以前的话不带'
+        assert 'MMD1010 Financial Accounting' in user and 'test-key-not-real' not in json.dumps(body, ensure_ascii=False)
+        m = marks()
+        assert len(m) == 4 and m[3]['catchup'] == CU_ANSWER and not any(x['catchup'] for x in m[:3]), m
+        assert not layout('.live-sheet'), layout('.live-sheet')
+        # 专注字幕模式下也不挡
+        click('#l-focus')
+        assert p.get_attribute('#l-focus', 'aria-pressed') == 'true' and p.is_visible('#l-catchup')
+        assert not layout('.live-sheet'), ('专注字幕', layout('.live-sheet'))
+        click('#l-focus')
+        # 卡片开着的时候老师接着讲：字幕照常滚到最新一句
+        for i in range(4):
+            run("i => say('Sentence after the card number ' + i + '.', 2)", i)
+        p.wait_for_function("document.querySelectorAll('#captions .cap').length === 20")
+        p.wait_for_timeout(120)
+        assert not layout('.live-sheet'), layout('.live-sheet')
+        # 存进库了（跟着录音照常的定时保存）
+        until(p, "async () => { const s = await DB.get('sessions', rec.record.id); return !!s && (s.confused || []).length === 4 && s.confused[3].catchup === State.live.record.confused[3].catchup; }")
+
+        # ---------- 3) 收起；10 秒内再点：把刚才那张亮出来，不重复请求 ----------
+        caps_h = run("document.querySelector('#captions').clientHeight")
+        (p.tap if device != 'desktop' else p.click)('#l-catchup .cu-head')
+        p.wait_for_function("document.querySelector('#l-catchup').hidden")
+        assert run("document.querySelector('#captions').clientHeight") > caps_h, '收起后地方还给字幕'
+        assert run("document.querySelector('#captions')._live.follow")
+        click('#l-confused')
+        wait('#l-catchup.cu-done')
+        assert p.inner_text('#l-catchup .cu-text') == CU_ANSWER and len(cu()) == n0 + 1, '刚问过：不重复花钱'
+        assert marks()[4]['catchup'] == CU_ANSWER
+        click('#l-catchup .cu-head')
+
+        # ---------- 4) 连点：上一个还没回来，只发一次请求，位置照记 ----------
+        run("CatchUp.cfg.minGapMs = 0; say('A brand new topic starts here, the reducing balance method.', 4)")
+        Fake.catchup_delay = 0.25
+        for _ in range(3):
+            click('#l-confused')
+        wait('#l-catchup.cu-write')
+        click('#l-confused')
+        wait('#l-catchup.cu-done')
+        p.wait_for_timeout(200)
+        assert len(cu()) == n0 + 2, f'连点 4 次只该多 1 次请求：{len(cu()) - n0 - 1}'
+        m = marks()
+        assert len(m) == 9 and all(x['catchup'] == CU_ANSWER for x in m[5:]), m
+        assert 'reducing balance method' in cu()[-1]['messages'][1]['content']
+        Fake.catchup_delay = 0.01
+
+        # ---------- 5) 15 秒没结果（这里把等待调成 0.6 秒）：停下，卡片退回，录音不受影响 ----------
+        assert run("CatchUp.cfg.firstMs") == 15000
+        Fake.catchup_hang = 3
+        run("CatchUp.cfg.firstMs = 600; say('Another new sentence before the network stalls.', 4)")
+        click('#l-confused')
+        wait('#l-catchup.cu-wait')
+        assert '正在看老师刚才' in p.inner_text('#l-catchup')
+        wait('#l-catchup.cu-fallback')
+        assert p.inner_text('#l-catchup .cu-msg') == '等了 1 秒还没有结果（网络可能有点慢）。' + CU_LATER
+        assert not p.locator('#l-catchup .spin').count(), '不能卡在「正在看」'
+        assert not layout('.live-sheet'), layout('.live-sheet')
+        m = marks()
+        assert len(m) == 10 and not m[9]['catchup'], m
+        n_caps = run("document.querySelectorAll('#captions .cap').length")
+        run("say('The lecture simply goes on after the timeout.', 3)")
+        p.wait_for_function("n => document.querySelectorAll('#captions .cap').length === n + 1", arg=n_caps)
+        assert '实时转写中' in p.inner_text('#l-status') and p.is_hidden('#l-err')
+        Fake.catchup_hang = 0
+        run("CatchUp.cfg.firstMs = 15000")
+        # 接口报错：说中文、有下一步
+        Fake.catchup_status = 401
+        run("say('One more sentence before the key is rejected.', 3)")
+        click('#l-confused')
+        p.wait_for_function("document.querySelector('#l-catchup.cu-fallback .cu-msg') && document.querySelector('#l-catchup .cu-msg').textContent.includes('key')")
+        assert p.inner_text('#l-catchup .cu-msg') == 'DeepSeek 不认现在这个 key，下课后去「设置」检查一下。' + CU_LATER
+        Fake.catchup_status = 0
+        # 切到别的页面再回来：卡片还在
+        run("location.hash='home'")
+        p.wait_for_function("!document.querySelector('#l-catchup')")
+        run("location.hash='live-c'")
+        wait('#l-catchup.cu-fallback')
+        assert p.is_visible('#l-catchup') and 'key' in p.inner_text('#l-catchup .cu-msg')
+
+        # ---------- 6) 停止录音：回看页的「没听懂」清单里直接看得到，原来的「用中文重讲」还在 ----------
+        rid = run("rec.record.id")
+        click('#l-stop')
+        p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        assert run("State.live") is None
+        quick = p.locator('.confused-box .cf-quick')
+        assert quick.count() == 6, quick.count()
+        assert quick.nth(0).inner_text().strip() == '课上看到的中文要点\n' + CU_ANSWER, quick.nth(0).inner_text()
+        assert run("window.__xss") is None and p.locator('.confused-box img').count() == 0
+        rows = p.locator('.confused-box .cf')
+        assert rows.count() == 11 and p.locator('.confused-box [data-cf-ex]').count() == 11, '每一处都还能「用中文重讲」'
+        assert rows.nth(0).locator('.cf-quick').count() == 0 and 'primary' in rows.nth(0).locator('[data-cf-ex]').get_attribute('class')
+        assert rows.nth(3).locator('.cf-quick').count() == 1 and 'primary' not in rows.nth(3).locator('[data-cf-ex]').get_attribute('class'), '已经有中文要点的，不再催着花钱重讲'
+        no_overflow(p, '.confused-box, .confused-box *')
+        saved = run("id => DB.get('sessions', id)", rid)
+        assert [bool(c.get('catchup')) for c in saved['confused']] == [False, False, False, True, True, True, True, True, True, False, False], saved['confused']
+        assert all(c['near'] and isinstance(c['t'], (int, float)) for c in saved['confused']), '原来记的位置和附近原文照旧'
+        # 课后「用中文重讲」照旧可用，和课上那段并排留着
+        rows.nth(3).locator('[data-cf-ex]').click()
+        until(p, "async id => { const s = await DB.get('sessions', id); return !!s.confused[3].explain; }", arg=rid)
+        saved = run("id => DB.get('sessions', id)", rid)
+        assert saved['confused'][3]['explain'] == '这是本地假接口的回答。' and saved['confused'][3]['catchup'] == CU_ANSWER
+        # 接着录再停：这段中文还在
+        run("""async id => {
+          const s = await DB.get('sessions', id);
+          const l = new LiveSession({ resume: s }); await l.start();
+          l.newSamples += 16000 * 5; l.transcriber.onFinal('Resumed sentence.'); l.confused();
+          await l.stop();
+        }""", rid)
+        saved = run("id => DB.get('sessions', id)", rid)
+        assert len(saved['confused']) == 12 and saved['confused'][3]['catchup'] == CU_ANSWER and saved['confused'][8]['catchup'] == CU_ANSWER, '接着录以后中文要点还在'
+        # 用量页：单独一项「课上没跟上」
+        run("location.hash='settings~usage'")
+        wait('#cs-m')
+        assert '课上没跟上' in p.inner_text('#costs') and '2 次' in p.inner_text('#costs'), p.inner_text('#costs')
+        # 设置里的开关：默认开，文案如实，关得掉
+        run("location.hash='settings~ai'")
+        wait('#s-catchup')
+        assert p.is_checked('#s-catchup')
+        label = run("document.querySelector('#s-catchup').closest('label').textContent")
+        assert all(x in label for x in ('没听懂', 'DeepSeek', '不到 1 分钱', '课堂翻译不用 DeepSeek', '只记位置')), label
+        no_overflow(p, '#s-catchup, label.switch')
+        run("document.querySelector('#s-catchup').click()")
+        assert run("Settings.load().liveCatchup") is False
+        run("document.querySelector('#s-catchup').click()")
+        assert run("Settings.load().liveCatchup") is True
+
+        # ---------- 7) 笔记工作台里录音：同样可用 ----------
+        run("CatchUp.cfg.minGapMs = 10000; location.hash='desk-nq'")
+        wait('#dk-rtabs [data-r="live"]', state='attached')
+        if not p.is_visible('#dk-rtabs [data-r="live"]'):   # 手机上右栏默认收着，先点开
+            click('.dk-toggles [data-col="right"]')
+        click('#dk-rtabs [data-r="live"]')
+        wait('#dk-start')
+        click('#dk-start')
+        p.wait_for_function("State.live && State.live.noteId === 'nq'")
+        wait('#dk-stop')
+        run("window.rec = State.live; rec.transcriber.onStatus('live');")
+        for i in range(10):
+            run("i => say('Desk filler sentence number ' + i + ' goes here.', 3)", i)
+        run("say('Goodwill is tested for impairment every year.', 4)")
+        p.wait_for_function("document.querySelectorAll('#captions .cap').length === 11")
+        assert p.is_hidden('#l-catchup')
+        n1 = len(cu())
+        run("document.querySelector('#toast').hidden = true; window.nToast = toasts.length")
+        click('#dk-cf')
+        wait('#l-catchup.cu-done')
+        assert run("toasts.length === nToast && document.querySelector('#toast').hidden")
+        assert p.inner_text('#l-catchup .cu-text') == CU_ANSWER and len(cu()) == n1 + 1
+        assert 'Goodwill is tested for impairment' in cu()[-1]['messages'][1]['content']
+        assert not layout('#dk-right'), layout('#dk-right')
+        assert marks()[0]['catchup'] == CU_ANSWER
+        # 没填 key：工作台里也和以前一样
+        run("Settings.save({ deepseekKey: '' })")
+        click('#l-catchup .cu-head')
+        p.wait_for_function("document.querySelector('#l-catchup').hidden")
+        click('#dk-cf')
+        assert run("toasts[toasts.length - 1]").endswith('课后用中文重讲') and p.is_hidden('#l-catchup') and len(cu()) == n1 + 1
+        run("Settings.save({ deepseekKey: 'test-key-not-real' })")
+        did = run("rec.record.id")
+        click('#dk-stop')
+        p.wait_for_function("State.live === null")
+        saved = run("id => DB.get('sessions', id)", did)
+        assert [bool(c.get('catchup')) for c in saved['confused']] == [True, False], saved['confused']
+
+        # ---------- 8) 点完「没听懂」马上停止录音：回答到的时候人已经在回看页，那一行里照样出现这段中文 ----------
+        run("location.hash='live-c'")
+        wait('#l-start')
+        click('#l-start')
+        wait('#l-stop')
+        run("window.rec = State.live; rec.transcriber.onStatus('live'); say('Inventory is measured at the lower of cost and net realisable value.', 5)")
+        p.wait_for_function("document.querySelectorAll('#captions .cap').length === 1")
+        Fake.catchup_hang = 1.2
+        click('#l-confused')
+        wait('#l-catchup.cu-wait')
+        rid = run("rec.record.id")
+        click('#l-stop')
+        p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        assert p.locator('.confused-box .cf-quick').count() == 0, '回答还没到'
+        wait('.confused-box [data-cf="0"] .cf-quick')
+        assert p.inner_text('.confused-box [data-cf="0"] .cf-quick').strip() == '课上看到的中文要点\n' + CU_ANSWER
+        assert run("window.__xss") is None and p.locator('.confused-box img').count() == 0
+        assert run("id => DB.get('sessions', id)", rid)['confused'][0]['catchup'] == CU_ANSWER
+        Fake.catchup_hang = 0
+        print(f'OK 课上没跟上 · {device} {w}x{h}：出字、收起、超时退回、连点不重复请求、关掉 / 没 key / 断网不发请求、工作台同样可用、回看页看得到')
+        finish(ctx, errors, blocked, f'课上没跟上（{device}）')
+
+
 # 每个功能一段，按顺序跑
-CHECKS = [check_learnfix, check_recall, check_todos]
+CHECKS = [check_learnfix, check_recall, check_todos, check_catchup]
 
 
 def serve():

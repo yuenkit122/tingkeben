@@ -3379,3 +3379,44 @@ html.is-touch .tref.td-hear::after { display: none; }
   .td-form-acts .btn:not(.td-drop) { flex: 1 1 auto; }
 }
 @media print { .td-check, .td-acts .brief-mini, .td-hidden, .td-board-top .btn, .td-ics-tip, #dl-ics { display: none !important; } }
+
+/* ===== 2.9.0 课上没跟上 ===== */
+/* 上课点「没听懂」后出在字幕下面的中文小卡片（catchup.js）。它是字幕区的一个普通兄弟块，占自己的位置、不盖在字幕上；
+   高度有上限，放不下时卡片里面自己滚，字幕区至少留得住几行。 */
+.catchup {
+  flex: 0 1 auto; display: flex; flex-direction: column; min-height: 96px;
+  max-height: 230px; max-height: min(230px, 36vh);
+  margin: 4px 10px 10px; border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 12px;
+  background: var(--sheet); color: var(--ink); overflow: hidden;
+}
+.catchup[hidden] { display: none; }
+.catchup .cu-head {
+  -webkit-appearance: none; appearance: none; flex: none; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px;
+  padding: 4px 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--paper-2); color: var(--ink);
+  font: inherit; font-size: 13.5px; font-weight: 650; text-align: left; cursor: pointer; touch-action: manipulation;
+}
+.catchup .cu-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--warn); }
+.catchup .cu-x { flex: none; color: var(--accent); font-weight: 600; }
+.catchup .cu-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 8px 12px; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+.catchup .cu-wait { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+.catchup .cu-text { white-space: pre-line; }
+.catchup .cu-msg { color: var(--muted); font-size: 13.5px; }
+.catchup .cu-text:empty, .catchup .cu-msg:empty { display: none; }
+.catchup .cu-text:not(:empty) + .cu-msg { margin-top: 6px; }
+.catchup .cu-foot { margin-top: 6px; font-size: 12px; line-height: 1.5; color: var(--faint); }
+#dk-right .catchup { margin: 6px 0 0; max-height: 200px; max-height: min(200px, 30vh); }
+.cu-open > .dk-caps { min-height: 96px; }   /* 工作台右栏很矮时（小手机）：卡片自己缩，字幕至少留两三行 */
+.live-sheet.cu-open > #captions { min-height: 120px; }   /* 录音页同理：卡片开着时字幕区再多留一点 */
+@media (max-width: 760px) {
+  .catchup { margin: 2px 8px 8px; }
+  .catchup .cu-body { font-size: 14.5px; padding: 7px 10px; }
+}
+@media (max-height: 520px) {   /* 手机横着拿：上下很矮，卡片和字幕都再让一点 */
+  .catchup { min-height: 72px; margin-top: 2px; margin-bottom: 6px; }
+  .catchup .cu-head { min-height: 38px; }
+  .live-sheet.cu-open > #captions, .cu-open > .dk-caps { min-height: 56px; }
+}
+/* 回看页「没听懂的地方」里：课上已经生成过的那段中文 */
+.confused-box .cf-quick { margin: 8px 0 2px; padding: 8px 12px; border-left: 3px solid var(--warn); border-radius: 8px; background: var(--paper-2); font-size: 14.5px; line-height: 1.65; white-space: pre-line; overflow-wrap: anywhere; }
+.confused-box .cf-quick b { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 650; color: var(--muted); }
+@media print { .catchup { display: none !important; } }

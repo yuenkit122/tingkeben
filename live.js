@@ -1351,6 +1351,8 @@ class LiveSession {
       let saved = null;
       if (typeof DB.patch === 'function') saved = await DB.patch('sessions', rec.id, cur => {
         for (const k of ['brief', 'chat', 'topics', 'todoEdits']) if (cur[k] !== undefined) rec[k] = cur[k];
+        // 「没听懂」课上生成的中文要点（catchup）可能是录音收尾以后才补进库的，接着录时内存里那份没有它：同一个位置（第几次、几分几秒都对得上）的带过来
+        (rec.confused || []).forEach((c, i) => { const old = (cur.confused || [])[i]; if (c && !c.catchup && old && old.t === c.t && old.catchup) c.catchup = old.catchup; });
         for (const k of Object.keys(cur)) delete cur[k];
         Object.assign(cur, rec);
       });
