@@ -252,6 +252,7 @@ const AI = (() => {
   ];
   const USAGE_KEY = 'tingkeben.usage';
   const recent = {}, recentTok = {}, cooldown = {}, strikes = {}, slow = {};
+  let netDownUntil = 0;   // 上一批每一家都连不上（多半是本机断网）：这个时间之前，「没有一家可试」要如实说成连不上，不说成限流
   /* 某一家出错后先歇多久。连着出错才越歇越久，成功一次就清零：
      · 明说是每天的额度用完 → 6 小时
      · 其他限流（429）→ 1 分钟、5 分钟、30 分钟、6 小时。Gemini 每分钟限流的报错里也带 quota 这个词，
@@ -321,7 +322,7 @@ const AI = (() => {
     if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
     const list = POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
-    let lastErr = null;
+    let lastErr = null, tried = 0, netFails = 0;
     const slowed = [];
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
@@ -334,7 +335,7 @@ const AI = (() => {
       try {
         const r = await translateWith(p, opts, prompt, until - Date.now(), !onlyDs);
         bump(p.id, tokens);
-        strikes[p.id] = 0; slow[p.id] = 0;
+        strikes[p.id] = 0; slow[p.id] = 0; netDownUntil = 0;
         r.provider = p.label;
         return r;
       } catch (e) {
@@ -342,12 +343,14 @@ const AI = (() => {
         lastErr = e;
         bump(p.id, tokens);
         if (onlyDs || e.invalidTranslation) throw e;
+        tried++; if (!e.status) netFails++;   // 没有任何 HTTP 回应：断网或超时
         cooldown[p.id] = Date.now() + rest(p, e);   // 歇多久见 rest()
         if (e.status !== 429) slowed.push(p);
       }
     }
     // 这一批没有一家翻成：多半是本机断网，不是哪一家特别慢。这次不算进「越歇越久」，都只歇 20 秒，网一恢复就能接上
     for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
+    if (tried && netFails === tried) netDownUntil = Date.now() + 20e3;
     // 免费额度都用完了
     if (!onlyDs && s.poolFallback === 'local' && localT) {
       const zh = {};
@@ -359,6 +362,8 @@ const AI = (() => {
     }
     if (lastErr && lastErr.status !== 429) throw lastErr;
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
+    // 刚才每一家都连不上、现在都在歇：不是额度的事。状态码照旧是 429（各处照旧「等一会儿再试」），多带一个 offline 记号，界面上才不会写成「限流」
+    if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true });
     throw new AIError('可用的翻译服务暂时受限' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
   }
 

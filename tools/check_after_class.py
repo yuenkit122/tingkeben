@@ -294,6 +294,9 @@ def check(browser, base):
     click('#bf-terms-save')
     until(p, "async () => ((await DB.get('courses','c')).glossary || []).length === 4")
     assert run("DB.get('courses','c')")['glossary'] == ['Sunk Cost', 'GST', 'opportunity cost', 'marginal analysis']
+    # 提示要说实话：默认的「整理听写 + 仅听写」上课时用不到专业词
+    said = p.inner_text('#toast')
+    assert '加了 2 个' in said and '逐字听写' in said and '用不上' in said and '转写和翻译会参考它们' not in said, said
     click('#bf-terms-save')
     p.wait_for_function("document.querySelector('#toast').textContent.includes('已经都在')")
     assert len(run("DB.get('courses','c')")['glossary']) == 4

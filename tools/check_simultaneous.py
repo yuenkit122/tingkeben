@@ -88,6 +88,19 @@ def check(browser, device, width, height, snapshot=None):
     run("window.rec=State.live;rec.transcriber.onStatus('live');say(0)")
     p.wait_for_function("rec.segments[0].status==='done'")
     assert run('spoken.length===0 && calls.length===1')
+    # 横幅：「断开了，正在重连」在连上以后自己收起；别的提示（比如存不进本机）不是连接的事，照旧留着
+    run("rec.transcriber.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。','link')")
+    assert p.is_visible('#l-err')
+    run("rec.transcriber.onStatus('reconnecting')")
+    assert p.is_visible('#l-err') and '重新连接中' in p.inner_text('#l-status')
+    run("rec.transcriber.onStatus('live')")
+    assert p.is_hidden('#l-err') and '实时转写中' in p.inner_text('#l-status')
+    run("rec.onError('转写内容存不进本机：模拟。先别关这一页。');rec.transcriber.onStatus('rotating');rec.transcriber.onStatus('live')")
+    assert p.is_visible('#l-err') and '存不进本机' in p.inner_text('#l-err')
+    # 翻译连不上时状态要写「连不上」，不是「限流」
+    run("rec.report('offline')")
+    assert '翻译连不上' in p.inner_text('#l-status')
+    run("rec.report('live');$('#l-err').hidden=true;$('#toast').hidden=true")
     click('#l-voice')
     click('#l-voice-go')
     for i in range(1, 6):
@@ -116,6 +129,18 @@ def check(browser, device, width, height, snapshot=None):
     run("window.missing=true;rec.transcriber.onFinal('Cash is received after the customer pays.')")
     wait('#captions [data-retry]')
     assert run("rec.segments.at(-1).zh==='' && spoken.length===5")
+    # 麦克风断开后重新打不开：从此没有在收音。转写连接之后换线、重连成功，状态也不能变回绿色的「实时转写中」
+    run('''()=>{
+      window.startOk=AudioCapture.prototype.start;
+      AudioCapture.prototype.start=async function(){throw Error('模拟：麦克风打不开')};
+      rec.capture.onLost('mic');
+    }''')
+    p.wait_for_function("rec.captureDead===true")
+    run("AudioCapture.prototype.start=startOk")
+    assert '转写已停止' in p.inner_text('#l-status') and '现在没有在录音' in p.inner_text('#l-err')
+    run("rec.transcriber.onStatus('rotating');rec.transcriber.onStatus('live');rec.report('slow')")
+    assert '转写已停止' in p.inner_text('#l-status') and p.is_visible('#l-err') and run("rec.connectionStatus==='error'")
+    run("$('#toast').hidden=true")
     click('#l-stop')
     wait('#s-fix')
     assert run("!Interpreter.active() && State.live===null")
@@ -165,9 +190,33 @@ def check(browser, device, width, height, snapshot=None):
     run("location.hash='settings~usage'")
     wait('#cs-m')
     assert '估算' in p.inner_text('#costs') and '¥0</div>' not in p.inner_html('#costs')
+    # 在笔记工作台里录音：10 分钟没声音也要提醒（那里没有横幅，用提示条）；断线横幅同样在连上后收起
+    run('''async()=>{
+      Settings.save({liveEnglishOnly:true});
+      await DB.put('notes',{id:'nq',courseId:'c',title:'工作台录音',markdown:'# x',createdAt:Date.now()});
+      location.hash='desk-nq';
+    }''')
+    wait('#dk-rtabs [data-r="live"]', state='attached')
+    if not p.is_visible('#dk-rtabs [data-r="live"]'):   # 手机上右栏默认收着，先点开
+        click('.dk-toggles [data-col="right"]')
+    click('#dk-rtabs [data-r="live"]')
+    wait('#dk-start')
+    click('#dk-start')
+    p.wait_for_function("State.live && State.live.noteId==='nq'")
+    wait('#dk-stop')
+    assert run("!document.querySelector('#l-quiet') && typeof State.live.onQuiet==='function'")
+    run("State.live.onQuiet(12)")
+    assert '已经 12 分钟没识别到声音' in p.inner_text('#toast')
+    run("State.live.transcriber.onError('实时转写断开了，正在每 10 秒重连一次','link')")
+    assert p.is_visible('#l-err')
+    run("State.live.transcriber.onStatus('live')")
+    assert p.is_hidden('#l-err')
+    run("$('#toast').hidden=true")
+    click('#dk-stop')
+    p.wait_for_function("State.live===null")
     assert not errors, errors
     ctx.close()
-    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻')
+    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻、断线横幅自动收起、麦克风失效后状态不回绿、工作台静音提醒')
 
 
 if __name__ == '__main__':

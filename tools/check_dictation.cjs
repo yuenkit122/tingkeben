@@ -16,8 +16,8 @@ const ctx = vm.createContext({
   setTimeout:(fn,ms) => {const id=++nextId;timers.set(id,{fn,ms});return id;},
   clearTimeout:id=>timers.delete(id),clearInterval:()=>{}
 });
-const {LiveSession,LiveTranscriber,speechCorrector,recognitionTerms} = vm.runInContext(source+
-  '\n;({LiveSession, LiveTranscriber, speechCorrector, recognitionTerms})',ctx);
+const {LiveSession,LiveTranscriber,speechCorrector,recognitionTerms,EMPHASIS} = vm.runInContext(source+
+  '\n;({LiveSession, LiveTranscriber, speechCorrector, recognitionTerms, EMPHASIS})',ctx);
 function begin(course) {
   const s = new LiveSession({course});
   s.record = {highlights:[], confused:[]};s.newSamples = 16000*75;
@@ -76,6 +76,59 @@ const settle=()=>new Promise(r=>setImmediate(r));
   assert.equal(s.segments[0].en,'Use accrual basis.');
   assert.equal(text(begin()),'');
   console.log('OK 关键词优先、手填术语去重、整词替换与原文保留、本次设置隔离');
+  // 停顿断句（仅听写）：0.95 秒没有新草稿就收一句。句尾的 ", okay?" 和逗号后的一两个词不能被甩成单独一行
+  const pause = x => { const t=timers.get(x.stableTimer); assert.equal(t.ms,950); timers.delete(x.stableTimer); t.fn(); };
+  const rows = x => x.segments.map(g => g.en).join(' | ');
+  s=begin();
+  s.onDraft('Assets equal liabilities plus equity, okay?');
+  pause(s);
+  assert.equal(rows(s),'Assets equal liabilities plus equity, okay?','最后一个词已经是问号：整句一起收');
+  assert.equal(s.draftEn,'');
+  s.onFinalText('Assets equal liabilities plus equity, okay?');
+  assert.equal(rows(s),'Assets equal liabilities plus equity, okay?','定稿来了还是一行');
+  s=begin();
+  s.onDraft('So we debit cash, credit revenue');
+  pause(s);
+  assert.equal(rows(s),'So we debit cash, credit revenue','逗号后面只剩两个词：不留小尾巴');
+  s.onDraft('So we debit cash, credit revenue and that closes the entry.');
+  s.onFinalText('So we debit cash, credit revenue and that closes the entry.');
+  assert.equal(rows(s),'So we debit cash, credit revenue | and that closes the entry.');
+  s=begin();
+  s.onDraft('So we debit cash, credit revenue.');
+  pause(s);
+  s.onFinalText('So we debit cash, credit revenue.');
+  assert.equal(rows(s),'So we debit cash, credit revenue.','带句号的整句不在逗号处拦腰切开');
+  s=begin();
+  s.onDraft('First we record the sale, then we record the cost');
+  pause(s);
+  assert.equal(rows(s),'First we record the sale,','逗号后面还有三个词以上：照旧在逗号处收');
+  assert.equal(s.draftEn,'then we record the cost');
+  s.onFinalText('First we record the sale, then we record the cost.');
+  assert.equal(rows(s),'First we record the sale, | then we record the cost.');
+  s=begin();
+  s.onDraft('We cover IFRS, GAAP, etc.');   // etc. 是缩写不算句尾，但逗号后只剩一个词，也整段收
+  pause(s);
+  assert.equal(rows(s),'We cover IFRS, GAAP, etc.');
+  assert.ok(s.segments.every((g,i,a) => g.t<=75 && (!i||g.t>=a[i-1].t)));
+  console.log('OK 停顿断句不把句尾和逗号后的一两个词甩成单独一行，长的后半句照旧留在草稿里');
+  // 自动标【老师强调】：考试、作业、截止这类话才算；普通讲课里的 final / test / due / marks / grade / important / make sure 不算
+  const stress = ['This will be on the exam.','That is a typical exam question.','The mid-term is in week six.','There is a quiz next Monday.',
+    'The assignment is two thousand words.','The deadline is Friday at noon.','This comes up in the final.','It is due next Friday.','It’s due on the fifth.',
+    'Submit it through Moodle.','This question is worth ten marks.','You will lose marks for that.','It is a 20 mark question.','This counts towards your final grade.',
+    'This is really important.','These are all important.','That’s important.','It’s important, so write it down.','It is important to remember the format.','The most important ratio is the current ratio.',
+    'Remember this for later.','Make sure you show your workings.','Don’t forget the units.','That is a key point.','This will be tested.','You must know this formula.',
+    'Pay attention to the signs.','You will see this in the test.','We have a class test in week five.','Bring a calculator for the mock test.'];
+  const plain = ['Sales fell due to the increase in price.','The final balance is carried forward.','We test whether debits equal credits.',
+    'Mark the inventory down to net realisable value.','An important assumption is going concern.','Make sure the columns line up.',
+    'The amount due from customers is a receivable.','Higher grade materials cost more.','Auditors perform tests of controls.','Companies submit their tax returns annually.',
+    'This marks the end of the accounting period.','The loan is due in more than one year.','The final step is to close the accounts.','Investment grade bonds carry lower yields.',
+    'We examine the trial balance.','The testing phase comes later.'];
+  for (const t of stress) assert.ok(EMPHASIS.test(t),'应该标成老师强调：'+t);
+  for (const t of plain) assert.ok(!EMPHASIS.test(t),'普通讲课内容不该标：'+t);
+  s=begin();
+  s.onFinalText('Sales fell due to the increase in price. This will be on the exam.');
+  assert.equal(s.segments.map(g => g.important).join(),'false,true');
+  console.log('OK 老师强调只认考试 / 作业 / 截止这类说法，due to、final balance、test whether 等普通讲课内容不再误标');
   settings.liveEnglishOnly=false;
   s=begin(course);s.mode='VERBATIM';
   s.onDraft('Please check the amount');

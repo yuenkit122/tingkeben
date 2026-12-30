@@ -364,9 +364,10 @@ class LiveTranscriber {
       const quota = /quota|RESOURCE_EXHAUSTED|exceed|billing|rate limit/i.test(ev.reason || '');
       if (quota && !this.quotaTold) {
         this.quotaTold = true;
-        this.onError && this.onError('Gemini 的额度用完了（或者请求太频繁），实时转写暂时停了，会每分钟再试一次。录音还在继续保存，课后可以听录音。可以到「设置」换一个 Gemini key。');
+        this.onError && this.onError('Gemini 的额度用完了（或者请求太频繁），实时转写暂时停了，会每分钟再试一次。录音还在继续保存，课后可以听录音。可以到「设置」换一个 Gemini key。', 'link');
       }
-      if (this.retries === 7 && !quota) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''));
+      // 第二个参数 'link'：这是「连接正断着」的提示，连上以后界面会自动收起（见 app.js 的 liveUI.error / status）
+      if (this.retries === 7 && !quota) this.onError && this.onError('实时转写断开了，正在每 10 秒重连一次，网络恢复后会自动接上。录音还在继续保存。' + (ev.reason ? '（' + ev.reason + '）' : ''), 'link');
       this.onStatus && this.onStatus('reconnecting');
       clearTimeout(this.retryTimer);
       // Wi-Fi 抖一下多半马上就能连上：这条线已经好好用了 10 秒以上、设备也显示有网，第一次只等 0.25 秒（原来 1 秒）。
@@ -635,8 +636,32 @@ function speechCorrector(rules) {
 
 /* 把转写碎片凑成一句一句，按顺序翻译，术语保持一致 */
 /* 翻译节奏。min=凑够几句一起翻，hold=最多等多久(ms)，max=一批最多几句，gap=两次请求最少间隔，ctx=带几句前文，lean=精简提示词 */
-/* 老师强调的话：自动标成重点 */
-const EMPHASIS = /\b(exam|final|mid-?term|test|quiz|assessment|assignment|due|deadline|submit|marks?|grade|important|remember (this|that)|make sure|don'?t forget|key point|will be (tested|examined|asked)|must know|pay attention)\b/i;
+/* 老师强调的话：自动标成重点。
+   以前 final、test、due、marks、grade、submit、important、make sure 单独出现就算，商科课上
+   "due to" "the final balance" "we test whether" "an important assumption" 这类平常话全被标成【老师强调】，
+   真正交代考试的话反而被淹没。现在这几个词要带上下文才算；exam、quiz、assignment、deadline 这类本身就够明确的照旧。
+   只影响以后录的课，已有录音的标记不回头改。 */
+const EMPHASIS = new RegExp('\\b(?:' + [
+  'exams?', 'mid-?terms?', 'quiz(?:zes)?', 'assessments?', 'assignments?', 'deadlines?',
+  // final：只认「期末」的说法（final exam 已被 exam 命中）
+  'finals? week', 'the finals?(?=\\s*(?:[.,;:!?]|$)| (?:is|are|will|covers?)\\b)',
+  // test：in / on / for the test、class test、mock test；不认 "we test whether" "tests of controls"
+  '(?:in|on|for|before|after) (?:the|your|this|that|next) (?:class |mock |final )?tests?', '(?:class|mock|practice) tests?',
+  // due：只认交作业的说法；"due to" "amount due from" 不算
+  'due (?:on|by|next|this|tomorrow|today|(?:mon|tues|wednes|thurs|fri|satur|sun)day)',
+  'submit (?:it|this|that|them|your|by|before|on|via|through|online)',
+  // marks：几分、值多少分、丢分拿分；"mark the inventory down" 不算
+  '(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|twenty-five|thirty|forty|fifty)[- ]marks?',
+  'worth (?:[a-z0-9-]+ ){0,3}marks?', '(?:lose|get|gain|give|award|full|extra|easy|more|most|your) marks',
+  '(?:your|final|passing|overall|module|course) grades?',
+  // important：老师在强调才算；"an important assumption is ..." 不算
+  '(?:very|really|super|extremely|most|particularly|especially|so) important',
+  "(?:this|that|it|which)(?: is|'s|’s) (?:also |quite |again )?important",
+  '(?:these|those|they) are (?:also |quite |all )?important',
+  'important (?:to (?:remember|note|know|understand|learn)|point|thing|for (?:the|your) (?:exam|test|assessment|assignment))',
+  'remember (?:this|that)', 'make sure (?:you|to|that you)', "don['’]?t forget", 'key point',
+  'will be (?:tested|examined|asked)', 'must know', 'pay attention',
+].join('|') + ')\\b', 'i');
 
 const PACE = {
   fast:     { min: 1, hold: 0,    max: 3, gap: 0,    ctx: 4, lean: false },
@@ -713,8 +738,8 @@ class LiveSession {
       onRetract: () => this.dropTurn(),
       onInterim: t => this.onDraft(t),
       onFinal: t => this.onFinalText(t),
-      onStatus: st => { this.connectionStatus = st; this.onStatus?.(st); },
-      onError: m => this.onError && this.onError(m),
+      onStatus: st => this.report(st, true),
+      onError: (m, kind) => this.onError && this.onError(m, kind),
       onGap: secs => { this.flushBuffer(); this.markGap(secs); },
     });
     const onChunk = (pcm, rms) => {
@@ -744,7 +769,8 @@ class LiveSession {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '重新接上了，继续录。中间断开的那几秒没有录到。');
       } catch (e) {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '断开后重新打不开：' + (e.message || e) + '。现在没有在录音，请停止后再重新开始。');
-        this.connectionStatus = 'error'; this.onStatus?.('error');
+        // 从这里起已经没有在收音。转写连接还活着，它以后每次重连、换线成功都会报「实时转写中」，不能让它把状态盖回绿色
+        this.captureDead = true; this.report('error', true);
       } finally { this.reopening = false; }
     };
     this.capture = new AudioCapture(onChunk, onLost);
@@ -782,6 +808,13 @@ class LiveSession {
     if (this.tq.length) this.pump();
   }
   elapsed() { return Math.round(((this.previousSamples || 0) + (this.newSamples || 0)) / 16000); }
+  /* 把状态报给界面。link = 这是转写连接自己的状态（要记下来，页面重画时用）。
+     麦克风断开后重开失败（captureDead）时一律报「已停止」：那以后连接状态再变也不算数。 */
+  report(st, link) {
+    if (this.captureDead) st = 'error';
+    if (link) this.connectionStatus = st;
+    this.onStatus?.(st);
+  }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
      下课了忘了点停止、或者麦克风被系统静音，会一直录下去——两个半小时的空录音很常见。
      这里不自动停（自动停了万一只是老师在看视频就更糟），只到点提醒一次，人来决定。 */
@@ -860,8 +893,15 @@ class LiveSession {
     if (rest.length < 3) return;
     let cut = rest.length - 1;
     if (reason === 'pause') {
-      // 停顿前最后几个词里挑一个逗号收尾，句子更像人说的
-      for (let k = rest.length - 1; k >= Math.max(2, rest.length - 7); k--) if (/[,;:]$/.test(rest[k])) { cut = k; break; }
+      // 停顿前最后几个词里挑一个逗号收尾，句子更像人说的。两种情况不在逗号处切、整段一起收：
+      // · 最后一个词已经带句号 / 问号：这就是一句完整的话，切了只会把 ", okay?" ", right?" 甩成单独一行
+      // · 逗号后面只剩一两个词：留下的小尾巴等定稿来了也是孤零零一行
+      if (!this.endsSentence(rest[rest.length - 1])) {
+        for (let k = rest.length - 1; k >= Math.max(2, rest.length - 7); k--) if (/[,;:]$/.test(rest[k])) {
+          if (rest.length - 1 - k >= 3) cut = k;
+          break;
+        }
+      }
     } else {
       // 讲了很久没停：切在整句中间偏后的逗号处
       cut = Math.min(rest.length - 1, Math.max(8, Math.round(rest.length * .7)));
@@ -1118,7 +1158,7 @@ class LiveSession {
     const minGap = P.gap;
     if (this.gap == null || this.gap < minGap) this.gap = minGap;
     while (this.tq.length && !this.closed) {
-      if (this.stopped && this.rateLimited) {
+      if (this.stopped && (this.rateLimited || this.netDown)) {   // 停止录音时还在限流 / 连不上：不再等，剩下的课后在回看页补翻
         for (const g of this.tq.splice(0)) g.status = 'failed';
         break;
       }
@@ -1179,7 +1219,7 @@ class LiveSession {
           if (!this.turn || (seg.voiceToken && this.segments.indexOf(seg) < this.turn.first)) this.speakFinal(seg);
         });
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
-        if (this.rateLimited) { this.rateLimited = false; this.onStatus?.(this.connectionStatus || 'live'); }
+        if (this.rateLimited || this.netDown) { this.rateLimited = this.netDown = false; this.report(this.connectionStatus || 'live'); }
         // 限流过去了就尽快回到正常节奏。以前成功一次只降一成，歇过 60 秒要七八分钟才追平；
         // 模型池自己已经按每家的次数和冷却限速，这里不需要再慢慢恢复。
         this.gap = this.gap > 3000 ? 3000 : Math.max(minGap, this.gap < 400 ? 0 : this.gap * 0.5);
@@ -1192,12 +1232,21 @@ class LiveSession {
           batch.forEach(s => { s.status = 'pending'; });
           const retry = batch.filter(g => !g.superseded);
           this.tq.unshift(...retry);
-          this.onStatus && this.onStatus('slow');
+          this.report(e.offline ? 'offline' : 'slow');   // offline：不是限流，是刚才每一家都连不上、现在都在歇（见 ai.js）
           if (this.gap >= 60000) {
             batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
             this.tq.splice(0, retry.length);
             this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。');
           }
+        } else if (!e.status && !e.invalidTranslation && /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '') &&
+            !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
+          // 连不上（断网、超时）：不是这几句的问题。放回队列过几秒再试，同一句最多试 3 次。
+          // 以前断网那一刻手上的这一批直接判「翻译失败」，网好了也没人再试，只能课后一句句点重试
+          this.netDown = true;
+          this.gap = Math.max(this.gap, 3000);
+          batch.forEach(g => { g.status = 'pending'; g.netTries = (g.netTries || 0) + 1; });
+          this.tq.unshift(...batch.filter(g => !g.superseded));
+          this.report('offline');
         } else {
           batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
           if (e.status === 401 || e.status === 403) this.onError && this.onError(e.message);

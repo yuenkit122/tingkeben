@@ -2511,7 +2511,7 @@ async function renderLive(courseId) {
       onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex),
       onInterim: t => liveUI.interim(t),
       onStatus: st => liveUI.status(st),
-      onError: m => { liveUI.error(m); },
+      onError: (m, kind) => { liveUI.error(m, kind); },
       onLevel: r => liveUI.level(r),
       onQuiet: mins => liveUI.quiet(mins),
     });
@@ -2636,11 +2636,15 @@ const liveUI = {
   },
   status(st) {
     const el = $('#l-status'); if (!el) return;
-    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'] };
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'] };
     const [cls, txt] = map[st] || ['mute', st];
     el.className = 'pill ' + cls; el.textContent = txt;
+    // 连接恢复了：把「断开了，正在重连」那类横幅收起来。以前它会一直挂到下课，旁边却是绿色的「实时转写中」，两句话互相矛盾。
+    // 别的横幅（存不进本机、麦克风重新打不开等）不是连接的事，照旧留着
+    if (st === 'live') { const err = $('#l-err'); if (err && err.dataset.kind === 'link') { err.hidden = true; err.dataset.kind = ''; } }
   },
-  error(m) { toast(m, 7000); const el = $('#l-err'); if (el) { el.hidden = false; el.textContent = m; } },
+  // kind = 'link'：这条说的是「转写连接正断着」，连上以后自动收起（见上面的 status）；不传就一直留着
+  error(m, kind) { toast(m, 7000); const el = $('#l-err'); if (el) { el.hidden = false; el.textContent = m; el.dataset.kind = kind || ''; } },
   // 给出麦克风和网络两种不同的提示。只检测持续近静音或过强，不根据音量猜测字词。
   signal(sess) {
     const el = $('#l-signal');
@@ -2669,9 +2673,13 @@ const liveUI = {
   },
   /* 10 分钟没听到声音：不自动停，问一句（学 Otter 的 NO_SPEECH，但决定权留给人） */
   quiet(mins) {
-    const el = $('#l-quiet'); if (!el) return;
-    const t = $('#l-quiet-t'); if (t) t.textContent = `已经 ${mins} 分钟没识别到声音`;
-    el.hidden = false;
+    const el = $('#l-quiet');
+    // 笔记工作台里没有这条横幅（那里地方小）：用一条停留久一点的提示代替。以前在工作台里录音永远收不到这个提醒
+    if (!el) toast(`已经 ${mins} 分钟没识别到声音。是不是下课了？也可能麦克风被静音了。录音还在继续，要结束请点停止。`, 15000);
+    else {
+      const t = $('#l-quiet-t'); if (t) t.textContent = `已经 ${mins} 分钟没识别到声音`;
+      el.hidden = false;
+    }
     try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('听课本还在录音', { body: `${mins} 分钟没听到声音，是不是下课了？`, tag: 'tkb-quiet' }); } catch (e) {}
   },
 };
@@ -3368,7 +3376,8 @@ async function renderSession(id) {
       if (!added.length) { toast('这些术语已经都在这门课的专业词里了'); return; }
       course.glossary = saved.glossary;
       try { await loadCourses(); } catch (e) {}
-      toast(`加了 ${added.length} 个英文词到「${course.name}」的专业词。下次上这门课时，转写和翻译会参考它们；在课程设置的「专业词」里可以改。`, 7000);
+      // 说实话：默认的「整理听写 + 仅听写」上课时用不到专业词（整理听写不带词表，见 live.js 的 hints()；仅听写不翻译）
+      toast(`加了 ${added.length} 个英文词到「${course.name}」的专业词。以后这门课选「逐字听写」或开中文同传时会参考它们，课后用录音补转也会；默认的「整理听写 + 仅听写」上课时用不上。在课程设置的「专业词」里可以改。`, 9000);
     } catch (e) { toast('没记成：' + (e.message || e) + '。再点一次试试', 6000); }
     finally { if (btn.isConnected) btn.disabled = false; }
   }

@@ -3693,7 +3693,7 @@ function deskLive(note, course, el) {
         }
       }
       if (!btn.isConnected) return;
-      const live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
+      const live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: (m, kind) => liveUI.error(m, kind), onLevel: r => liveUI.level(r), onQuiet: mins => liveUI.quiet(mins) });
       configureSpeech(live,'dk',el);
       live.focusFileId = note.deskFile || (note.sourceFileIds || [])[0];
       try { await live.start(); }
