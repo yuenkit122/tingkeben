@@ -122,7 +122,11 @@ def check(browser, device, width, height, snapshot=None):
     assert run("async()=>{const s=await DB.get('sessions',rec.record.id);return s.segments.length===7&&s.segments[5].starred&&s.segments[6].status==='failed'}")
     run("window.missing=false")
     click('#s-fix')
-    p.wait_for_function("async()=> (await DB.get('sessions',rec.record.id)).segments[6].zh.endsWith('到账。')")
+    # wait_for_function 不等 async 谓词（Promise 本身是真值，立刻通过），所以自己轮询
+    for _ in range(140):
+        if p.evaluate("async()=> (await DB.get('sessions',rec.record.id)).segments[6].zh.endsWith('到账。')"): break
+        p.wait_for_timeout(50)
+    else: raise AssertionError('课后补翻没有落库')
     assert run("spoken.length===5")
     run('''async()=>{
       const s=await DB.get('sessions',rec.record.id);

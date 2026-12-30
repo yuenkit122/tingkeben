@@ -751,7 +751,7 @@ class LiveSession {
     await this.capture.start();
     this.record.audioSource = this.capture.source || this.record.audioSource;
     try {
-      await DB.put('sessions', this.record);
+      await this.writeRecord();
     } catch (e) {
       this.stopped = true; this.capture.stop();
       throw new Error('无法保存录音，请检查本机剩余空间后重试');
@@ -1274,7 +1274,7 @@ class LiveSession {
     const human = secs < 90 ? secs + ' 秒' : Math.round(secs / 60) + ' 分钟';
     const lastT = this.segments.length ? this.segments[this.segments.length - 1].t || 0 : 0;
     const remaining = this.stopped ? 0 : 60;
-    this.segments.push({ id: DB.uid('g_'), t: Math.max(lastT, this.elapsed() - remaining - secs, 0), gap: true, status: 'done',
+    this.segments.push({ id: DB.uid('g_'), t: Math.max(lastT, this.elapsed() - remaining - secs, 0), gap: true, gapSecs: secs, status: 'done',
       en: `[About ${human} here were not transcribed because the network was down. ${audio ? 'Check the local recording.' : 'Audio may be unavailable.'}]`,
       zh: `（这里大约 ${human}因为断网没有转写出文字，${audio ? '请回听本机录音' : '音频可能不可用'}）` });
     this.emit(); this.scheduleSave();
@@ -1290,11 +1290,30 @@ class LiveSession {
     this.pendingWrites.add(p);
     try { await p; } finally { this.pendingWrites.delete(p); }
   }
+  /* 把内存里这条录音记录写进库。
+     录音（尤其是「接着录」）期间，别处可能刚往同一条记录上写了东西：课后速览、问这段录音的聊天记录、话题分段。
+     这些字段不归录音管，内存里这份是开始录音时读到的旧样子，整条写回去就把它们盖掉了。
+     所以在同一个事务里先读库里最新的，把这几样带上再写。 */
+  async writeRecord() {
+    const rec = this.record;
+    const p = (async () => {
+      let saved = null;
+      if (typeof DB.patch === 'function') saved = await DB.patch('sessions', rec.id, cur => {
+        for (const k of ['brief', 'chat', 'topics']) if (cur[k] !== undefined) rec[k] = cur[k];
+        for (const k of Object.keys(cur)) delete cur[k];
+        Object.assign(cur, rec);
+      });
+      if (!saved) await DB.put('sessions', rec);   // 库里还没有这条（刚开始录）
+    })();
+    this.pendingWrites.add(p);
+    try { await p; } finally { this.pendingWrites.delete(p); }
+  }
   async save() {
-    this.record.segments = this.segments.map(({ id, t, en, zh, raw, important, starred, confused, gap, by, status }) => ({ id, t, en, zh, raw, important, starred, confused, gap, by, status }));
+    // fix / fixTried：课后用录音补转留下的记号，接着录时不能丢
+    this.record.segments = this.segments.map(({ id, t, en, zh, raw, important, starred, confused, gap, gapSecs, fix, fixTried, by, status }) => ({ id, t, en, zh, raw, important, starred, confused, gap, gapSecs, fix, fixTried, by, status }));
     this.record.glossary = this.glossary;
     this.record.duration = this.endSec != null ? this.endSec : this.elapsed();
-    await this.write('sessions', this.record);
+    await this.writeRecord();
   }
   async flushAudio() {
     if (!this.audioChunks.length) return;

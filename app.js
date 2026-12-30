@@ -2765,34 +2765,183 @@ function renderLiveRunning() {
         else toast('原笔记已移除，录音可单独回看。');
       } catch (e) { toast('暂时无法关联原笔记，录音可单独回看。',5000); }
     }
+    // 刚下课：回看页打开时自动整理一次课后速览（设置里可以关）
+    try { if (typeof Brief !== 'undefined') Brief.want(rec.id); } catch (e) {}
     location.hash = 'session-' + rec.id;
   };
 }
 
+/* ---------- 课后补中文翻译 ----------
+   只录英文的课（句子存成 done、没有中文）和上课时翻译失败的句子，都在回看页补。
+   离开这页也接着翻（左下角任务托盘看得到）；同一段录音同时只跑一个；每批翻完就落库，
+   随时能停，下次从没翻的地方接着来。 */
+const SessionTr = (() => {
+  const runs = new Map();   // 录音 id → { stop, done, total, ui, wake, at, promise }
+  const tried = new Set();  // 这次打开 App 期间译文没被采用的句子（数字对不上 / 没翻出来）：下次排到最后，不挡着后面的
+  const keyOf = g => (g.id || '') + '|' + g.t + '|' + g.en;
+  const same = (a, b) => !!a && !!b && a.id === b.id && a.t === b.t && a.en === b.en;
+  // 原文本来就是中文（导入的中文文稿、普通话 / 粤语课）：不用翻。一半以上是汉字才算，马来语、英文夹几个中文词的照常翻
+  const isChinese = en => { const t = String(en || '').replace(/\s/g, ''); return !!t && (t.match(/[\u3400-\u9fff]/g) || []).length * 2 >= t.length; };
+  const pending = g => {
+    if (!g || g.gap || !String(g.en || '').trim()) return false;
+    if (g.status !== 'done') return true;   // 上课时翻译失败 / 没翻完的，老样子都算
+    return !String(g.zh || '').trim() && !isChinese(g.en);
+  };
+  // 先补「翻译失败 / 没翻完」的（页面上看着是坏的），再按顺序翻只有英文的；刚才试过、译文没被采用的排到最后
+  const todoOf = segs => {
+    const list = (segs || []).map((g, i) => ({ g, i })).filter(x => pending(x.g));
+    const order = list.filter(x => x.g.status !== 'done').concat(list.filter(x => x.g.status === 'done'));
+    return order.filter(x => !tried.has(keyOf(x.g))).concat(order.filter(x => tried.has(keyOf(x.g))));
+  };
+  const count = segs => (segs || []).filter(pending).length;
+  const label = segs => {
+    const list = (segs || []).filter(pending);
+    if (!list.length) return '';
+    if (list.every(g => tried.has(keyOf(g)))) return `再试 ${list.length} 句没翻出来的`;
+    return list.every(g => g.status !== 'done') ? `补翻 ${list.length} 句` : '翻译成中文';
+  };
+  // 这段录音是不是正在（接着）录：录音那边会把内存里的句子整组写回库，这时往库里写中文会被它冲掉
+  const recording = id => { try { return typeof State !== 'undefined' && !!(State.live && State.live.record && State.live.record.id === id); } catch (e) { return false; } };
+  const mins = n => Math.max(1, Math.ceil(n / 6 * 8 / 60));
+  const call = (run, name, arg) => { try { run.ui && run.ui[name] && run.ui[name](arg); } catch (e) {} };
+  // seed = { rec, course }：回看页手上现成的记录，只用来列出要翻哪些句子（不用等读库，点下去当场就发第一批）；落库时一律以库里最新的为准
+  async function work(id, run, seed) {
+    let job = null, finished = false, gone = false, err = null, liveNow = false, bad = 0;
+    try {
+      const rec = seed && seed.rec && seed.rec.id === id ? seed.rec : await DB.get('sessions', id);
+      if (!rec) { gone = true; return; }
+      // 存一份快照：页面那边翻好一句会改自己手上的对象，这里核对用的必须是开始时的样子
+      const todo = todoOf(rec.segments).map(x => ({ i: x.i, g: { id: x.g.id, t: x.g.t, en: x.g.en, status: x.g.status } }));
+      run.total = todo.length;
+      if (!todo.length) { finished = true; return; }
+      const course = seed && seed.rec === rec ? seed.course : rec.courseId ? await DB.get('courses', rec.courseId) : null;
+      if (typeof Jobs !== 'undefined') {
+        job = Jobs.start('tr:' + id, '翻译转写');
+        job.phase('正在把转写翻译成中文', .02, .98, { expectLen: todo.length, expectSec: todo.length / 6 * 8 });
+        job.sub(`已翻 0 / ${todo.length} 句`);
+      }
+      for (let i = 0; i < todo.length && !run.stop; i += 6) {
+        const batch = todo.slice(i, i + 6);
+        const blockDeepSeek = Settings.load().blockClassDeepSeek === true;
+        if (recording(id)) { liveNow = true; break; }
+        let r = null;
+        try { r = await AI.translateBatch({ classroom:true, blockDeepSeek, items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: rec.glossary || {}, courseName: course?.name, vocab: [] }); }
+        catch (e) {
+          // 这一批的译文全都不合格（数字和原文对不上 / 没给对应的译文）：记下来，接着翻后面的，不整段停。限流、断网这些照旧停下
+          if (!e || !e.invalidTranslation) throw e;
+          r = { items: [] };
+        }
+        const by = new Map((r.items || []).map(it => [String(it.id).replace(/[<>]/g, ''), it]));
+        const hit = [];
+        batch.forEach(({g}, j) => { if (by.get('s' + j)?.zh?.trim()) tried.delete(keyOf(g)); else { tried.add(keyOf(g)); bad++; } });
+        const saved = await DB.patch('sessions', id, cur => {
+          hit.length = 0;
+          if (recording(id)) { liveNow = true; return false; }
+          batch.forEach(({g, i:k}, j) => {
+            const it = by.get('s' + j);
+            if (!it?.zh?.trim()) return;
+            // 先按原来的位置核对；这期间用录音补转过（句子数变了）就按 id 找回这一句
+            let actual = cur.segments?.[k];
+            if (!same(actual, g)) actual = g.id ? (cur.segments || []).find(x => same(x, g)) : null;
+            if (!actual || !pending(actual)) return;
+            Object.assign(actual, { zh: it.zh.trim(), by: r.provider, important: actual.important || !!it.important, status: 'done' });
+            hit.push(actual);
+          });
+          return hit.length > 0;
+        });
+        if (!saved) { gone = true; break; }   // 录音已经被删掉了，不写回去
+        if (liveNow) break;                   // 这段录音又接着录了：停下，等下课再翻
+        run.done += hit.length;
+        if (job) job.len(Math.min(todo.length, i + batch.length)).sub(`已翻 ${run.done} / ${todo.length} 句`);
+        call(run, 'batch', hit);
+        if (i + 6 < todo.length && !run.stop) {
+          await new Promise(r => { const tm = setTimeout(r, Settings.load().translateGap || 6000); run.wake = () => { clearTimeout(tm); r(); }; });
+          run.wake = null;
+        }
+      }
+      finished = !run.stop && !gone && !liveNow;
+    } catch (e) { err = e; }
+    finally {
+      if (job) {
+        // 中途停下的不拿来校准「预计要多久」
+        if (!finished) { const j = job.get && job.get(); if (j) j.baseLen = 0; }
+        job.done();
+      }
+      runs.delete(id);
+      const left = run.total - run.done;
+      if (err) toast(`翻译停下来了：${String(err.message || err).replace(/[。.\s]+$/, '')}。${run.done ? `已经翻好的 ${run.done} 句都留着，` : ''}稍后再点一次，从没翻的地方接着翻。`, 9000);
+      else if (gone) { /* 录音没了，不用提示 */ }
+      else if (liveNow) toast(`这段录音正在接着录，翻译先停下了${run.done ? `（已经翻好的 ${run.done} 句都留着）` : ''}。下课停止录音后，再点一次「翻译成中文」接着翻。`, 9000);
+      else if (run.stop) { if (!run.quiet) toast(run.done ? `已停止，翻好的 ${run.done} 句都留着。想继续再点一次「翻译成中文」。` : '已停止翻译'); }
+      else if (run.total && bad > 0) toast(`${run.done ? `翻好了 ${run.done} 句。` : ''}还有 ${Math.max(bad, left)} 句的译文和原文对不上（多半是数字不一致），没有采用，这几句先只留英文。过一会儿再点一次试试（换到另一家翻译服务常常就过了）。`, 10000);
+      else if (run.total && left > 0) toast(`翻好了 ${run.done} 句，还有 ${left} 句这次没翻出来。再点一次接着翻。`, 7000);
+      else if (run.total) toast(`翻好了 ${run.done} 句`);
+      call(run, 'end');
+    }
+  }
+  return {
+    pending, count, label, mins, isChinese,
+    running: id => runs.get(id) || null,
+    // 停下并等这一批收尾（接着录之前用：不等它停稳，录音那边一存就把刚翻的冲掉了）。quiet：不弹「已停止」
+    async halt(id, quiet) {
+      const run = runs.get(id); if (!run) return false;
+      run.stop = true; if (quiet) run.quiet = true; run.wake && run.wake();
+      try { await run.promise; } catch (e) {}
+      return true;
+    },
+    // ui = { batch(刚翻好的句子), end() }：回看页用来原地更新；页面重画后再 start 一次会换成新页面的
+    start(id, ui, seed) {
+      let run = runs.get(id);
+      if (run) { run.ui = ui; return run; }
+      run = { stop: false, done: 0, total: 0, ui, wake: null, at: Date.now(), promise: null };
+      runs.set(id, run);
+      run.promise = work(id, run, seed);
+      return run;
+    },
+    watch(id, ui) { const run = runs.get(id); if (run) run.ui = ui; return run || null; },
+    stop(id) { const run = runs.get(id); if (run) { run.stop = true; run.wake && run.wake(); } },
+  };
+})();
+
 /* ---------- 录音回看 ---------- */
+let sessionBriefOff = null;   // 回看页监听「速览生成好了」的事件，离开这页 / 重画时解绑
+const gapCtls = new Map();    // 录音 id → AbortController：正在用录音补转的那一轮，点「停止」用（页面重画后还找得到）
+let sessionSeek = null;       // { id, fn }：问 AI 抽屉里点时间要跳到「现在画着的这一页」。抽屉开着时页面可能重画过（补转、改归属），不能攥着旧页面的元素
 async function renderSession(id) {
   if (location.hash.slice(1) !== 'session-' + id) return; // 已经离开这页了
   const s = await DB.get('sessions', id);
   if (!s) { Nav.replace('home'); return; }
   const course = s.courseId ? await DB.get('courses', s.courseId) : null;
+  // hasAudio 跟着录音记录云同步，声音本身不同步：从别的设备同步来的录音，本机其实没有声音，补转做不了
+  let audioHere = !!s.hasAudio;
+  if (s.hasAudio) { try { audioHere = (await DB.count('audio', 'sessionId', id)) > 0; } catch (e) {} }
   if (location.hash.slice(1) !== 'session-' + id) return;
   SessionPlayer.close();
+  if (sessionBriefOff) sessionBriefOff();
   DeskHome.opened('录音',id);
   s.segments = s.segments || []; s.highlights = s.highlights || [];
-  const failed = s.segments.filter(g => g.status !== 'done').length;
   const view_ = Settings.load().captionView;
+  const hasBrief = typeof Brief !== 'undefined', canRefill = typeof Retranscribe !== 'undefined';
+  const briefOk = () => { try { return hasBrief && !!Brief.usable(s); } catch (e) { return false; } };
+  const hasChapters = () => !!(s.brief && Array.isArray(s.brief.chapters) && s.brief.chapters.length);
+  const hasTerms = () => !!(s.brief && Array.isArray(s.brief.terms) && s.brief.terms.length);
+  // 断网空档：重听过、确实没人说话的（fixTried）不再算进「还没补」的
+  const gapSecs = g => { try { if (canRefill) return Number(Retranscribe.secsOf(g)) || 60; } catch (e) {} return Number(g.gapSecs) || 60; };
+  const gapsLeft = s.segments.filter(g => g.gap && !g.fixTried);
+  const gapTotal = gapsLeft.reduce((n, g) => n + gapSecs(g), 0);
+  const gapSpan = gapTotal >= 90 ? Math.round(gapTotal / 60) + ' 分钟' : Math.round(gapTotal) + ' 秒';
   view.innerHTML = `
     <div>
       ${Nav.crumb(course ? 'course-' + course.id + '~sessions' : 'home', course ? course.name : '课程主页')}
       <div class="head" style="margin-top:6px">
         <div class="grow"><h1 id="s-title">${esc(s.title)}</h1><div class="meta">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${s.segments.length} 句${s.highlights.length ? ' · ' + s.highlights.length + ' 个标记' : ''}</div></div>
         <div class="row session-actions">
-          ${course ? `<button class="btn primary" id="s-enhance" title="把这段录音和手写内容一起整理进笔记">${ICON.spark}优化笔记</button>
-            <button class="btn" id="s-gen">整理成新笔记</button>` : ''}
-          ${failed ? `<button class="btn small" id="s-fix">补翻 ${failed} 句</button>` : ''}
-          <details class="more" id="s-more"><summary class="btn" aria-label="更多录音操作">更多</summary>
+          <button class="btn primary" id="s-ask">💬 问这段录音</button>
+          ${course ? `<button class="btn" id="s-enhance" title="把这段录音和手写内容一起整理进笔记">${ICON.spark}优化笔记</button>` : ''}
+          <button class="btn small" id="s-fix" hidden>翻译成中文</button>
+          <details class="more" id="s-more"><summary class="btn" aria-label="更多录音操作">更多 ▾</summary>
             <div class="more-menu">
-              ${course ? '<button id="s-merge">并入已有笔记</button>' : ''}
+              ${course ? '<button id="s-gen">整理成新笔记</button><button id="s-merge">并入已有笔记</button>' : ''}
               <button id="s-rename">重命名录音</button>
               <button id="s-copy">复制全文</button>
               ${s.hasAudio ? '<button id="s-audio">下载录音</button>' : ''}
@@ -2803,7 +2952,8 @@ async function renderSession(id) {
       </div>
     </div>
     ${!course ? '<div class="banner"><div class="grow">这段录音没有归到课程里。要整理成笔记，先把它放进一门课。</div><select id="s-move" style="width:auto"><option value="">选择课程</option>' + State.courses.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('') + '</select></div>' : ''}
-    ${(s.segments || []).length >= 12 ? `<div class="topics noprint">${(s.topics || []).length
+    <div id="s-brief-host"></div>
+    ${!s.brief && (s.segments || []).length >= 12 && ((s.topics || []).length || !briefOk()) ? `<div class="topics noprint" id="s-topicbar">${(s.topics || []).length
       ? s.topics.map((t, i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('')
       : `<button class="btn small" id="s-topics" title="按老师换话题的位置切段，每段一个标题">${ICON.spark}按话题分段</button>`}</div>` : ''}
     ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
@@ -2811,7 +2961,8 @@ async function renderSession(id) {
       <div class="row" style="justify-content:space-between"><b>${ICON.star}标记重点 · ${s.highlights.length}</b><span class="hint">只回看你按过标记的时间点，不用从头听</span></div>
       <div class="mark-list">${s.highlights.map((h, i) => `<div class="mark-item"><button class="mark-time" data-hl="${i}" title="跳到这一句">${fmtTime(h.t)}</button><span class="grow mark-near">${esc((h.near || '').slice(0, 90) || '（这里没识别到文字）')}</span><button class="btn small ghost" data-hl-play="${i}">听 30 秒</button></div>`).join('')}</div>
     </div>` : ''}
-    ${Object.keys(s.glossary || {}).length ? `<div class="card pad"><div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:8px">本节课术语</div><div class="chips">${Object.entries(s.glossary).map(([en, zh]) => `<button class="chip" data-q="${esc(en)}">${esc(en)} <span>${esc(zh)}</span></button>`).join('')}</div></div>` : ''}
+    ${Object.keys(s.glossary || {}).length && !hasTerms() ? `<div class="card pad" id="s-gloss"><div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:8px">本节课术语</div><div class="chips">${Object.entries(s.glossary).map(([en, zh]) => `<button class="chip" data-q="${esc(en)}">${esc(en)} <span>${esc(zh)}</span></button>`).join('')}</div></div>` : ''}
+    <div class="noprint" data-job-slot="tr:${id}"></div>
     <div class="session-filter noprint">
       <div class="transcript-search">
         <input type="search" id="s-search" aria-label="搜索转写内容" placeholder="搜索这节课的中英文转写">
@@ -2822,9 +2973,14 @@ async function renderSession(id) {
       <select id="s-view" aria-label="转写显示语言" style="width:auto;min-height:40px"><option value="both">中英</option><option value="zh">只看中文</option><option value="en">只看英文</option></select>
       <button class="btn small" id="s-editmode">修改转写</button>
     </div>
+    ${!gapsLeft.length ? '' : s.hasAudio && !audioHere
+      ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
+      : s.hasAudio
+      ? (canRefill ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。录音还在本机，可以让 AI 重新听一遍补上。</div><button class="btn small primary" id="s-gapall">${gapsLeft.length > 1 ? '全部补上' : '补上这段'}</button></div>` : '')
+      : `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节没保存录音，补不了；想以后能补，去<a href="#settings~ai">设置</a>打开「同时保存录音」。</div></div>`}
     <div class="card seg-list"><div class="captions" id="s-caps" style="max-height:none">${s.segments.map((g, i) => {
       const gap = i > 0 && g.t - s.segments[i - 1].t > 25;
-      return `${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}" data-i="${i}">${capHTML(g)}</div>`;
+      return `${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}${g.gap ? ' gap' : ''}" data-i="${i}">${capHTML(g)}</div>`;
     }).join('') || '<div class="empty" style="margin:16px">这段录音没有识别到内容</div>'}</div></div>
     ${s.hasAudio ? `<div class="player noprint" id="player" hidden>
       <button class="btn small ghost" id="p-back" aria-label="后退 5 秒">↺ 5</button>
@@ -2852,6 +3008,8 @@ async function renderSession(id) {
       const host = tp.parentElement;
       host.innerHTML = topics.map((t,i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('');
       $$('[data-topic]',host).forEach(b => b.onclick = () => jumpTo(topics[b.dataset.topic].t));
+      if (!(s.topics || []).length) s.topics = topics;
+      paintChapters();
       toast('分好段了');
     } catch (e) { tp.disabled = false; toast(e.message,6000); }
   };
@@ -2883,7 +3041,6 @@ async function renderSession(id) {
     });
   };
 
-  $$('[data-retry]').forEach(b => b.onclick = () => { const fixBtn = $('#s-fix'); fixBtn && fixBtn.click(); });
   $$('[data-cf]').forEach(row => {
     const c = s.confused[Number(row.dataset.cf)];
     $('[data-cf-go]', row).onclick = () => { let k = 0; s.segments.forEach((g, i) => { if (g.t <= c.t - 8) k = i; }); const el = $(`.cap[data-i="${k}"]`); if (el) { el.scrollIntoView({ block: 'center' }); el.click(); el.classList.add('flash-hit'); setTimeout(() => el.classList.remove('flash-hit'), 1600); if (!s.hasAudio) toast('跳到了 ' + fmtTime(c.t) + '（这节没有保存录音，只能看文字）'); } };
@@ -2958,10 +3115,13 @@ async function renderSession(id) {
     if (e.isComposing || e.key !== 'Enter') return;
     e.preventDefault(); focusHit(cursor + (e.shiftKey ? -1 : 1));
   };
-  $$('.chip[data-q]').forEach(c => c.onclick = () => { search.value = c.dataset.q; search.dispatchEvent(new Event('input')); });
+  const fillSearch = q => { search.value = q; search.dispatchEvent(new Event('input')); };
+  $$('.chip[data-q]').forEach(c => { if (!c.closest('#s-brief-host')) c.onclick = () => fillSearch(c.dataset.q); });   // 速览卡片里的术语走卡片自己的事件委托
 
   // 只写用户改动过的句子。编辑过程中若其他设备改了同一句，保留输入供核对。
-  let editing = false;
+  let editing = false, savingEdit = false, gapBusy = 0;
+  // 正在保存修改 / 正在翻译 / 正在用录音补转时，先不让改转写（句子正在变，改了也对不上）
+  const lockEdit = () => { edit.disabled = savingEdit || gapBusy > 0 || !!SessionTr.running(id); };
   const sameSegment = (a,b) => a && a.id === b.id && a.t === b.t && a.en === b.en;
   function setEditing(on) {
     editing = on;
@@ -2986,7 +3146,7 @@ async function renderSession(id) {
       if (Object.keys(patch).length) changes.push({i, g, patch});
     });
     if (!changes.length) { setEditing(false); return; }
-    edit.disabled = true;
+    savingEdit = true; lockEdit();
     try {
       const saved = await DB.patch('sessions',id,cur => {
         for (const {i,g,patch} of changes) {
@@ -3000,7 +3160,7 @@ async function renderSession(id) {
       setEditing(false); text = null;
       if (caps.isConnected) { doSearch(); toast('转写已保存'); }
     } catch (e) { toast('未能保存。' + e.message,7000); }
-    finally { edit.disabled = false; }
+    finally { savingEdit = false; lockEdit(); }
   };
 
   // 录音回放：点句子跳到那里，播放时高亮当前句（借鉴 Otter）
@@ -3019,46 +3179,311 @@ async function renderSession(id) {
   });
   $('#s-copy').onclick = async () => { try { await navigator.clipboard.writeText(sessionTranscript(s)); toast('已复制'); } catch (e) { toast('复制失败'); } };
   const au = $('#s-audio'); if (au) au.onclick = async () => { const w = await sessionWav(s.id); if (!w) { toast('没有保存录音'); return; } download(w, s.title.replace(/[\\/:*?"<>|]/g, '_') + '.wav'); };
-  const fx = $('#s-fix'); if (fx) fx.onclick = async () => {
-    if (fx.disabled) return;
-    fx.disabled = edit.disabled = true; fx.textContent = '补翻中…';
-    const todo = s.segments.map((g,i) => ({g,i})).filter(x => x.g.status !== 'done');
-    const blockDeepSeek = Settings.load().blockClassDeepSeek === true;
-    try {
-      for (let i = 0; i < todo.length; i += 6) {
-        const batch = todo.slice(i, i + 6);
-        const r = await AI.translateBatch({ classroom:true, blockDeepSeek, items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: s.glossary || {}, courseName: course?.name, vocab: [] });
-        const by = new Map((r.items || []).map(it => [String(it.id).replace(/[<>]/g, ''), it]));
-        const saved = await DB.patch('sessions', id, cur => {
-          let changed = false;
-          batch.forEach(({g,i:k}, j) => {
-            const it = by.get('s' + j), actual = cur.segments?.[k];
-            if (!it?.zh?.trim() || !sameSegment(actual,g) || actual.status === 'done') return;
-            Object.assign(actual,{zh:it.zh.trim(), by:r.provider, important:actual.important || !!it.important, status:'done'});
-            changed = true;
-          });
-          return changed;
-        });
-        if (!saved) return;
-        for (const {g,i:k} of batch) {
-          const actual = saved.segments?.[k];
-          if (!sameSegment(actual,g) || actual.status !== 'done') continue;
-          Object.assign(g,actual);
-          if (caps.isConnected) rows[k].innerHTML = capHTML(g);
-        }
-        text = null;
-        if (i+6 < todo.length) await new Promise(r => setTimeout(r,Settings.load().translateGap || 6000));
+  /* ----- 补中文翻译：只录英文的课、上课时翻译失败的句子（真正干活的是上面的 SessionTr） ----- */
+  const fx = $('#s-fix');
+  const recordingNow = !!(State.live && State.live.record && State.live.record.id === id);   // 这段还在录：停了再翻，免得和实时翻译抢着写
+  function paintFix() {
+    const run = SessionTr.running(id);
+    if (run) { fx.hidden = false; fx.disabled = run.stop; fx.textContent = run.stop ? '正在停…' : '停止翻译'; }
+    else { const lb = recordingNow ? '' : SessionTr.label(s.segments); fx.hidden = !lb; fx.disabled = editing; if (lb) fx.textContent = lb; }
+    lockEdit();
+  }
+  const trUi = {
+    batch(list) {   // 翻好一批：原地换成中英对照，不重画整页
+      if (!caps.isConnected) return;
+      for (const a of list) {
+        const k = s.segments.findIndex(g => g.id === a.id && g.t === a.t && g.en === a.en);
+        if (k < 0 || !rows[k]) continue;
+        Object.assign(s.segments[k], a);
+        rows[k].innerHTML = capHTML(s.segments[k]);
       }
-    } catch (e) { toast(e.message,5000); }
-    finally {
-      fx.disabled = edit.disabled = false;
-      const left = s.segments.filter(g => g.status !== 'done').length;
-      fx.hidden = !left; fx.textContent = '补翻 ' + left + ' 句';
-      if (caps.isConnected && search.value) doSearch();
-    }
+      text = null;
+    },
+    end() {
+      if (!caps.isConnected) return;
+      paintFix();
+      if (search.value) doSearch();
+    },
   };
+  SessionTr.watch(id, trUi);   // 离开过这页、回来时还在翻：接着显示进行中
+  paintFix();
+  fx.onclick = () => {
+    if (fx.disabled) return;
+    const going = SessionTr.running(id);
+    if (going) {
+      if (Date.now() - (going.at || 0) < 800) return;   // 刚点开始就又点了一下（连点 / 双击）：不当成「停止」
+      SessionTr.stop(id); paintFix(); return;            // 进行中再点 = 停（这一批翻完就停）
+    }
+    const n = SessionTr.count(s.segments);
+    if (!n || editing) return;
+    if (navigator.onLine === false) { toast('现在没联网，翻译要联网。连上网后再点一次。', 5000); return; }
+    const go = () => { SessionTr.start(id, trUi, { rec: s, course }); paintFix(); };
+    if (n <= 30) { go(); return; }
+    const st = Settings.load(), ds = st.translateProvider === 'deepseek';
+    // 免费的被限流时，默认设置下会自动改用付费的 DeepSeek：这里如实说，不能只写「免费」
+    let paidBackup = false;
+    try { paidBackup = !ds && st.blockClassDeepSeek !== true && (st.poolFallback || 'deepseek') === 'deepseek' && AI.poolStatus().some(x => x.id === 'deepseek' && x.hasKey && !x.off); } catch (e) {}
+    const who = ds ? '用的是你在设置里选的 DeepSeek（和上课时一样，会花一点钱）'
+      : paidBackup ? '先用免费的翻译服务（和上课时一样）；免费额度不够用时会自动改用 DeepSeek（要花一点钱，不想花钱可以先去<a href="#settings~ai" data-close>设置</a>打开「课堂翻译不用 DeepSeek」）'
+      : '用的是免费的翻译服务（和上课时一样）';
+    modal(`<h2>把这节课翻译成中文</h2>
+      <p>一共 ${n} 句要翻，${who}，大约要 ${SessionTr.mins(n)} 分钟。</p>
+      <p class="hint">翻好一句显示一句，不用守着：进度显示在转写上方，离开这页后在左下角。想停随时点「停止翻译」，已经翻好的都留着，下次从没翻的地方接着翻。</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn" data-close>先不翻</button><button class="btn primary" id="tr-go">开始翻译</button></div>`, (box, close) => {
+      $('#tr-go', box).onclick = () => { close(); if (caps.isConnected && !editing && !SessionTr.running(id)) go(); };
+    });
+  };
+  // 「翻译失败 · 重试」：翻好后那一行会重画，所以用事件委托
+  caps.addEventListener('click', e => { if (e.target.closest('[data-retry]') && !fx.hidden && !SessionTr.running(id)) fx.click(); });
   confirmClick($('#s-del'), '确认删除', async () => { if (await deleteSession(s.id)) Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
   const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; if (await DB.patch('sessions', id, cur => { cur.courseId = mv.value; })) { toast('已放进课程'); renderSession(id); } };
+
+  /* ----- 2.8.0：时间点跳转、章节小标题、课后速览、问这段录音、用录音补转 ----- */
+  const onPage = () => location.hash.slice(1) === 'session-' + id && caps.isConnected;
+  // 跳到某个时间：文字一定跳；有录音就从那里播
+  const seekTo = t => {
+    t = Number(t); if (!Number.isFinite(t)) return;
+    jumpTo(t);
+    if (s.hasAudio) SessionPlayer.seek(t);
+    else toast('这节没保存录音，已经跳到对应文字');
+  };
+  // 章节小标题：插在每章第一句前面。不是 .cap，不影响 rows 的下标；速览后来才生成 / 更新时再调一次即可
+  function paintChapters() {
+    $$('.chapter-head', caps).forEach(el => el.remove());
+    const list = hasChapters() ? s.brief.chapters : Array.isArray(s.topics) ? s.topics : [];
+    let last = -1;
+    list.forEach((c, i) => {
+      const t = Number(c && c.t);
+      if (!c || !c.title || !Number.isFinite(t)) return;
+      let k = -1;
+      for (let j = last + 1; j < s.segments.length; j++) if (s.segments[j].t >= t) { k = j; break; }
+      if (k < 0 || !rows[k]) return;
+      last = k;
+      const head = document.createElement('div');
+      head.className = 'chapter-head'; head.dataset.ch = String(i);
+      head.innerHTML = `<b>${esc(c.title)}</b><span>${fmtTime(t)}</span>`;
+      rows[k].before(head);
+    });
+  }
+  paintChapters();
+
+  // 问这段录音
+  let askDrawer = null;
+  async function openAsk(ask) {
+    if (typeof chatDrawer !== 'function') { toast('问 AI 还没准备好，刷新一下页面再试'); return; }
+    let note = null;
+    try {
+      if (s.courseId) note = (await DB.byIndex('notes', 'courseId', s.courseId)).filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+    } catch (e) {}
+    if (!onPage()) return;
+    const opts = {
+      session: s, course, note,
+      scope: (s.brief ? '这段录音的速览和全部转写' : '这段录音的全部转写') + (note ? ` + 关联笔记「${note.title}」和它的课件` : ''),
+      onSeek: t => { if (sessionSeek && sessionSeek.id === id) sessionSeek.fn(t); },
+    };
+    if (ask) opts.ask = ask;
+    askBack(false);
+    try { askDrawer = chatDrawer(opts) || null; } catch (e) { toast('问 AI 没打开：' + (e.message || e) + '。刷新一下页面再试', 6000); }
+  }
+  // 窄屏点了回答里的时间，抽屉会自动收起：留一个「回到问答」的小按钮，不用滚回页面最上面再点一次
+  const askBack = show => {
+    let b = $('#s-askback');
+    if (!show) { if (b) b.remove(); return; }
+    if (b || !caps.isConnected) return;
+    b = document.createElement('button');
+    b.type = 'button'; b.id = 's-askback'; b.className = 'btn small primary ask-back noprint'; b.textContent = '💬 回到问答';
+    b.onclick = () => { b.remove(); openAsk(); };
+    caps.closest('.seg-list').after(b);
+  };
+  sessionSeek = { id, fn: t => {
+    if (!onPage()) return;
+    seekTo(t);
+    if (innerWidth < 1100 && $('#drawer') && !$('#drawer').hidden) {   // 窄屏抽屉盖着正文：收起来才看得到跳到的那一句
+      $('#dr-x')?.click();
+      askBack(true);
+    }
+  } };
+  $('#s-ask').onclick = () => { askBack(false); openAsk(); };
+
+  // 课后速览卡片
+  const briefHost = $('#s-brief-host');
+  let briefErr = '', briefRun = null;
+  function paintBrief(busy) {
+    if (!hasBrief) return;
+    let html = '';
+    try { html = Brief.html(s, { busy: busy == null ? !!Brief.running(id) : busy, error: briefErr }) || ''; } catch (e) { html = ''; }
+    briefHost.innerHTML = html;
+    const fold = $('#bf-fold', briefHost), card = $('#s-brief', briefHost);
+    if (fold && card) {
+      let folded = false;
+      try { folded = localStorage.getItem('tingkeben.briefFold') === '1'; } catch (e) {}
+      card.classList.toggle('folded', folded);
+      fold.setAttribute('aria-expanded', String(!folded));
+      fold.textContent = folded ? '展开' : '收起';
+    }
+    try { if (html && typeof Jobs !== 'undefined') Jobs.paint(); } catch (e) {}
+  }
+  // 速览好了 / 更新了：只重画卡片和章节小标题，不整页重画（不打断播放和搜索）
+  function briefChanged(busy) {
+    paintBrief(busy);
+    paintChapters();
+    if (s.brief) $('#s-topicbar')?.remove();
+    if (hasTerms()) $('#s-gloss')?.remove();
+  }
+  function startBrief() {
+    if (!hasBrief) return;
+    briefErr = '';
+    let p = null;
+    try { p = Brief.generate(s, course); } catch (e) { briefErr = e.message || String(e); }
+    briefRun = p;
+    paintBrief(p ? true : false);
+    // 正常情况下结果走 tkb-brief 事件；这里再兜一次底，免得卡在「正在整理」
+    if (p && p.then) p.then(
+      b => { if (onPage() && briefRun === p) { if (b && typeof b === 'object') s.brief = b; briefChanged(false); } },
+      e => { if (onPage() && briefRun === p) { briefErr = briefErr || (e && e.message) || String(e); paintBrief(false); } });
+  }
+  // 「老师交代的事」复制成纯文字（带课程名和录音日期），方便贴进日历 / 备忘录
+  async function copyTodos() {
+    let txt = '';
+    try { txt = Brief.todosText(s, course); } catch (e) {}
+    if (!txt) return;
+    try { await navigator.clipboard.writeText(txt); toast('已复制，可以贴进日历或备忘录'); }
+    catch (e) { toast('复制失败，长按文字手动复制'); }
+  }
+  // 速览里的术语记进这门课的「专业词」：只加还没有的，原来填的一个不动
+  async function saveTerms(btn) {
+    if (!course || btn.disabled) return;
+    let added = [], full = false;
+    btn.disabled = true;
+    try {
+      const saved = await DB.patch('courses', course.id, cur => {
+        const have = Array.isArray(cur.glossary) ? cur.glossary : [];
+        added = Brief.newTerms(s, cur);   // 以库里最新的为准：别处刚加过的不重复加
+        if (!added.length) return false;
+        if (have.length + added.length > 200) { full = true; added = []; return false; }
+        cur.glossary = have.concat(added);
+      });
+      if (!saved) { toast('这门课已经被删除了'); return; }
+      if (full) { toast('这门课的专业词已经很多了（上限 200 个）。先去课程设置里删掉一些不用的，再来记。', 7000); return; }
+      if (!added.length) { toast('这些术语已经都在这门课的专业词里了'); return; }
+      course.glossary = saved.glossary;
+      try { await loadCourses(); } catch (e) {}
+      toast(`加了 ${added.length} 个英文词到「${course.name}」的专业词。下次上这门课时，转写和翻译会参考它们；在课程设置的「专业词」里可以改。`, 7000);
+    } catch (e) { toast('没记成：' + (e.message || e) + '。再点一次试试', 6000); }
+    finally { if (btn.isConnected) btn.disabled = false; }
+  }
+  const onBrief = e => {
+    if (!onPage()) { if (location.hash.slice(1) !== 'session-' + id || !caps.isConnected) offBrief(); return; }
+    const d = e.detail || {};
+    if (d.id !== id) return;
+    if (d.brief) { s.brief = d.brief; briefErr = ''; if (hasChapters()) s.topics = s.brief.chapters.map(({ t, title }) => ({ t, title })); briefChanged(false); }
+    else if (d.error) {
+      briefErr = String(d.error); paintBrief(false);
+      // 卡片可能被收起或滚出屏幕了：再弹一句，免得点了以后像没反应。自己点「停止」的不用弹
+      if (!d.aborted) toast(s.brief ? `速览没更新成：${briefErr.replace(/[。.\s]+$/, '')}。旧的还在，可以再点一次。` : `速览没整理成：${briefErr.replace(/[。.\s]+$/, '')}。可以再点一次「整理速览」。`, 7000);
+    }
+  };
+  const onLeave = () => { if (location.hash.slice(1) !== 'session-' + id) offBrief(); };
+  function offBrief() {
+    document.removeEventListener('tkb-brief', onBrief);
+    window.removeEventListener('hashchange', onLeave);
+    if (sessionBriefOff === offBrief) sessionBriefOff = null;
+  }
+  if (hasBrief) {
+    document.addEventListener('tkb-brief', onBrief);
+    window.addEventListener('hashchange', onLeave);
+    sessionBriefOff = offBrief;
+    briefHost.addEventListener('click', e => {
+      const hit = sel => e.target.closest(sel);
+      const tref = hit('.tref[data-t]'), term = hit('.chip[data-q]'), q = hit('[data-ask]');
+      if (tref) seekTo(tref.dataset.t);
+      else if (term) fillSearch(term.dataset.q);
+      else if (q) openAsk(q.dataset.ask);
+      else if (hit('#bf-go, #bf-redo, #bf-update')) { if (!Brief.running(id)) startBrief(); }
+      else if (hit('#bf-stop')) { const b = hit('#bf-stop'); b.disabled = true; b.textContent = '正在停…'; try { Brief.stop(id); } catch (err) {} }
+      else if (hit('#bf-copy-todos')) copyTodos();
+      else if (hit('#bf-terms-save')) saveTerms(hit('#bf-terms-save'));
+      else if (hit('#bf-fold')) {
+        const card = $('#s-brief', briefHost), folded = !card.classList.contains('folded');
+        try { localStorage.setItem('tingkeben.briefFold', folded ? '1' : '0'); } catch (err) {}
+        paintBrief();
+      }
+    });
+    let wanted = false, auto = false, running = false;
+    try { wanted = !!Brief.wanted(id); running = !!Brief.running(id); auto = wanted && !running && !recordingNow && !!Brief.auto(s); } catch (e) {}
+    if (auto) startBrief(); else paintBrief(running);
+  }
+
+  // 断网空档：用本机存着的录音让 AI 重听一遍补上（按钮只在回看页加，capHTML 不动）
+  const gapBtns = () => $$('[data-gapfix]', caps);
+  const gapIdle = g => g.fixTried ? '再听一次' : '用录音补上这段';
+  // 正在重听的那一处：按钮变成能点的「停止」（请求挂住时不至于只能刷新页面）
+  const gapStopBtn = b => { b.disabled = false; b.dataset.gapstop = '1'; b.textContent = '正在重听… 点这里停止'; };
+  if (canRefill && s.hasAudio && audioHere && !recordingNow) {
+    rows.forEach((row, i) => {
+      const g = s.segments[i];
+      if (!g.gap || !g.id) return;
+      let busy = false; try { busy = !!Retranscribe.running(g.id); } catch (e) {}
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn small noprint'; b.dataset.gapfix = g.id;
+      b.textContent = gapIdle(g);
+      if (busy) { gapBusy++; b.dataset.busy = '1'; }   // 上次进这页时开始的补转还在跑：跑完那边会重画这页
+      (row.lastElementChild || row).append(b);
+    });
+    if (gapBusy) { gapBtns().forEach(b => { if (b.dataset.busy && gapCtls.has(id)) gapStopBtn(b); else { b.disabled = true; if (b.dataset.busy) b.textContent = '正在重听…'; } }); const all = $('#s-gapall'); if (all) all.disabled = true; lockEdit(); }
+  } else $('#s-gapall')?.remove();
+  async function fixGaps(ids) {
+    if (!canRefill || gapBusy) return;
+    if (editing) { toast('先点「保存修改」，再来补这段'); return; }
+    if (!Settings.load().geminiKey) { toast('补转要用 Gemini，先去设置里填 key', 5000); return; }
+    if (navigator.onLine === false) { toast('现在没联网，补转要联网。连上网后再点一次。', 5000); return; }
+    let list = [];
+    try { list = Retranscribe.gaps(s).filter(x => ids.includes(x.id)); } catch (e) {}
+    if (!list.length) return;
+    const all = $('#s-gapall'), allText = all ? all.textContent : '';
+    gapBusy = list.length; lockEdit();
+    gapBtns().forEach(b => { b.disabled = true; });
+    if (all) all.disabled = true;
+    let added = 0, ok = 0, goneN = 0, err = null;
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ctl) gapCtls.set(id, ctl);
+    for (let i = 0; i < list.length; i++) {
+      const b = gapBtns().find(x => x.dataset.gapfix === list[i].id);
+      if (b) { if (ctl) gapStopBtn(b); else b.textContent = '正在重听…'; }
+      if (all && list.length > 1) all.textContent = `正在重听 ${i + 1} / ${list.length}…`;
+      try { const r = await Retranscribe.run(s, list[i], ctl ? { signal: ctl.signal } : {}); added += Number(r && r.added) || 0; if (r && r.gone) goneN++; ok++; }
+      catch (e) { err = e; break; }
+      if (b && b.isConnected) { delete b.dataset.gapstop; b.disabled = true; b.textContent = '补好了'; }
+    }
+    if (gapCtls.get(id) === ctl) gapCtls.delete(id);
+    gapBusy = 0;
+    if (err && err.name === 'AbortError') toast(ok ? `已停止。前面补上的 ${added} 句都留着，这一处的转写没有改动。` : '已停止，转写没有改动。', 6000);
+    else if (err) toast((ok ? `补上了 ${added} 句，后面的没补成：` : '没补成：') + (err.message || err), 8000);
+    else toast(added ? `补上了 ${added} 句` : goneN === ok ? '这处空档已经在别处处理过了，这就刷新页面' : '重新听了这段录音，没有听到讲话', 5000);
+    if (location.hash.slice(1) !== 'session-' + id) return;
+    if (ok || !caps.isConnected) {
+      // 转写变了（或者这页中途被重画过）：整页重画一次，尽量留在原来的位置
+      if ($('#s-caps')?.classList.contains('editing')) { toast('补好了。保存完修改后重新打开这页就能看到', 6000); return; }
+      const y = window.scrollY;
+      await renderSession(id);
+      window.scrollTo(0, y);
+      return;
+    }
+    gapBtns().forEach(b => { b.disabled = false; delete b.dataset.gapstop; const g = s.segments.find(x => x.id === b.dataset.gapfix); b.textContent = g ? gapIdle(g) : '用录音补上这段'; });
+    if (all) { all.disabled = false; all.textContent = allText; }
+    lockEdit();
+  }
+  caps.addEventListener('click', e => {
+    const b = e.target.closest('[data-gapfix]'); if (!b || b.disabled) return;
+    if (b.dataset.gapstop) { const c = gapCtls.get(id); if (c) { b.disabled = true; b.textContent = '正在停…'; c.abort(); } return; }
+    fixGaps([b.dataset.gapfix]);
+  });
+  const gapAll = $('#s-gapall'); if (gapAll) gapAll.onclick = () => fixGaps(gapsLeft.map(g => g.id).filter(Boolean));
+
+  // 从别的页面（笔记里问 AI 的回答）点时间跳过来的：跳到那一句
+  let jt = null;
+  try { if (typeof SessionJump !== 'undefined') jt = SessionJump.take(id); } catch (e) {}
+  if (jt != null) { jumpTo(jt); if (s.hasAudio) SessionPlayer.seek(jt); }
 }
 
 /* ---------- 设置 ---------- */
@@ -3119,6 +3544,7 @@ function renderSettings(cat = '') {
         <div class="field" style="margin-top:8px"><label for="s-mic">麦克风</label><div class="row"><select id="s-mic" class="grow"><option value="">系统默认麦克风</option>${s.micId ? `<option value="${esc(s.micId)}" selected>上次选的麦克风</option>` : ''}</select><button class="btn small" id="s-mic-scan">列出麦克风</button></div><span class="hint">Mac 外接了麦克风或者用 AirPods 时可以在这里选</span></div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（用 DeepSeek，一节课约几分钱；关掉后可以在录音页手动点）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
@@ -3219,7 +3645,7 @@ function renderSettings(cat = '') {
     else if (p !== 'granted') toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
   };
   bind('#m-ds', 'deepseekModel', v => v.trim()); bind('#ds-think', 'deepseekThinking');
-  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
+  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-autobrief', 'autoBrief'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
   $('#t-pace').addEventListener('change', () => Settings.save({paceChosen:true}));
   $('#s-mic-scan').onclick = async () => {
     try {
@@ -3485,7 +3911,7 @@ function bindR2() {
 }
 
 /* 用量与费用看板 */
-const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
+const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
 function renderCosts() {
   const box = $('#costs'); if (!box) return;
   const all = AI.Costs.all(); const months = Object.keys(all).sort().reverse();

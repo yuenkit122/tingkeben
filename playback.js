@@ -1,9 +1,16 @@
 /* 课堂回放。只在首次播放或拖动时拼接 WAV，一个页面只持有一份音频。 */
 const SessionPlayer = (() => {
-  let dispose = null;
+  let dispose = null, seekTo = null;
   function close() {
     dispose?.();
-    dispose = null;
+    dispose = null; seekTo = null;
+  }
+  // 从 t 秒开始播（速览、问 AI 回答里的时间点会调）。这一页没有播放器时返回 false，调用方自己决定怎么提示。
+  function seek(t, { duration = 0 } = {}) {
+    t = Number(t);
+    if (!seekTo || !Number.isFinite(t)) return false;
+    seekTo(Math.max(0, t), Number(duration) > 0 ? Number(duration) : 0);
+    return true;
   }
   function bind(s, caps, jumpTo) {
     close();
@@ -113,6 +120,7 @@ const SessionPlayer = (() => {
       stopAt = duration ? start + duration : 0;
       return a.play();
     });
+    seekTo = playAt;
     player.hidden = false;
     setFollow(true);
     speed.textContent = rate + '×';
@@ -139,5 +147,21 @@ const SessionPlayer = (() => {
       if (row) playAt(s.segments[row.dataset.i].t);
     });
   }
-  return { bind, close };
+  return { bind, close, seek };
+})();
+
+/* 从别的页面跳到某段录音的某个时间：先记一下，录音页画好后取走（只用一次，录音对不上就不给）。 */
+const SessionJump = (() => {
+  let want = null;
+  return {
+    set(id, t) {
+      t = Number(t);
+      want = id != null && Number.isFinite(t) && t >= 0 ? { id: String(id), t } : null;
+    },
+    take(id) {
+      if (!want || want.id !== String(id)) return null;
+      const t = want.t; want = null;
+      return t;
+    },
+  };
 })();

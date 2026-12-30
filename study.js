@@ -1955,6 +1955,44 @@ const Chat = (() => {
   function segLine(g, zh) { return `[${fmtTime(g.t)}]${g.important ? '【老师强调】' : ''}${g.starred ? '【学生标记重点】' : ''}${g.confused ? '【学生没听懂】' : ''} ${g.en}${zh && g.zh ? '\n　' + g.zh : ''}`; }
   function segText(segs) { return segs.map(g => segLine(g, true)).join('\n'); }
 
+  /* 追问建议：让 AI 在回答最后另起一行写 <追问>问题一｜问题二</追问>。
+     这几个函数不碰界面：把标签从正文里摘掉（学生任何时候都不该看到尖括号标签），并把里面的问题拆出来。
+     全角尖括号、标签里多打的空格也认；没有用正则 lookbehind（老 iPadOS 不认）。 */
+  const NEXT_FULL = /[<＜]\s*追问\s*[>＞]([\s\S]*?)[<＜]\s*\/\s*追问\s*[>＞]/g, NEXT_OPEN = /[<＜]\s*追问\s*[>＞]/, NEXT_CLOSE = /[<＜]\s*\/\s*追问\s*[>＞]/g;
+  function nextItems(raw) {
+    // 问题是当纯文字显示在小按钮上的：夹带的 HTML 标签、Markdown 的加粗和反引号去掉；行首的「- 」「1.」「2、」这类序号去掉
+    // （「-1 是什么意思」「10.5 怎么来的」这种不是序号，不能误删）
+    return String(raw || '').split(/[｜|\n]/).map(x => x.replace(/<[^>]*>/g, '').replace(/\*\*|__|`/g, '').replace(/^\s*(?:[-*•·]\s+|\d{1,2}\s*[.、)）](?!\d)\s*)/, '').trim()).filter(Boolean);
+  }
+  /* peelNext(回答全文) → { text: 摘掉标签后的正文, next: 追问（最多 3 个，每个不超过 40 字） } */
+  function peelNext(text) {
+    let s = String(text == null ? '' : text), items = [];
+    // 回答太长被掐断时，ai.js 会在末尾追加一段「> ⚠️ 内容太长…」的提醒。正好掐在追问标签里的话，这段提醒会被当成「没写完的最后一个问题」吞掉，
+    // 真正的半句问题反倒留下：先把提醒摘下来，处理完再接回正文末尾
+    let warn = '';
+    const wk = s.lastIndexOf('\n\n> ⚠️ 内容太长');
+    if (wk >= 0) { warn = s.slice(wk); s = s.slice(0, wk); }
+    const cut = !!warn && s.search(NEXT_OPEN) >= 0 && !NEXT_FULL.test(s);   // 掐在标签中间：最后一个问题没写完
+    NEXT_FULL.lastIndex = 0;
+    s = s.replace(NEXT_FULL, (all, inner) => { items = items.concat(nextItems(inner)); return ''; });
+    // 只有开头、没有收尾（写到一半被截断）：从 <追问> 到结尾都不算正文；最后一个问题多半没写完，不要
+    const open = s.search(NEXT_OPEN);
+    if (open >= 0) {
+      const tail = s.slice(open).replace(NEXT_OPEN, ''), part = nextItems(tail);
+      if (part.length && (cut || !/[｜|\n?？]\s*$/.test(tail))) part.pop();
+      items = items.concat(part); s = s.slice(0, open);
+    }
+    s = s.replace(NEXT_CLOSE, '').replace(/[<＜]\s*追\s*问?\s*$/, '').replace(/\s+$/, '');
+    if (warn) s += warn.replace(/\s+$/, '');
+    const next = [];
+    for (const q of items) { if (q.length <= 40 && !next.includes(q) && next.length < 3) next.push(q); }
+    return { text: s, next };
+  }
+  /* 回答还在一个字一个字往外写时用：除了 peelNext 摘的那些，结尾刚冒出来的半个标签（<、<追、<追问）也先藏住 */
+  function hideNext(text) { return peelNext(text).text.replace(/[<＜]\s*$/, '').replace(/\s+$/, ''); }
+  // 这段录音的速览写成文字（brief.js 还没加载、或者这段没有速览 → 空）
+  function briefOf(s) { try { return s && s.brief && typeof Brief !== 'undefined' && Brief.text ? String(Brief.text(s) || '').trim() : ''; } catch (e) { return ''; } }
+
   /* 给 AI 的材料上限（字数）。以前录音一共只给 4 万字，一节长课就超了，前半节课直接被砍掉，
      问「老师开头讲了什么」AI 根本看不到。生成笔记时本来就是整段录音全给，模型放得下，这里也放开。
      万一模型报「太长」，send() 会自动缩到三分之一再问一次。 */
@@ -1964,37 +2002,72 @@ const Chat = (() => {
        放得下 → 全部原样
        放不下 → 先把较早几段的中文翻译行去掉（英文原话都在）
        还放不下 → 才从最早的句子开始省略，并且明说省了多少句、从哪个时间开始才有
-     返回 { text, label }：label 是显示在回答下面的那句「录音 N 段…」，实话实说。 */
-  function fitTranscripts(list, budget) {
+     返回 { text, label }：label 是显示在回答下面的那句「录音 N 段…」，实话实说。
+     opts.briefs（只有问 AI 传；生成笔记不传，行为和以前一样）：放不下时多一步、少丢一点——
+       ① 去掉较早几段的中文 → ② 较早的段有「课后速览」就整段换成速览，并明说 → ③ 还放不下才从最早的句子开始丢，
+       但被丢的范围里带标记的句子（老师强调 / 你标的重点 / 你标的没听懂）留下。 */
+  function fitTranscripts(list, budget, opts) {
+    const useBriefs = !!(opts && opts.briefs);
     const items = list.map(s => ({ s, zh: true, segs: s.segments || [], cut: 0 }));
     const cost = (it, g) => 12 + (g.important ? 6 : 0) + (g.starred ? 8 : 0) + (g.confused ? 7 : 0) + (g.en || '').length + (it.zh && g.zh ? g.zh.length + 2 : 0);
     const size = it => it.segs.reduce((n, g) => n + cost(it, g), 0);
     let total = items.reduce((n, it) => n + size(it), 0);
-    let noZh = 0, dropped = 0;
+    let noZh = 0, dropped = 0, briefed = 0, marksKept = 0;
     for (const it of items) {
       if (total <= budget) break;
       const before = size(it); it.zh = false; const after = size(it);
-      if (after < before) { noZh++; total -= before - after; }
+      if (after < before) { noZh++; it.zhCut = true; total -= before - after; }
     }
-    for (const it of items) {
-      if (total <= budget) break;
-      let k = 0;
-      while (k < it.segs.length && total > budget) { total -= cost(it, it.segs[k]); k++; }
-      it.cut = k; dropped += k; it.segs = it.segs.slice(k);
+    if (useBriefs) {
+      // ② 较早的段（最近一段不换）有速览：整段换成速览
+      for (let i = 0; i < items.length - 1 && total > budget; i++) {
+        const it = items[i], bt = briefOf(it.s), before = size(it);
+        if (!bt || bt.length + 40 >= before) continue;
+        it.brief = bt; it.segs = []; total -= before - (bt.length + 40); briefed++;
+      }
+      // ③ 从最早的句子开始丢；被丢范围里带标记的留下。
+      //    留下的这些加起来最多占上限的四分之一（平时远远用不到）：不然标记特别多的时候，为了留住很早以前的标记句，
+      //    反而要把最近讲的整段丢掉；也保证最后一定不超过模型一次能读的长度
+      const marked = g => !!(g.important || g.starred || g.confused);
+      let room = Math.max(0, Math.floor(budget / 4));
+      for (const it of items) {
+        if (total <= budget) break;
+        if (it.brief) continue;
+        const all = it.segs, keep = []; let k = 0;
+        for (; k < all.length && total > budget; k++) {
+          const g = all[k], c = cost(it, g);
+          if (marked(g) && c <= room) { keep.push(g); room -= c; } else { total -= c; it.cut++; }
+        }
+        it.marks = keep.length; it.from = k < all.length ? all[k].t : null; it.segs = keep.concat(all.slice(k));
+      }
+      for (const it of items) { dropped += it.cut; marksKept += it.marks || 0; }
+      noZh = items.filter(it => it.zhCut && it.segs.length).length;   // 换成了速览、或者一句都没留下的段，就不提「只带了英文」了
+    } else {
+      for (const it of items) {
+        if (total <= budget) break;
+        let k = 0;
+        while (k < it.segs.length && total > budget) { total -= cost(it, it.segs[k]); k++; }
+        it.cut = k; dropped += k; it.segs = it.segs.slice(k);
+      }
     }
-    const kept = items.filter(it => it.segs.length);
+    const kept = items.filter(it => it.segs.length || it.brief);
     const sentences = kept.reduce((n, it) => n + it.segs.length, 0);
     const blocks = items.map((it, i) => {
-      if (!it.segs.length) return '';
+      if (!it.segs.length && !it.brief) return '';
       const head = `### 第 ${i + 1} 段${items.length > 1 && i === items.length - 1 ? '（最近一段）' : ''}${it.s.title ? '：' + it.s.title : ''}`;
-      const gap = it.cut ? `\n……（这一段 ${fmtTime(it.segs[0].t)} 之前的 ${it.cut} 句太长没给你，不要猜那部分讲了什么）` : '';
+      if (it.brief) return head + '\n（这一段太长，只给了速览，没有逐句转写；速览里没写的细节不要猜）\n' + it.brief;
+      const gap = !it.cut ? '' : !useBriefs ? `\n……（这一段 ${fmtTime(it.segs[0].t)} 之前的 ${it.cut} 句太长没给你，不要猜那部分讲了什么）`
+        : `\n……（这一段${it.from == null ? '' : ' ' + fmtTime(it.from) + ' 之前'}有 ${it.cut} 句太长没给你${it.marks ? `，那部分只留了带标记的 ${it.marks} 句` : ''}；没给的部分不要猜讲了什么）`;
       return head + gap + '\n' + it.segs.map(g => segLine(g, it.zh)).join('\n');
     }).filter(Boolean);
     const caveats = [];
-    if (dropped) caveats.push(`太长，最早的 ${dropped} 句没带上`);
-    if (noZh) caveats.push('较早的只带了英文原话');
+    if (briefed) caveats.push(`较早 ${briefed} 段只带了速览`);
+    if (dropped) caveats.push(`太长，最早的 ${dropped} 句没带上` + (marksKept ? `，不过那部分里带标记的 ${marksKept} 句留着` : ''));
+    if (noZh > 0) caveats.push('较早的只带了英文原话');
+    // 开了 briefs 以后，整段没给的不一定是最早那几段（更早的可能换成了速览），所以换个说法；不开时一个字不变
+    const gone = kept.length < items.length ? (useBriefs ? `，其中 ${items.length - kept.length} 段太长没给你` : `，最早的 ${items.length - kept.length} 段太长没给你`) : '';
     return {
-      text: `## 课堂录音转写（共 ${items.length} 段${kept.length < items.length ? `，最早的 ${items.length - kept.length} 段太长没给你` : ''}；按时间从早到晚）\n${blocks.join('\n\n')}`,
+      text: `## 课堂录音转写（共 ${items.length} 段${gone}；按时间从早到晚）\n${blocks.join('\n\n')}`,
       label: `录音 ${kept.length} 段 ${sentences} 句` + (caveats.length ? `（${caveats.join('；')}）` : '（全部）'),
     };
   }
@@ -2004,7 +2077,7 @@ const Chat = (() => {
      顺序是有讲究的：不常变的（笔记、课件、录音）放前面，常变的（正在看的页、最近几句）放最后，
      这样上课时连着问几个问题，前面一大段能命中 DeepSeek 的缓存，又快又便宜。
      scale：材料上限的倍数，模型嫌太长时用 1/3 重来。 */
-  async function buildContext({ note, fileIds, sessions, pageHint, focus, scale = 1 }) {
+  async function buildContext({ note, fileIds, sessions, pageHint, focus, scale = 1, session }) {
     const parts = [], used = [];
     const hasMd = !!(note && String(note.markdown || '').trim());
     if (hasMd) {
@@ -2023,32 +2096,55 @@ const Chat = (() => {
     if (files.length) used.push(`课件 ${files.length} 份` + (cutFiles ? `（${cutFiles} 份太长，只读了前面几页）` : ''));
     // 一份笔记可以录好几段（每节课一段）：按时间顺序全部带上
     const list = (sessions || []).filter(x => x && (x.segments || []).length);
-    if (list.length) { const tr = fitTranscripts(list, Math.floor(CTX.rec * scale)); parts.push(tr.text); used.push(tr.label); }
+    // 问这段录音（session）：转写前面先放这节课的速览，AI 先有个提纲，再去转写里找细节和时间
+    const bt = session ? briefOf(session) : '';
+    if (bt) { parts.push(`## 这节课的速览（AI 整理的提纲，细节以后面的转写为准）\n${bt}`); used.push('这节课的速览'); }
+    if (list.length) { const tr = fitTranscripts(list, Math.max(2000, Math.floor(CTX.rec * scale) - bt.length), { briefs: true }); parts.push(tr.text); used.push(tr.label); }
     if (pageHint) { parts.push(`## 学生正在看的课件页：${pageHint.name} 第${pageHint.page}页\n${pageHint.text || '（这一页没有读到文字）'}`); used.push(`正在看的第 ${pageHint.page} 页`); }
     if (focus) { parts.push(focus.text); used.push(focus.label); }
     return { text: parts.join('\n\n'), used };
   }
 
-  /* host: 放聊天框的元素；opts.getLive() 返回正在录的 LiveSession；opts.getPage() 返回 {fileId,name,page,text} */
-  function mount(host, { note, course, getLive, getPage, getFileIds, getExtra, extraLabel, compact, suggestions, scope: scopeText } = {}) {
-    const store = note || course; // 聊天记录存在笔记里；没有笔记就存在课程里
+  // 加在系统提示词最后（放在材料后面，不影响前面一大段命中缓存）；上课时不加，回答越短越好
+  const NEXT_ASK = '\n\n【追问建议】回答写完以后，另起一行写 <追问>问题一｜问题二｜问题三</追问>：给 2-3 个学生看完这次回答最可能接着问的问题，每个不超过 20 个字，要和这次回答直接相关，用「｜」隔开。没有合适的就不写这一行。正文里不要提这个标签。';
+
+  /* host: 放聊天框的元素；opts.getLive() 返回正在录的 LiveSession；opts.getPage() 返回 {fileId,name,page,text}
+     opts.session：问这段录音——聊天记录存在这段录音上，材料是它的速览 + 全部转写（+ opts.note：挂着这段录音的笔记和它的课件，只当材料）
+     opts.onSeek(t)：回答里的时间被点了；opts.ask：装好后立刻替用户发出这个问题
+     opts.scope：「AI 会读」那一行的说明，纯文字（这里统一转义，调用方不要自己 esc）；
+     opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra() 可以返回字符串，也可以返回 { text, label } */
+  // 问这段录音时加：让 AI 把录音位置写成（录音 12:30），界面才分得清哪些是录音位置、哪些是钟点（周五 17:00 前交）
+  const CITE_TIME = '\n\n【引用录音位置】说到老师在录音里哪儿讲的，把时间写成（录音 12:30）这种样子，时间照抄转写行首的。作业截止、上课钟点这类不是录音位置的时间，照常写，不要加「录音」两个字。';
+  const answering = new Set();   // 正在回答的录音 id：同一段录音的另一个聊天框（抽屉关了又开）这时不能拿库里的旧记录顶掉内存里的，也先不让发新问题
+
+  function mount(host, { note, course, session, onSeek, ask, getLive, getPage, getFileIds, getExtra, extraLabel, compact, suggestions, scope: scopeText } = {}) {
+    const store = session || note || course; // 聊天记录存在录音 / 笔记里；都没有就存在课程里
     store.chat = store.chat || [];
     let busy = null;
+    const quick = suggestions || (session ? [
+      '这节课讲了什么？', '老师强调了哪些重点？', '有没有布置作业或提到考试？',
+      (session.confused || []).length ? { label: '把我标了没听懂的地方再讲一遍', text: '把我在课上标了「没听懂」的地方（转写里带【学生没听懂】的句子和它前后）用中文再讲一遍，每一处写上录音时间。' } : null,
+      { label: '考考我', text: '根据这节课讲的内容出 3 道考试风格的题（选择或计算），答案和解析直接写在每道题下面。' },
+    ].filter(Boolean) : null);
+    const quickBtn = x => {
+      const o = typeof x === 'string' ? { text: x } : (x || {}), text = String(o.text || o.label || ''), lab = String(o.label || text);
+      return text ? `<button data-s="${esc(text)}"${lab !== text ? ` data-l="${esc(lab)}"` : ''}>${esc(lab)}</button>` : '';
+    };
     // 只有能拿到录音（工作台正在录 / 这份笔记录过）才有「老师讲的 N 秒」；只有工作台看得到课件页才有「总结这一页」
     const hasRec = !!getLive || noteSessionIds(note).length > 0;
     host.innerHTML = `
       <div class="chat ${compact ? 'compact' : ''}">
         <div class="chat-log" id="chat-log"></div>
-        <div class="chat-quick" id="chat-quick">${suggestions ? suggestions.map(t => `<button data-s="${esc(t)}">${esc(t)}</button>`).join('') : `
+        <div class="chat-quick" id="chat-quick">${quick ? quick.map(quickBtn).join('') : `
           ${hasRec ? '<button data-q="teacher">🙋 老师刚才问了什么？</button>' : ''}
           <button data-q="hard">解释最难的概念</button>
           ${getPage ? '<button data-q="page">总结这一页</button>' : ''}
           <button data-q="quiz">考考我</button>`}
         </div>
-        ${scopeText ? `<div class="chat-scope hint">AI 会读：${scopeText}</div>` : ''}
+        ${scopeText ? `<div class="chat-scope hint">AI 会读：${esc(scopeText)}</div>` : ''}
         <div class="chat-quote" id="chat-quote" hidden>引用：<span></span><button aria-label="去掉引用">×</button></div>
         <div class="chat-opts">
-          <div class="chat-opt" ${getLive ? '' : 'hidden'} title="上课时用：全部录音照样都读，只是让 AI 重点看老师最近这一小段"><span>重点看最近</span><div class="seg" id="chat-win" role="radiogroup" aria-label="让 AI 重点看老师最近多久讲的内容">${CHAT_WINDOWS.map(([v, l]) => `<button data-w="${v}">${l}</button>`).join('')}</div></div>
+          <div class="chat-opt" ${getLive && !session ? '' : 'hidden'} title="上课时用：全部录音照样都读，只是让 AI 重点看老师最近这一小段"><span>重点看最近</span><div class="seg" id="chat-win" role="radiogroup" aria-label="让 AI 重点看老师最近多久讲的内容">${CHAT_WINDOWS.map(([v, l]) => `<button data-w="${v}">${l}</button>`).join('')}</div></div>
           <div class="chat-opt"><span>资料</span><div class="seg" id="chat-src" role="radiogroup" aria-label="要不要读材料"><button data-s2="all" title="读这门课的笔记、课件和录音再回答">📚 读资料</button><button data-s2="none" title="什么都不读，直接聊天（更快、不占上下文）">💬 直接聊</button></div></div>
           <div class="chat-opt"><span>模式</span><div class="seg" id="chat-mode" role="radiogroup" aria-label="回答模式"><button data-m="fast" title="不思考，直接简短回答，一两秒出字">⚡ 快速</button><button data-m="deep" title="先认真想再回答，慢一些、更准、更详细">🧠 详细思考</button></div></div>
         </div>
@@ -2060,22 +2156,73 @@ const Chat = (() => {
         </div>
       </div>`;
     const log = $('#chat-log', host), input = $('#chat-text', host);
-    const sn = note ? 'notes' : 'courses';
-    // 只存聊天记录这一栏：先读库里最新的那条再写回去。以前直接把手上这份（可能是旧的）整条写回，
-    // 会把这期间在别处改的东西（画板手写、掌握进度、改名）盖掉。
-    const saveChat = async () => {
-      let fresh = null; try { fresh = await DB.get(sn, store.id); } catch (e) {}
-      if (fresh && fresh !== store) { fresh.chat = store.chat; await DB.put(sn, fresh); } else await DB.put(sn, store);
+    const sn = session ? 'sessions' : note ? 'notes' : 'courses';
+    // 只存聊天记录这一栏：在同一个事务里读库里最新的那条、只改 chat 再写回去（DB.patch）。以前直接把手上这份（可能是旧的）整条写回，
+    // 会把这期间在别处改的东西（画板手写、掌握进度、改名、刚生成的速览）盖掉。记录已经被删了就不写。
+    const saveChat = () => DB.patch(sn, store.id, cur => { cur.chat = store.chat; });
+    // 这段录音在别的聊天框里还有回答没写完（抽屉关了又开、页面重画过）
+    let mine = false;   // 「正在回答」是不是这个聊天框自己登记的（回答写完到存好库之间 busy 已经清了，但还算自己的）
+    const elsewhere = () => !!session && !busy && !mine && answering.has(session.id);
+    const inClass = () => !!(getLive && getLive());
+    // 回答里的录音时间变成能点的小按钮。问这段录音：所有时间都认；笔记 / 工作台：只有这份笔记恰好关联一段录音、而且不在上课时才认（关联多段分不清是哪一段）
+    const linkTimes = () => {
+      if (typeof Timeline === 'undefined' || !Timeline.linkify) return;
+      let o = null;
+      if (session) o = { loose: true, max: store.duration || undefined };
+      else if (note && !inClass() && noteSessionIds(note).length === 1) o = { loose: false };
+      if (!o) return;
+      $$('.msg.assistant:not(.busy) > .msg-body', log).forEach(el => { try { Timeline.linkify(el, o); } catch (e) {} });
     };
+    const seekTo = t => {
+      if (session) { if (onSeek) { try { onSeek(t); } catch (e) {} } return; }
+      const ids = note ? noteSessionIds(note) : [];
+      if (ids.length !== 1) return;
+      if (inClass()) { toast('正在录音，先不跳走。下课后再点这个时间回听。'); return; }
+      try { if (typeof SessionJump !== 'undefined' && SessionJump.set) SessionJump.set(ids[0], t); } catch (e) {}
+      location.hash = 'session-' + ids[0];
+    };
+    const noKey = () => { try { return Settings.load().deepseekKey ? '' : '<br>问 AI 要用 DeepSeek，<a href="#settings~ai">先去设置填 key</a>。'; } catch (e) { return ''; } };
     const paint = () => {
       const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;   // 你往上翻着看的时候，新出来的字不把你拽回底部
       const sb = $('#chat-send', host); if (sb) { sb.textContent = busy ? '停止' : '发送'; sb.classList.toggle('primary', !busy); }
-      log.innerHTML = store.chat.length ? store.chat.map(m => `<div class="msg ${m.role}">${m.role === 'user' ? esc(m.content) : md(m.content)}${m.note ? `<div class="hint">${esc(m.note)}</div>` : ''}</div>`).join('')
-        : `<div class="chat-empty"><b>围绕${note ? '这份笔记' : '这门课'}提问</b><br>解释、总结、翻译、出题都行。上课时点「老师刚才问了什么」，只用最近一分钟的录音来回答，又快又省。</div>`;
+      const last = store.chat.length - 1, live = inClass();
+      log.innerHTML = store.chat.length ? store.chat.map((m, i) => {
+        const hint = m.note ? `<div class="hint">${esc(m.note)}</div>` : '';
+        if (m.role !== 'assistant') return `<div class="msg ${m.role}">${esc(m.content)}${hint}</div>`;
+        // 小操作：复制；最后一条回答（出错 / 停掉的也算）多一个「重新回答」。追问建议只跟在最后一条回答下面
+        const tail = !busy && i === last;
+        const acts = (m.err ? '' : '<button type="button" data-act="copy">复制</button>') + (tail && i > 0 && store.chat[i - 1].role === 'user' ? '<button type="button" data-act="redo">重新回答</button>' : '');
+        const next = tail && !live && Array.isArray(m.next) && m.next.length ? `<div class="msg-next">${m.next.slice(0, 3).map(q => `<button type="button" class="chip" data-next="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : '';
+        return `<div class="msg assistant" data-mi="${i}"><div class="msg-body">${md(m.content)}</div>${hint}${acts ? `<div class="msg-acts">${acts}</div>` : ''}</div>${next}`;
+      }).join('')
+        : session ? `<div class="chat-empty"><b>围绕这段录音提问</b><br>回答里的时间可以点，点一下就跳到那一句回听。${noKey()}</div>`
+        : `<div class="chat-empty"><b>围绕${note ? '这份笔记' : '这门课'}提问</b><br>解释、总结、翻译、出题都行。上课时点「老师刚才问了什么」，只用最近一分钟的录音来回答，又快又省。${noKey()}</div>`;
+      linkTimes();
       if (busy) log.insertAdjacentHTML('beforeend', `<div class="msg assistant busy">${busyHTML()}</div>`);
+      else if (elsewhere()) log.insertAdjacentHTML('beforeend', '<div class="msg assistant busy"><span class="spin"></span> <span class="hint">上一个问题还在回答，写完会显示在这里…</span></div>');
       if (stick || !busy) log.scrollTop = log.scrollHeight;
     };
-    const busyHTML = () => busy.text ? md(busy.text) : busy.think ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : '<span class="spin"></span>';
+    // 正在写的那一条：追问标签（哪怕只冒出半个）先藏住，不让学生看到尖括号
+    const busyHTML = () => { const shown = busy.text ? hideNext(busy.text) : ''; return shown ? md(shown) : busy.think && !busy.text ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : '<span class="spin"></span>'; };
+    // 聊天记录里的点击统一在这里接（时间、追问、复制、重新回答），整段重画以后不用重新绑
+    log.addEventListener('click', e => {
+      const el = e.target && e.target.closest ? e.target : null; if (!el) return;
+      const tr = el.closest('.tref');
+      if (tr) { if (tr.closest('.msg.busy')) return; const t = Number(tr.dataset.t); if (isFinite(t)) seekTo(t); return; }
+      const nx = el.closest('[data-next]');
+      if (nx) { send(nx.dataset.next, { read: true }); return; }
+      const ab = el.closest('.msg-acts [data-act]'); if (!ab) return;
+      const box = ab.closest('.msg'), m = box ? store.chat[Number(box.dataset.mi)] : null; if (!m) return;
+      if (ab.dataset.act === 'copy') copyMsg(m); else if (ab.dataset.act === 'redo') redoLast();
+    });
+    const copyMsg = async m => { try { await navigator.clipboard.writeText(peelNext(m.content).text); toast('已复制'); } catch (e) { toast('复制失败，长按文字手动复制'); } };
+    // 重新回答：删掉最后这条回答，用它上面那个问题重问一次（不再插一条用户消息）
+    const redoLast = () => {
+      if (busy) return;
+      const n = store.chat.length, a = store.chat[n - 1], u = store.chat[n - 2];
+      if (!a || a.role !== 'assistant' || !u || u.role !== 'user') return;
+      send(u.q || u.content, { redo: true, recentOnly: u.how === 'recent', read: u.how === 'read' });
+    };
     // 回答一个字一个字出来时只重画正在写的那一条，而且一帧最多画一次。以前每来几个字就把整段聊天记录（最多 80 条）全部重排一遍，聊久了 iPad 上会卡
     const paintBusy = () => {
       const b = busy, el = log.querySelector('.msg.busy');
@@ -2115,17 +2262,30 @@ const Chat = (() => {
          读资料   → 其他所有问题：笔记 + 课件 + 全部录音（正在录的也算）。
                     上课时选了「重点看最近 N」，就在最后把最近 N 的原话再单独列一遍让 AI 重点看，前面的照样都读。
        以前选过一次「老师讲的 1 分」，之后每个问题都只读最近 1 分钟，前面录的 AI 全看不到。
-       read: true = 这个问题必须看资料才能答（快捷问题都是），即使选了「直接聊」也读 */
-    async function send(text, { recentOnly, label, read } = {}) {
-      if (busy) return;
-      if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+       read: true = 这个问题必须看资料才能答（快捷问题都是），即使选了「直接聊」也读
+       redo: true = 「重新回答」：不插用户消息，把最后那条回答换掉 */
+    async function send(text, { recentOnly, label, read, redo } = {}) {
+      if (busy || mine) return false;
+      if (elsewhere()) { toast('上一个问题还在回答，等它写完再问。'); return false; }
+      if (!Settings.load().deepseekKey) { toast('问 AI 要用 DeepSeek，先去设置里填 key。刚才打的字还在输入框里。', 5000); return false; }
       const wantRead = !!(read || recentOnly || opt.src !== 'none');
       // 用库里最新的这份笔记：聊天框打开以后新录的音、新加的课件、改过的正文，手上这份旧的里都没有
       let cur = note;
       if (note) { try { cur = await DB.get('notes', note.id) || note; } catch (e) {} }
+      // 问这段录音：用库里最新的这条录音。速览、课后补的中文、用录音补转的句子，都是聊天框打开以后才写进库的
+      let curS = null;
+      if (session) {
+        try { curS = await DB.get('sessions', session.id); } catch (e) { curS = session; }
+        if (!curS) { toast('这段录音已经被删除了，没法再围绕它提问。', 6000); return false; }
+        if (busy || mine || answering.has(session.id)) return false;   // 读库的这一小会儿里，另一个问题已经发出去了
+        // 聊天记录以库里的为准：回看页重画过（补转、改归属）以后，手上这份可能是重画那一刻的旧样子，照它存回去会把中间问的几条盖掉
+        if (Array.isArray(curS.chat)) store.chat = curS.chat;
+      }
       const fileIds = (getFileIds && getFileIds()) || [];
-      if (wantRead && await blockIfUnread(fileIds.concat((cur && cur.sourceFileIds) || []))) return;
+      // 问这段录音时，关联笔记的课件只是顺带的材料：还没读出文字的直接不带，不拦着提问
+      if (wantRead && !session && await blockIfUnread(fileIds.concat((cur && cur.sourceFileIds) || []))) return false;
       const live = getLive && getLive();
+      const wantNext = !live;   // 追问建议：上课时不要
       // 在「课堂录音」页开的录音本来不属于哪份笔记。上课时在这份笔记里拿它问了 AI，就算这份笔记的：
       // 挂上去，下课后再来问还读得到（以前在录音页点了停止，这段就和笔记没关系了，再问 AI 读不到）
       if (live && cur && !live.noteId && live.record && live.course && live.course.id === cur.courseId) {
@@ -2135,7 +2295,7 @@ const Chat = (() => {
       // 正在重新生成时库里的正文是空的，旧正文暂存在 prevMarkdown：问 AI 先照旧正文读（用副本；必须在上面 linkSession 之后，不能把它写回库）
       if (cur && !String(cur.markdown || '').trim() && cur.prevMarkdown) cur = Object.assign({}, cur, { markdown: cur.prevMarkdown });
       // 这份笔记的所有录音段，按时间从早到晚；正在录的那段用内存里最新的（库里的可能慢一两秒）
-      const saved = cur ? await noteSessions(cur) : [];
+      const saved = session ? [curS] : cur ? await noteSessions(cur) : [];
       const liveId = live && live.record ? live.record.id : null;
       const sessions = live ? saved.filter(x => x.id !== liveId).concat({ id: liveId, segments: live.segments, title: '正在录的这节课' }) : saved;
       const last = sessions[sessions.length - 1] || null;
@@ -2153,7 +2313,7 @@ const Chat = (() => {
         compose = async () => ({ context: '', noteLine: '直接聊 · 没读资料' });
       } else if (recentOnly) {
         const r = recentOf(opt.win || 60);
-        if (r.empty) { toast(live ? `最近 ${r.human}还没有转写内容` : '这份笔记还没有录音转写，没法知道老师刚才说了什么。', 6000); return; }
+        if (r.empty) { toast(live ? `最近 ${r.human}还没有转写内容` : '这份笔记还没有录音转写，没法知道老师刚才说了什么。', 6000); return false; }
         compose = async () => ({
           context: `## 老师最近 ${r.human}说的话（语音识别，可能有错字）\n${segText(r.recent)}${r.draft}`
             + (pg && pg.text ? `\n\n## 学生正在看的课件页：${pg.name} 第${pg.page}页\n${pg.text}` : '')
@@ -2168,22 +2328,41 @@ const Chat = (() => {
         }
         canShrink = true;
         compose = async scale => {
-          const built = await buildContext({ note: cur, fileIds, sessions, pageHint: pg, focus, scale });
+          const built = await buildContext({ note: cur, fileIds, sessions, pageHint: pg, focus, scale, session: curS });
           const used = built.used.slice();
           let context = built.text;
-          if (getExtra) { context = [context, await getExtra()].filter(Boolean).join('\n\n'); used.push(extraLabel || '这门课的笔记摘要'); }
-          return { context, noteLine: used.length ? '读了：' + used.join('、') : '没有可读的资料（笔记是空的，也没关联课件和录音），按常识答的' };
+          if (getExtra) {
+            const ex = await getExtra(), exObj = ex && typeof ex === 'object' ? ex : null;
+            context = [context, exObj ? exObj.text : ex].filter(Boolean).join('\n\n'); used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
+          }
+          return { context, noteLine: used.length ? '读了：' + used.join('、') : session ? '没有可读的资料（这段录音还没有转写内容），按常识答的' : '没有可读的资料（笔记是空的，也没关联课件和录音），按常识答的' };
         };
       }
       let { context, noteLine } = await compose(1);
-      const q = quote ? `关于这段：「${quote}」\n${text}` : text;
-      quote = ''; qbox.hidden = true;
-      store.chat.push({ role: 'user', content: label || q, t: Date.now() });
-      busy = { text: '', ctl: new AbortController() }; paint();
+      if (busy || elsewhere()) return false;   // 准备材料的这一小会儿里，另一个问题已经发出去了（连点了两下）
+      let q, old = null;
+      if (redo) {
+        // 到这一步（key、材料都没问题）才把旧回答拿下来；前面任何一步走不下去，旧回答都原样留着
+        const n = store.chat.length;
+        if (n < 2 || store.chat[n - 1].role !== 'assistant' || store.chat[n - 2].role !== 'user') return false;
+        old = store.chat.pop(); q = text;
+      } else {
+        q = quote ? `关于这段：「${quote}」\n${text}` : text;
+        quote = ''; qbox.hidden = true;
+        // q / how 只在需要时才有：显示的是短标签时记下真正发给 AI 的问题，「重新回答」要照原样再问一次
+        const um = { role: 'user', content: label || q, t: Date.now() };
+        if (label && label !== q) um.q = q;
+        if (recentOnly) um.how = 'recent'; else if (read) um.how = 'read';
+        store.chat.push(um);
+      }
+      busy = { text: '', ctl: new AbortController() };
+      if (session) { answering.add(session.id); mine = true; }
+      taken();   // 问题已经进了聊天记录：现在才清输入框（前面任何一步走不下去，打的字都还在）
+      paint();
       // 上文：最近 8 条。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
-      const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.content }));
+      const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.role === 'assistant' ? peelNext(m.content).text : m.content }));
       const ask = () => AI.deepseekStream({
-        system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。'),
+        system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。') + (session && wantRead ? CITE_TIME : '') + (wantNext ? NEXT_ASK : ''),
         messages: [...history, { role: 'user', content: q }],
         thinking: opt.mode === 'deep', maxTokens: opt.mode === 'deep' ? 8000 : 1500, signal: busy.ctl.signal, purpose: 'chat',
         onThinking: opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
@@ -2199,22 +2378,48 @@ const Chat = (() => {
           noteLine += '（材料太多，模型一次放不下，已自动缩减）';
           ans = await ask();
         }
-        store.chat.push({ role: 'assistant', content: ans, t: Date.now(), note: [noteLine, opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') });
+        // 追问标签从正文里摘掉，问题另存在 next 里（停掉 / 出错的回答不带）
+        const pe = peelNext(ans);
+        if (!pe.text) throw new Error('AI 这次没有写出回答，再问一次试试');
+        const am = { role: 'assistant', content: pe.text, t: Date.now(), note: [noteLine, opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') };
+        if (wantNext && pe.next.length) am.next = pe.next;
+        store.chat.push(am);
       } catch (e) {
+        // 「重新回答」没成：原来那条回答放回去（它本身就是报错 / 聊天记录已被清空就不放了）
+        const back = old && !old.err && store.chat.length ? old : null;
         if (busy.ctl.signal.aborted) {
-          // 自己点的「停止」：已经写出来的留着，标一下没写完
-          if (busy.text) store.chat.push({ role: 'assistant', content: busy.text, t: Date.now(), note: [noteLine, '已停止，没写完'].filter(Boolean).join(' · ') });
+          // 自己点的「停止」：已经写出来的留着，标一下没写完（写到一半的追问标签不留）
+          const part = hideNext(busy.text);
+          if (part) store.chat.push({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, '已停止，没写完'].filter(Boolean).join(' · ') });
+          else if (back) store.chat.push(back);
           else store.chat.push({ role: 'assistant', content: '（已停止）', t: Date.now(), err: true });
-        } else store.chat.push({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true });
+        } else if (back) { store.chat.push(back); toast('重新回答没成功：' + e.message + '。原来的回答还在，可以再点一次「重新回答」。', 8000); }
+        else store.chat.push({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true });
       }
       if (store.chat.length > 80) store.chat = store.chat.slice(-80);
       busy = null; paint();
-      await saveChat();
+      // 先存库，再放开「正在回答」：别的聊天框（抽屉关了又开）要等库里有了这一问一答才去读
+      try { await saveChat(); }
+      finally {
+        if (session) {
+          answering.delete(session.id); mine = false;
+          try { document.dispatchEvent(new CustomEvent('tkb-chat', { detail: { id: session.id, from: host } })); } catch (e) {}
+        }
+      }
+      return true;
     }
-    $('#chat-send', host).onclick = () => { if (busy) { busy.ctl.abort(); return; } const t = input.value.trim(); if (!t) { toast('先在框里输入问题，或者点上面的快捷问题'); input.focus(); return; } input.value = ''; send(t); };
+    // 输入框里的字：问题真的发出去了才清（没填 key、课件还没读完这些走不下去的情况，打的字不能丢）
+    let typed = null;
+    const taken = () => { if (typed != null && input.value.trim() === typed) input.value = ''; typed = null; };
+    $('#chat-send', host).onclick = () => {
+      if (busy) { busy.ctl.abort(); return; }
+      const t = input.value.trim(); if (!t) { toast('先在框里输入问题，或者点上面的快捷问题'); input.focus(); return; }
+      typed = t;
+      Promise.resolve(send(t)).then(() => { typed = null; }, () => { typed = null; });
+    };
     input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (busy) { toast('上一个问题还在回答，等它写完，或者点「停止」'); return; } $('#chat-send', host).click(); } };
     confirmClick($('#chat-clear', host), '确认清空', async () => { if (busy) busy.ctl.abort(); store.chat = []; await saveChat(); paint(); });
-    $$('[data-s]', host).forEach(b => b.onclick = () => send(b.dataset.s, { read: true }));
+    $$('[data-s]', host).forEach(b => b.onclick = () => send(b.dataset.s, { read: true, label: b.dataset.l || undefined }));
     $$('[data-q]', host).forEach(b => b.onclick = async () => {
       const k = b.dataset.q;
       if (k === 'teacher') return send('老师刚才问了什么问题？请先用一句中文复述老师的问题（附英文原话），再给出答案和简单解释；如果老师是在让大家讨论或做练习，也说清楚要做什么。如果最近没有提问，就用三句话总结老师刚才讲了什么。', { recentOnly: true, label: '🙋 老师刚才问了什么？' });
@@ -2227,24 +2432,92 @@ const Chat = (() => {
       if (k === 'quiz') return send('根据材料出 3 道考试风格的题（选择或计算），答案和解析直接写在每道题下面。', { read: true });
     });
     paint();
-    return { send };
+    // 问这段录音：打开时把聊天记录换成库里最新的（原因同 send 里那一处）
+    const reload = () => DB.get('sessions', session.id).then(cur => { if (cur && Array.isArray(cur.chat) && !busy && !answering.has(session.id) && host.isConnected && JSON.stringify(cur.chat) !== JSON.stringify(store.chat)) { store.chat = cur.chat; paint(); } else if (host.isConnected && !busy) paint(); }).catch(() => {});
+    if (session) {
+      reload();
+      // 同一段录音在别的聊天框里答完了（抽屉关了又开的情况）：把库里最新的聊天记录读进来
+      const onChat = e => {
+        if (!host.isConnected || !log.isConnected) { document.removeEventListener('tkb-chat', onChat); return; }
+        const d = e.detail || {};
+        if (d.id === session.id && d.from !== host) reload();
+      };
+      document.addEventListener('tkb-chat', onChat);
+    }
+    // ask(问题)：替用户发一个问题（必读资料）。上一个还在回答时不抢，说一声
+    const askNow = a => {
+      const o = typeof a === 'string' ? { text: a } : (a || {}), text = String(o.text || o.label || '').trim();
+      if (!text) return false;
+      if (busy) { toast('上一个问题还在回答，等它写完，或者点「停止」'); return false; }
+      Promise.resolve(send(text, { read: true, label: o.label && o.label !== text ? o.label : undefined })).catch(e => { toast('没能发出这个问题：' + ((e && e.message) || e) + '。再点一次试试。', 6000); });
+      return true;
+    };
+    if (ask) askNow(ask);
+    return { send, ask: askNow, busy: () => !!busy };
   }
   window.addEventListener('hashchange', () => { quote = ''; });   // 换了页面，上一页选中的那段引用不再跟过去
   function setQuote(t) { quote = t; const q = $('#chat-quote'); if (q) { q.hidden = false; $('span', q).textContent = t.length > 60 ? t.slice(0, 60) + '…' : t; } }
-  return { mount, setQuote, fitTranscripts };
+  return { mount, setQuote, fitTranscripts, peelNext, hideNext };
 })();
 
-/* 右侧抽屉（笔记页用） */
+/* 右侧抽屉（笔记页、录音回看页用）。返回 { close }。
+   opts.session：问这段录音——标题换成「问这段录音」，宽屏时正文给抽屉让出位置（body.drawer-side），可以一边看转写一边问。
+   opts.ask：打开后立刻替用户发出这个问题；抽屉已经开着、问的还是同一份东西时不重建，直接在现有聊天里发问。 */
+let chatDrawerCur = null;   // 当前开着的抽屉：{ key, api, close }
+let chatDrawerKept = null;  // 刚关掉、但里面的回答还没写完的那个抽屉：再打开同一份时接着用，不重建（重建会把正在回答的那一问弄丢）
 function chatDrawer(opts) {
+  opts = opts || {};
   let d = $('#drawer');
+  const key = opts.session ? 's:' + opts.session.id : opts.note ? 'n:' + opts.note.id : opts.course ? 'c:' + opts.course.id : '';
+  const was = chatDrawerCur;
+  const kept = chatDrawerKept;
+  if (!was && kept && kept.key === key && d && kept.body && kept.body.isConnected && d.contains(kept.body) && kept.api && kept.api.busy && kept.api.busy()) {
+    chatDrawerKept = null;
+    kept.reopen(document.activeElement);
+    if (opts.ask) kept.api.ask(opts.ask);   // 还在回答：会提示「上一个问题还在回答」
+    return { close: kept.close };
+  }
+  chatDrawerKept = null;
+  // （不看有没有 open 这个类：它是下一帧才加上的，刚打开就连点两个问题时会被误判成「没开着」而重建一遍）
+  if (opts.ask && was && was.key === key && was.api && was.api.ask && d && !d.hidden && $('#chat-log', d)) { was.api.ask(opts.ask); return { close: was.close }; }
   if (!d) { d = document.createElement('aside'); d.id = 'drawer'; d.className = 'drawer'; document.body.appendChild(d); }
-  d.innerHTML = `<div class="drawer-head"><b>问 AI</b><span class="grow"></span><button class="btn small ghost" id="dr-x" aria-label="关闭">✕</button></div><div class="drawer-body"></div>`;
-  d.hidden = false; requestAnimationFrame(() => d.classList.add('open'));
-  $('#dr-x', d).onclick = () => { d.classList.remove('open'); setTimeout(() => { d.hidden = true; }, 200); };
-  Chat.mount($('.drawer-body', d), opts);
-  setTimeout(() => $('#chat-text', d)?.focus(), 250);
+  const side = !!opts.session;
+  d.innerHTML = `<div class="drawer-head"><b>${side ? '问这段录音' : '问 AI'}</b><span class="grow"></span><button class="btn small ghost" id="dr-x" aria-label="关闭">✕</button></div><div class="drawer-body"></div>`;
+  d.setAttribute('role', 'complementary'); d.setAttribute('aria-label', side ? '问这段录音' : '问 AI');
+  const me = { key, api: null, close: null, body: $('.drawer-body', d), opener: document.activeElement };
+  const show = () => {
+    d.hidden = false; requestAnimationFrame(() => { if (chatDrawerCur === me) d.classList.add('open'); });
+    document.body.classList.toggle('drawer-side', side);
+    chatDrawerCur = me;
+  };
+  // 只关自己开的这一个：别处留着的旧 close 不会把后来新开的抽屉关掉
+  me.close = () => {
+    if (chatDrawerCur !== me) return;
+    chatDrawerCur = null;
+    chatDrawerKept = me.api && me.api.busy && me.api.busy() ? me : null;
+    d.classList.remove('open'); document.body.classList.remove('drawer-side');
+    setTimeout(() => { if (!chatDrawerCur) d.hidden = true; }, 200);
+    // 焦点还给打开抽屉的那个按钮（用键盘的人不用从页面头重新 Tab）
+    const op = me.opener; me.opener = null;
+    try { if (op && op.isConnected && op.focus && d.contains(document.activeElement)) op.focus({ preventScroll: true }); } catch (e) {}
+  };
+  me.reopen = opener => { me.opener = opener || null; show(); };
+  show();
+  $('#dr-x', d).onclick = me.close;
+
+  try { me.api = Chat.mount($('.drawer-body', d), opts); }
+  catch (e) { me.close(); throw e; }   // 聊天框没装起来：别留一个空抽屉挡在那儿，也别让正文一直被挤窄
+  if (!opts.ask) setTimeout(() => { if (chatDrawerCur === me) $('#chat-text', d)?.focus(); }, 250);   // 直接发问时不抢焦点（iPad 上会把键盘弹出来挡住回答）
+  return { close: me.close };
 }
-window.addEventListener('hashchange', () => { const d = $('#drawer'); if (d) { d.classList.remove('open'); d.hidden = true; } });
+// Esc 关抽屉（和弹窗、「更多」菜单一致）。弹窗或「更多」菜单开着、正在用输入法组字时不抢
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !chatDrawerCur) return;
+  const m = $('#modal'); if (m && !m.hidden) return;
+  if (document.querySelector('details.more[open]')) return;
+  e.preventDefault(); chatDrawerCur.close();
+});
+window.addEventListener('hashchange', () => { chatDrawerCur = null; chatDrawerKept = null; document.body.classList.remove('drawer-side'); const d = $('#drawer'); if (d) { d.classList.remove('open'); d.hidden = true; } });
 
 /* ======================================================================
    手写识别（课后优化笔记的流程在 app.js 的 enhanceNote / regenNote）
@@ -3406,7 +3679,19 @@ function deskLive(note, course, el) {
     const btn = $('#dk-start',el);
     bindRecordingStart(btn,async () => {
       // 刚录过（3 小时内）就接着那一段录，否则新开一段
-      const resume = await resumable(await noteSessions(note));
+      let resume = await resumable(await noteSessions(note));
+      if (resume) {
+        // 课后的「翻译成中文」/「用录音补上」可能还在往这段录音上写；接着录以后录音那边会把内存里的句子整组存回去，
+        // 不先让它们停稳，刚翻好的中文、刚补回来的句子会被冲掉
+        let busyFix = false, stoppedTr = false;
+        try { busyFix = typeof Retranscribe !== 'undefined' && !!(Retranscribe.busy && Retranscribe.busy(resume.id)); } catch (e) {}
+        if (busyFix) { toast('刚才那段录音正在用录音补转，等它补完（一般一两分钟）再点开始，就会接着它继续录。', 8000); return; }
+        try { stoppedTr = typeof SessionTr !== 'undefined' && !!(await SessionTr.halt(resume.id, true)); } catch (e) {}
+        if (stoppedTr) {
+          toast('刚才那段录音的「翻译成中文」先停下了，翻好的都留着。下课后在录音页再点一次接着翻。', 8000);
+          resume = await resumable(await noteSessions(note));   // 重新读：要带上刚落库的那一批中文
+        }
+      }
       if (!btn.isConnected) return;
       const live = new LiveSession({ course, resume, onUpdate: (segs, fromIndex) => liveUI.update(segs, fromIndex), onInterim: t => liveUI.interim(t), onStatus: st => liveUI.status(st), onError: m => liveUI.error(m), onLevel: r => liveUI.level(r) });
       configureSpeech(live,'dk',el);
@@ -3463,13 +3748,15 @@ function deskLive(note, course, el) {
     // 录音期间同步被放慢了：停了就 2 秒后补一次，转写尽快上云
     if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住录音挂到笔记上
     renderSide();
+    // 刚下课：记一笔，打开这段录音的回看页时自动整理一次课后速览（brief.js 没加载就跳过）
+    try { if (rec && rec.id && typeof Brief !== 'undefined' && Brief.want) Brief.want(rec.id); } catch (e) {}
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
     // 停止时可能已切换笔记。原笔记已删或绑定失败，仍给出回放入口，不转挂当前笔记。
     let owner;
     try { owner = await linkDeskRecording(note, rec.id, sess.noteId || note.id); }
     catch (e) { toast('录音已停止，没能确认原笔记的录音关联，可从课程录音里查看', 6000); }
     if (!el.isConnected || State.live || !$('#dk-stop', el)) return; // 收尾期间已切到问 AI 等其他界面
-    const replay = `<a class="btn" href="#session-${esc(rec.id)}">看转写回放</a>`;
+    const replay = `<a class="btn" href="#session-${esc(rec.id)}">看课后速览和转写</a>`;
     if (!owner) {
       el.innerHTML = `<div class="empty"><strong>录音已停止</strong>原笔记已移除或关联失败，可直接查看这段录音。<div style="margin-top:12px">${replay}</div></div>`;
       return;
@@ -3494,7 +3781,7 @@ async function renderAsk(courseId) {
   if (here !== location.hash) return;
   try { localStorage.setItem('tingkeben.askCourse', course.id); } catch (e) {}
   view.innerHTML = `
-    <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课所有笔记的重点、截止日期和学习进度</div></div>
+    <div class="head"><div><h1>问 AI</h1><div class="meta">AI 会参考这门课所有笔记的重点、截止日期、学习进度和每段课堂录音的速览</div></div>
       <div class="row">
         <select id="ak-c" aria-label="选择提问课程">${courses.map(c => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div></div>
     <div class="card ask-card" id="ak-chat"></div>`;
@@ -3503,10 +3790,32 @@ async function renderAsk(courseId) {
   if (here !== location.hash || !$('#ak-chat')) return;
   Chat.mount($('#ak-chat'), {
     course,
-    scope: `「${esc(course.name)}」所有笔记和知识点掌握情况 + 截止日期（不读课件原文；问具体某一讲，去那份笔记里问更准）`,
-    suggestions: ['最近有什么作业或考试要准备？', '我这门课的学习进度怎么样？哪些还没掌握？', '帮我安排下周的复习计划', '把这门课到现在的重点串起来讲一遍'],
+    scope: `「${course.name}」所有笔记和知识点掌握情况 + 截止日期 + 每段课堂录音的速览（不读课件原文和逐句转写；问具体某一讲，去那份笔记或那段录音里问更准）`,
+    suggestions: ['最近有什么作业或考试要准备？', '最近几节课老师都讲了什么？', '我这门课的学习进度怎么样？哪些还没掌握？', '帮我安排下周的复习计划', '把这门课到现在的重点串起来讲一遍'],
     extraLabel: `这门课 ${notes.length} 份笔记的内容和掌握情况、截止日期`,
     getExtra: async () => {
+      /* 这门课的课堂录音：只带每段的「课后速览」（从新到旧，合计不超过 4 万字），不带逐句转写。
+         每次提问时现读，刚整理好的速览马上读得到；没整理速览的只报个数，让 AI 能如实告诉学生。 */
+      let recTxt = '', recLabel = '';
+      try {
+        const recs = (await DB.byIndex('sessions', 'courseId', course.id)).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+        const blocks = []; let room = 40000, full = false, skipped = 0, none = 0;
+        for (const s of recs) {
+          let bt = '';
+          try { bt = s.brief && typeof Brief !== 'undefined' && Brief.text ? String(Brief.text(s) || '').trim() : ''; } catch (e) {}
+          if (!bt) { if ((s.segments || []).length) none++; continue; }
+          const block = `### ${s.startedAt ? fmtDate(s.startedAt) + ' ' : ''}${s.title || '课堂录音'}\n${bt}`;
+          if (full || block.length > room) { full = true; skipped++; continue; }
+          room -= block.length; blocks.push(block);
+        }
+        if (blocks.length || none) {
+          recTxt = '## 这门课的课堂录音（每段的速览）\n'
+            + (blocks.length ? '（从新到旧；速览是 AI 整理的提纲，不是逐句转写，细节不够时让学生去那段录音里问）\n' + blocks.join('\n\n') : '')
+            + (skipped ? `\n\n（更早的 ${skipped} 段录音的速览放不下，没有给你）` : '')
+            + (none ? `\n\n另有 ${none} 段录音还没整理速览，打开那段录音点「整理速览」后这里才读得到` : '');
+          recLabel = (blocks.length ? `${blocks.length} 段课堂录音的速览` : '') + (skipped ? `（更早的 ${skipped} 段放不下）` : '') + (none ? `${blocks.length ? '，' : ''}另有 ${none} 段录音还没整理速览` : '');
+        }
+      } catch (e) {}
       const dl = Deadlines.upcoming(12).map(d => `- ${new Date(d.due).toLocaleString('zh-CN')} · ${d.course || ''} · ${d.name}`).join('\n');
       let notesTxt = '', budget = 60000;
       for (const n of notes) {
@@ -3515,7 +3824,10 @@ async function renderAsk(courseId) {
         const body = (n.markdown || '').slice(0, Math.max(2000, Math.floor(budget / Math.max(1, notes.length))));
         notesTxt += `\n### 笔记：${n.title}（${fmtDate(n.createdAt)}，知识点掌握 ${pg.done}/${pg.total}）\n${pts}\n${body}\n`;
       }
-      return `## 今天\n${new Date().toLocaleString('zh-CN')}\n\n## 截止日期\n${dl || '（没有记录）'}\n\n## 这门课的笔记\n${notesTxt || '（还没有笔记）'}${course.examDate ? `\n\n## 考试日期\n${course.examDate}` : ''}`;
+      return {
+        text: `## 今天\n${new Date().toLocaleString('zh-CN')}\n\n## 截止日期\n${dl || '（没有记录）'}\n\n## 这门课的笔记\n${notesTxt || '（还没有笔记）'}${course.examDate ? `\n\n## 考试日期\n${course.examDate}` : ''}${recTxt ? '\n\n' + recTxt : ''}`,
+        label: `这门课 ${notes.length} 份笔记的内容和掌握情况、截止日期` + (recLabel ? '、' + recLabel : ''),
+      };
     },
   });
 }
