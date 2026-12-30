@@ -116,6 +116,8 @@ def check(browser):
     assert run("Number(document.querySelector('#p-seek').value)>=26")
     print('OK 3 次连点仅拼一份 WAV、改名不中断、记忆倍速与断点、编辑保留其他字段')
     assert p.inner_text('#s-fix')=='补翻 1 句' and p.is_visible('#s-fix')
+    # 2.8.0 第二轮复查起：一家翻译服务的 key 都没填时，点翻译会直接带去设置（不再先开始、再报错）。这里的翻译接口是假的，填一个假 key 表示「已经配好」
+    run("Settings.save({geminiKey:'test-key-not-real'})")
     run("""()=>{
       window.asked=[];
       AI.translateBatch=async o=>{window.asked.push(o.items.map(x=>x.en));return {items:[{id:'s0',zh:'补译'}]}};

@@ -2115,7 +2115,11 @@ const Chat = (() => {
      opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra() 可以返回字符串，也可以返回 { text, label } */
   // 问这段录音时加：让 AI 把录音位置写成（录音 12:30），界面才分得清哪些是录音位置、哪些是钟点（周五 17:00 前交）
   const CITE_TIME = '\n\n【引用录音位置】说到老师在录音里哪儿讲的，把时间写成（录音 12:30）这种样子，时间照抄转写行首的。作业截止、上课钟点这类不是录音位置的时间，照常写，不要加「录音」两个字。';
-  const answering = new Set();   // 正在回答的录音 id：同一段录音的另一个聊天框（抽屉关了又开）这时不能拿库里的旧记录顶掉内存里的，也先不让发新问题
+  // 正在回答的录音 id → 那次请求的 AbortController。同一段录音的另一个聊天框（抽屉关了又开、换页面再回来）这时不能拿库里的旧记录顶掉内存里的，
+  // 也先不让发新问题；但它能用这个 AbortController 把那次回答停掉（以前回答卡住时，新聊天框里没有任何停止的入口，只能刷新页面）
+  const answering = new Map();
+  const wipes = new Map();       // 聊天记录被「清空」过几次（表名:id → 次数）：清空以后才写完的回答不再放回去、不再存库
+  const STALL_MS = 90000;        // 回答这么久一点动静都没有（思考内容、排队心跳都算动静）：当作连接挂住了，自己停下
 
   function mount(host, { note, course, session, onSeek, ask, getLive, getPage, getFileIds, getExtra, extraLabel, compact, suggestions, scope: scopeText } = {}) {
     const store = session || note || course; // 聊天记录存在录音 / 笔记里；都没有就存在课程里
@@ -2199,7 +2203,7 @@ const Chat = (() => {
         : `<div class="chat-empty"><b>围绕${note ? '这份笔记' : '这门课'}提问</b><br>解释、总结、翻译、出题都行。上课时点「老师刚才问了什么」，只用最近一分钟的录音来回答，又快又省。${noKey()}</div>`;
       linkTimes();
       if (busy) log.insertAdjacentHTML('beforeend', `<div class="msg assistant busy">${busyHTML()}</div>`);
-      else if (elsewhere()) log.insertAdjacentHTML('beforeend', '<div class="msg assistant busy"><span class="spin"></span> <span class="hint">上一个问题还在回答，写完会显示在这里…</span></div>');
+      else if (elsewhere()) log.insertAdjacentHTML('beforeend', '<div class="msg assistant busy"><span class="spin"></span> <span class="hint">上一个问题还在回答，写完会显示在这里…</span> <button type="button" class="btn small" data-stop-else>停止</button></div>');
       if (stick || !busy) log.scrollTop = log.scrollHeight;
     };
     // 正在写的那一条：追问标签（哪怕只冒出半个）先藏住，不让学生看到尖括号
@@ -2209,6 +2213,9 @@ const Chat = (() => {
       const el = e.target && e.target.closest ? e.target : null; if (!el) return;
       const tr = el.closest('.tref');
       if (tr) { if (tr.closest('.msg.busy')) return; const t = Number(tr.dataset.t); if (isFinite(t)) seekTo(t); return; }
+      // 别的聊天框里那次回答（抽屉重建过、换过页面）：在这里也能停。那边会照常收尾、存库，这边随后自己刷新
+      const se = el.closest('[data-stop-else]');
+      if (se) { const c = session ? answering.get(session.id) : null; if (c) { se.disabled = true; se.textContent = '正在停…'; try { c.abort(); } catch (err) {} } return; }
       const nx = el.closest('[data-next]');
       if (nx) { send(nx.dataset.next, { read: true }); return; }
       const ab = el.closest('.msg-acts [data-act]'); if (!ab) return;
@@ -2355,19 +2362,27 @@ const Chat = (() => {
         if (recentOnly) um.how = 'recent'; else if (read) um.how = 'read';
         store.chat.push(um);
       }
-      busy = { text: '', ctl: new AbortController() };
-      if (session) { answering.add(session.id); mine = true; }
+      const b0 = busy = { text: '', ctl: new AbortController() };
+      if (session) { answering.set(session.id, b0.ctl); mine = true; }
+      // 回答写到一半时点了「清空」：清空以后才收尾的这一条不再放回聊天记录、不再存库（以前会剩下一条没有问题的半截回答）
+      const wipeKey = sn + ':' + store.id, wipe0 = wipes.get(wipeKey) || 0;
+      const wiped = () => (wipes.get(wipeKey) || 0) !== wipe0;
+      const add = m => { if (!wiped()) store.chat.push(m); };
+      // 连接挂住（一点数据都不来）：到时间自己停下，不然这段录音的问答会一直锁着
+      let stallTm = null, stalled = false;
+      const alive = () => { clearTimeout(stallTm); stallTm = setTimeout(() => { stalled = true; try { b0.ctl.abort(); } catch (e) {} }, STALL_MS); };
       taken();   // 问题已经进了聊天记录：现在才清输入框（前面任何一步走不下去，打的字都还在）
       paint();
       // 上文：最近 8 条。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
       const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.role === 'assistant' ? peelNext(m.content).text : m.content }));
-      const ask = () => AI.deepseekStream({
+      const ask = () => { alive(); return AI.deepseekStream({
+        onAlive: alive,
         system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。') + (session && wantRead ? CITE_TIME : '') + (wantNext ? NEXT_ASK : ''),
         messages: [...history, { role: 'user', content: q }],
         thinking: opt.mode === 'deep', maxTokens: opt.mode === 'deep' ? 8000 : 1500, signal: busy.ctl.signal, purpose: 'chat',
         onThinking: opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
         onText: t => { busy.text = t; paintBusy(); },
-      });
+      }); };
       try {
         let ans;
         try { ans = await ask(); }
@@ -2383,23 +2398,25 @@ const Chat = (() => {
         if (!pe.text) throw new Error('AI 这次没有写出回答，再问一次试试');
         const am = { role: 'assistant', content: pe.text, t: Date.now(), note: [noteLine, opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') };
         if (wantNext && pe.next.length) am.next = pe.next;
-        store.chat.push(am);
+        add(am);
       } catch (e) {
         // 「重新回答」没成：原来那条回答放回去（它本身就是报错 / 聊天记录已被清空就不放了）
         const back = old && !old.err && store.chat.length ? old : null;
         if (busy.ctl.signal.aborted) {
-          // 自己点的「停止」：已经写出来的留着，标一下没写完（写到一半的追问标签不留）
+          // 点了「停止」、或者太久没动静自己停下的：已经写出来的留着，标一下没写完（写到一半的追问标签不留）
           const part = hideNext(busy.text);
-          if (part) store.chat.push({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, '已停止，没写完'].filter(Boolean).join(' · ') });
-          else if (back) store.chat.push(back);
-          else store.chat.push({ role: 'assistant', content: '（已停止）', t: Date.now(), err: true });
-        } else if (back) { store.chat.push(back); toast('重新回答没成功：' + e.message + '。原来的回答还在，可以再点一次「重新回答」。', 8000); }
-        else store.chat.push({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true });
-      }
+          if (part) add({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, stalled ? '等了很久没有新内容，自动停下了，没写完' : '已停止，没写完'].filter(Boolean).join(' · ') });
+          else if (back) { add(back); if (stalled && !wiped()) toast('重新回答没成功：等了一分半 AI 没有回应。原来的回答还在，过一会儿再点一次「重新回答」。', 8000); }
+          else if (stalled) add({ role: 'assistant', content: '（出错了：等了一分半 AI 一直没有回应，已经停下。可能是网络不好，也可能是 AI 服务正忙，过一会儿再问一次）', t: Date.now(), err: true });
+          else add({ role: 'assistant', content: '（已停止）', t: Date.now(), err: true });
+        } else if (back) { add(back); if (!wiped()) toast('重新回答没成功：' + e.message + '。原来的回答还在，可以再点一次「重新回答」。', 8000); }
+        else add({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true });
+      } finally { clearTimeout(stallTm); }
       if (store.chat.length > 80) store.chat = store.chat.slice(-80);
       busy = null; paint();
-      // 先存库，再放开「正在回答」：别的聊天框（抽屉关了又开）要等库里有了这一问一答才去读
-      try { await saveChat(); }
+      // 先存库，再放开「正在回答」：别的聊天框（抽屉关了又开）要等库里有了这一问一答才去读。
+      // 期间被清空过就不存了：清空那边已经把空的聊天记录存进库，这里再存会把这次的问题写回去
+      try { if (!wiped()) await saveChat(); }
       finally {
         if (session) {
           answering.delete(session.id); mine = false;
@@ -2418,7 +2435,14 @@ const Chat = (() => {
       Promise.resolve(send(t)).then(() => { typed = null; }, () => { typed = null; });
     };
     input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (busy) { toast('上一个问题还在回答，等它写完，或者点「停止」'); return; } $('#chat-send', host).click(); } };
-    confirmClick($('#chat-clear', host), '确认清空', async () => { if (busy) busy.ctl.abort(); store.chat = []; await saveChat(); paint(); });
+    confirmClick($('#chat-clear', host), '确认清空', async () => {
+      const key = sn + ':' + store.id;
+      wipes.set(key, (wipes.get(key) || 0) + 1);
+      // 正在写的那次回答先停掉（在别的聊天框里答着的也一样），它收尾时看到清空过，就不会再把半截回答放回来
+      const other = session && !busy ? answering.get(session.id) : null;
+      if (busy) busy.ctl.abort(); else if (other) { try { other.abort(); } catch (e) {} }
+      store.chat = []; await saveChat(); paint();
+    });
     $$('[data-s]', host).forEach(b => b.onclick = () => send(b.dataset.s, { read: true, label: b.dataset.l || undefined }));
     $$('[data-q]', host).forEach(b => b.onclick = async () => {
       const k = b.dataset.q;
@@ -3275,6 +3299,12 @@ document.addEventListener('tkb-ask', async e => {
   if (document.body.classList.contains('desk-mode')) { const b = $('#dk-rtabs [data-r="chat"]'); if (b) { if (b.classList.contains('on')) Chat.setQuote(e.detail.text); else b.click(); setTimeout(() => $('#chat-text')?.focus(), 100); } return; }
   const h = location.hash.slice(1);
   if (h.startsWith('note-')) { const nid = h.slice(5).split('~')[0]; const note = (Board.current && Board.current.note && Board.current.note.id === nid) ? Board.current.note : await DB.get('notes', nid); if (note) chatDrawer({ note, course: await DB.get('courses', note.courseId), scope: '这份笔记 + 它的课件 + 它关联的课堂录音' }); }
+  else if (h.startsWith('session-') && $('#s-ask')) {
+    // 录音回看页：就用这一页自己的「问这段录音」。抽屉开着时引用已经放进去了；没开就替学生点开（打开时会带上这段引用）
+    const d = $('#drawer');
+    if (!(d && !d.hidden && chatDrawerCur && $('#chat-quote', d))) $('#s-ask').click();
+    setTimeout(() => $('#chat-text')?.focus(), 350);
+  }
   else toast('打开一份笔记或上课工作台再问 AI');
 });
 
@@ -3413,6 +3443,8 @@ async function renderDesk(noteId) {
   const layoutTpl = () => {
     const p = DeskPref.get();
     const vis = $$('.dcol', cols).filter(c => !c.hidden).map(c => c.dataset.col);
+    // 只剩一栏（手机 / iPad 窄分屏）：占满。记下来的宽度比例小于 1 时（比如 0.85fr）一栏填不满，右边会白白空着一条
+    if (vis.length === 1) { cols.style.gridTemplateColumns = '1fr'; return; }
     const tpl = [];
     vis.forEach((k, i) => {
       if (i) tpl.push('12px');
@@ -3683,13 +3715,25 @@ function deskLive(note, course, el) {
       if (resume) {
         // 课后的「翻译成中文」/「用录音补上」可能还在往这段录音上写；接着录以后录音那边会把内存里的句子整组存回去，
         // 不先让它们停稳，刚翻好的中文、刚补回来的句子会被冲掉
-        let busyFix = false, stoppedTr = false;
-        try { busyFix = typeof Retranscribe !== 'undefined' && !!(Retranscribe.busy && Retranscribe.busy(resume.id)); } catch (e) {}
-        if (busyFix) { toast('刚才那段录音正在用录音补转，等它补完（一般一两分钟）再点开始，就会接着它继续录。', 8000); return; }
-        try { stoppedTr = typeof SessionTr !== 'undefined' && !!(await SessionTr.halt(resume.id, true)); } catch (e) {}
-        if (stoppedTr) {
-          toast('刚才那段录音的「翻译成中文」先停下了，翻好的都留着。下课后在录音页再点一次接着翻。', 8000);
-          resume = await resumable(await noteSessions(note));   // 重新读：要带上刚落库的那一批中文
+        const rid = resume.id;
+        const fixing = () => { try { return typeof Retranscribe !== 'undefined' && !!(Retranscribe.busy && Retranscribe.busy(rid)); } catch (e) { return false; } };
+        let stoppedFix = false, stoppedTr = false;
+        if (fixing()) {
+          // 录音优先：老师已经开讲了，不能让学生干等补转（「全部补上」可以拖好几分钟）。把这一轮补转停掉——
+          // 停下时正在补的那一处转写不改动，前面补好的都留着，下课后再点一次就行
+          let ctl = null;
+          try { ctl = typeof gapCtls !== 'undefined' ? gapCtls.get(rid) : null; } catch (e) {}
+          if (ctl) { try { ctl.abort(); } catch (e) {} }
+          for (let i = 0; i < 40 && fixing(); i++) await new Promise(r => setTimeout(r, 50));
+          if (fixing()) { toast('刚才那段录音正在用录音补转，一时停不下来。去那段录音的页面点「正在重听… 点这里停止」，或者等它补完（一般一两分钟），再点开始。', 9000); return; }
+          stoppedFix = true;
+        }
+        try { stoppedTr = typeof SessionTr !== 'undefined' && !!(await SessionTr.halt(rid, true)); } catch (e) {}
+        if (stoppedFix || stoppedTr) {
+          toast(stoppedFix && stoppedTr ? '刚才那段录音的补转和「翻译成中文」先停下了，已经补好、翻好的都留着。下课后在录音页再各点一次。'
+            : stoppedFix ? '刚才那段录音没补完的那一处先停下了，已经补好的都留着。下课后在录音页再点一次。'
+            : '刚才那段录音的「翻译成中文」先停下了，翻好的都留着。下课后在录音页再点一次接着翻。', 8000);
+          resume = await resumable(await noteSessions(note));   // 重新读：要带上刚落库的那一批中文 / 刚补回来的句子
         }
       }
       if (!btn.isConnected) return;

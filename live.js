@@ -1238,9 +1238,11 @@ class LiveSession {
             this.tq.splice(0, retry.length);
             this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。');
           }
-        } else if (!e.status && !e.invalidTranslation && /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '') &&
+        } else if (!e.status && !e.invalidTranslation && (e.timeout || /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '')) &&
             !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
           // 连不上（断网、超时）：不是这几句的问题。放回队列过几秒再试，同一句最多试 3 次。
+          // 网「卡住」时 ai.js 抛的是带 timeout 记号的超时错误（名字不是 AbortError），也算在这里；
+          // 「翻译数据不完整」「没有返回内容」同样没有状态码，但不是网络的事，不反复试
           // 以前断网那一刻手上的这一批直接判「翻译失败」，网好了也没人再试，只能课后一句句点重试
           this.netDown = true;
           this.gap = Math.max(this.gap, 3000);

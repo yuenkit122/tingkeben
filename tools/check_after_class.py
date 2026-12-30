@@ -51,8 +51,10 @@ class Fake:
     log = []            # [{ kind: 'brief' | 'chat' | 'translate' | 'audio', body }]
     brief = 'ok'        # 'ok' | 'fail'
     audio = 'ok'        # 'ok' | 'fail'
+    chat = 'ok'         # 'ok' | 'hang'（连接开着但一个字都不出，直到改回 'ok' 或 20 秒）
     brief_delay = 0.35
     tr_delay = 0.12
+    audio_delay = 0
     chunk_delay = 0.012
 
     @classmethod
@@ -134,6 +136,16 @@ class Handler(SimpleHTTPRequestHandler):
             text = json.dumps(BRIEF, ensure_ascii=False)
             parts = [text[i:i + 60] for i in range(0, len(text), 60)]
         else:
+            if Fake.chat == 'hang':
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                self.end_headers()
+                self.wfile.flush()
+                for _ in range(200):
+                    if Fake.chat != 'hang':
+                        break
+                    time.sleep(0.1)
+                return
             parts = tiny(ANSWER)
         events = [{'choices': [{'delta': {'content': p}}]} for p in parts]
         events.append({'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 1000, 'completion_tokens': 80, 'total_tokens': 1080, 'prompt_cache_hit_tokens': 900, 'prompt_cache_miss_tokens': 100}})
@@ -159,6 +171,8 @@ class Handler(SimpleHTTPRequestHandler):
             if 'inlineData' in p:
                 p['inlineData']['data'] = len(p['inlineData']['data'])   # 只记长度，不留十几兆的 base64
         Fake.log.append({'kind': 'audio', 'body': seen})
+        if Fake.audio_delay:
+            time.sleep(Fake.audio_delay)
         if Fake.audio == 'fail':
             return self.reply(500, {'error': {'message': 'fake audio failure'}})
         items = [
@@ -436,6 +450,9 @@ def check(browser, base):
     done = run("async () => (await DB.get('sessions','A')).segments.filter(g => !g.gap && g.zh).length")
     assert 6 <= done < 40, done
     assert '已停止' in text('#toast')
+    # 点停止是「马上停」：正在翻的那一批直接掐掉（不落库），已经落库的都留着
+    saved_en = run("async () => (await DB.get('sessions','A')).segments.filter(g => !g.gap && g.zh).map(g => g.en)")
+    sent_before = len(Fake.of('translate'))
     click('#s-fix')   # 接着翻
     if 40 - done > 30:
         click('#tr-go')
@@ -446,7 +463,10 @@ def check(browser, base):
     assert run("[...document.querySelectorAll('#s-caps .cap:not(.gap)')].every(r => r.querySelector('.zh') && r.querySelector('.en'))"), '翻好的句子原地换成中英对照'
     first = Fake.of('translate')[0]['contents'][0]['parts'][0]['text']
     assert '<s0> Point 0 about opportunity cost and supply.' in first and '课程：ECO1010 Microeconomics' in first
-    assert sum(len(re.findall(r'<s\d+> Point', x['contents'][0]['parts'][0]['text'])) for x in Fake.of('translate')) == 40, '停了再接着翻，不重复翻已经翻好的'
+    asked = lambda reqs: [m for x in reqs for m in re.findall(r'<s\d+> (Point \d+ [^\n]*)', x['contents'][0]['parts'][0]['text'])]
+    again = asked(Fake.of('translate')[sent_before:])
+    assert not set(again) & set(saved_en), '停了再接着翻，不重复翻已经落库的句子'
+    assert len(again) == 40 - done and 40 <= len(asked(Fake.of('translate'))) <= 46, '接着翻的正好是剩下没翻的；被掐掉的那一批最多重发一次'
     print('OK 只录英文的录音翻译成中文：先确认、逐批显示并落库、能停、再点接着翻')
 
     # ---------- d) 用录音补上断网空档 ----------
@@ -657,6 +677,323 @@ def check(browser, base):
     print('OK 全程无脚本异常，没有任何请求发向真实的 AI 服务')
     ctx.close()
 
+# 假麦克风 + 假转写连接：让「开始录音」真的能走到 State.live（只验证写库和拦截逻辑，不验证真实采音）
+FAKE_MIC = """() => {
+  AudioCapture.prototype.start = async function () { this.source = 'mic'; };
+  AudioCapture.prototype.stop = function () {};
+  AudioCapture.prototype.wake = function () {};
+  LiveTranscriber.prototype.start = function () {};
+  LiveTranscriber.prototype.stop = async function () {};
+  LiveTranscriber.prototype.sendAudio = function () {};
+  LiveTranscriber.prototype.unsentSec = function () { return 0; };
+}"""
+GAP = "{ id: '%s', t: %d, gap: true, gapSecs: 3, status: 'done', en: '[About 3 秒 here were not transcribed because the network was down. Check the local recording.]', zh: '（这里大约 3 秒因为断网没有转写出文字，请回听本机录音）' }"
+
+
+def check2(browser, base):
+    """2.8.0 第二轮复查（12-30）修掉的问题，一条一条走一遍。单独一个全新的上下文，不受前面那一大段留下的数据影响。"""
+    Fake.log.clear()
+    Fake.brief = Fake.audio = Fake.chat = 'ok'
+    Fake.brief_delay, Fake.tr_delay, Fake.chunk_delay, Fake.audio_delay = 0.35, 0.12, 0.012, 0
+    errors = []
+    ctx, p, blocked = open_page(browser, base, 390, 844)
+    p.on('pageerror', lambda e: errors.append(str(e)))
+    run, wait, click = p.evaluate, p.wait_for_selector, p.click
+    text = lambda sel: p.inner_text(sel).strip()
+    seed(p, base)
+    run("() => { window.__toasts = []; const t = document.querySelector('#toast'); new MutationObserver(() => window.__toasts.push(t.textContent)).observe(t, { childList: true, characterData: true, subtree: true }); }")
+    toasted = lambda word: p.wait_for_function("w => window.__toasts.some(x => x.includes(w))", arg=word)
+
+    # ---------- 1) 窄屏点回答里的时间：抽屉收起后「回到问答」要在屏幕里、点得到、不压播放条 ----------
+    n = 0
+    for (w, h) in ((390, 844), (820, 1180)):
+        p.set_viewport_size({'width': w, 'height': h})
+        run("location.hash='home'")
+        run("location.hash='session-A'")
+        wait('#s-caps .cap')
+        click('#s-ask')
+        wait('#drawer.open #chat-log')
+        p.fill('#drawer #chat-text', '老师先讲了什么？')
+        click('#drawer #chat-send')
+        n += 2
+        answered(p, n)
+        p.locator('#drawer .msg.assistant .tref').last.click()
+        p.wait_for_function("document.querySelector('#drawer').hidden")
+        wait('#s-askback')
+        p.wait_for_function("!document.querySelector('#player').hidden")
+        p.wait_for_timeout(350)
+        box = run("""() => {
+          const b = document.querySelector('#s-askback'), r = b.getBoundingClientRect(), pl = document.querySelector('#player').getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { top: r.top, bottom: r.bottom, vh: innerHeight, pos: getComputedStyle(b).position, hit: hit === b || b.contains(hit), ptop: pl.top, pbottom: pl.bottom };
+        }""")
+        assert box['pos'] == 'sticky', box
+        assert box['top'] >= 0 and box['bottom'] <= box['vh'] and box['hit'], f'{w} 宽：「回到问答」不在屏幕里或点不到 {box}'
+        assert box['bottom'] <= box['ptop'] + 1 and box['pbottom'] <= box['vh'] + 1, f'{w} 宽：「回到问答」压住了播放条 {box}'
+        run("players.forEach(a => a.pause())")
+    # 播放被系统拦下（iPad Safari 对不是点击当场发起的播放会这样）：说清楚已经定位、点播放条上的 ▶，不是含糊的「再点一次」
+    click('#s-askback')
+    wait('#drawer.open #chat-log')
+    run("() => { window.__toasts.length = 0; players.forEach(a => { a.play = () => Promise.reject(new DOMException('no gesture', 'NotAllowedError')); }); }")
+    p.locator('#drawer .msg.assistant .tref').first.click()
+    toasted('已经定位到')
+    assert any('播放条上的 ▶' in x for x in run('window.__toasts')) and not any('再点一次播放' in x for x in run('window.__toasts'))
+    p.set_viewport_size({'width': 1280, 'height': 900})
+    print('OK 窄屏（390 / 820 宽）「回到问答」停在屏幕里、播放条上方、点得到；播放被拦时提示点播放条')
+
+    # ---------- 2) 回看页选中文字点「问 AI」：打开这一页自己的「问这段录音」并带上引用 ----------
+    run("location.hash='home'")
+    run("location.hash='session-A'")
+    wait('#s-caps .cap')
+    run("() => { window.__toasts.length = 0; document.dispatchEvent(new CustomEvent('tkb-ask', { detail: { text: 'opportunity cost and supply' } })); }")
+    wait('#drawer.open #chat-quote:not([hidden])')
+    assert 'opportunity cost and supply' in text('#drawer #chat-quote') and not any('打开一份笔记' in x for x in run('window.__toasts'))
+    run("document.dispatchEvent(new CustomEvent('tkb-ask', { detail: { text: 'second pick' } }))")   # 抽屉已经开着：只换引用
+    p.wait_for_function("document.querySelector('#drawer #chat-quote').textContent.includes('second pick')")
+    assert not any('打开一份笔记' in x for x in run('window.__toasts'))
+    click('#drawer #chat-quote button')
+    click('#dr-x')
+    p.wait_for_function("document.querySelector('#drawer').hidden")
+    print('OK 回看页选中文字点「问 AI」：打开「问这段录音」并带上引用，不再让人去别的页面')
+
+    # ---------- 3) 回答卡住：换页面再回来也能停；清空时不留半截回答 ----------
+    Fake.chat = 'hang'
+    run("location.hash='session-B'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 1 Lecture'")
+    click('#s-ask')
+    wait('#drawer.open #chat-text')
+    p.fill('#drawer #chat-text', '这个问题会卡住')
+    click('#drawer #chat-send')
+    wait('#drawer .msg.busy')
+    run("location.hash='home'")
+    p.wait_for_function("document.querySelector('#drawer').hidden")
+    run("location.hash='session-B'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 1 Lecture'")
+    click('#s-ask')
+    wait('#drawer.open [data-stop-else]')
+    assert '上一个问题还在回答' in text('#drawer .msg.busy')
+    p.fill('#drawer #chat-text', '再问一个')
+    click('#drawer #chat-send')
+    toasted('上一个问题还在回答')
+    assert p.input_value('#drawer #chat-text') == '再问一个', '被拦下的问题不能从输入框里丢掉'
+    click('#drawer [data-stop-else]')
+    answered(p, 2)   # 那边收尾、存库，这边自己刷新出来：问题 + 「已停止」
+    chat = run("DB.get('sessions','B')")['chat']
+    assert [m['role'] for m in chat] == ['user', 'assistant'] and chat[0]['content'] == '这个问题会卡住' and chat[1].get('err'), chat
+    Fake.chat = 'ok'
+    click('#drawer #chat-send')   # 停掉以后马上能接着问
+    answered(p, 4)
+    # 回答写到一半点「清空」：清完就是空的，不会过一会儿冒出一条没有问题的半截回答
+    Fake.chunk_delay = 0.07
+    p.fill('#drawer #chat-text', '写到一半清空')
+    click('#drawer #chat-send')
+    p.wait_for_function("(document.querySelector('#drawer .msg.busy')?.textContent || '').length > 6")
+    click('#drawer #chat-clear')
+    click('#drawer #chat-clear')
+    wait('#drawer .chat-empty')
+    p.wait_for_timeout(900)
+    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log > .msg').count() == 0, '清空以后又冒出了半截回答'
+    assert text('#drawer #chat-send') == '发送'
+    # 别的聊天框里还在答的时候清空（抽屉重建过）：同样清干净
+    p.fill('#drawer #chat-text', '在别处答着的时候清空')
+    click('#drawer #chat-send')
+    p.wait_for_function("(document.querySelector('#drawer .msg.busy')?.textContent || '').length > 6")
+    run("location.hash='home'")
+    p.wait_for_function("document.querySelector('#drawer').hidden")
+    run("location.hash='session-B'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 1 Lecture'")
+    click('#s-ask')
+    wait('#drawer.open [data-stop-else]')
+    click('#drawer #chat-clear')
+    click('#drawer #chat-clear')
+    p.wait_for_function("!document.querySelector('#drawer .msg.busy')")
+    p.wait_for_timeout(1500)   # 比整段回答写完的时间长：要是没停掉，这时库里会多出一条回答
+    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log > .msg').count() == 0, '别处在答时清空，过后又多出一条回答'
+    Fake.chunk_delay = 0.012
+    p.fill('#drawer #chat-text', '清空以后照常能问')
+    click('#drawer #chat-send')
+    answered(p, 2)
+    click('#dr-x')
+    p.wait_for_function("document.querySelector('#drawer').hidden")
+    print('OK 回答卡住时换页面回来也能点「停止」并接着问；回答中清空（自己的 / 别处的）不留半截回答')
+
+    # ---------- 4) 没归课程的录音点「变成复习清单」：说人话，不弹英文报错 ----------
+    run("""async () => {
+      const a = await DB.get('sessions', 'A');
+      await DB.put('sessions', Object.assign({}, a, { id: 'N', title: '没归课程的', courseId: '', chat: [] }));
+      window.__toasts.length = 0; location.hash = 'session-N';
+    }""")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === '没归课程的'")
+    click('#s-todo')
+    toasted('放进一门课')
+    assert not any('Cannot read' in x for x in run('window.__toasts')) and not p.is_disabled('#s-todo')
+    print('OK 没归课程的录音点「变成复习清单」有中文说明')
+
+    # ---------- 5) 没填 key：翻译 / 补转直接给「去设置填 key」的按钮，不先弹「大约 N 分钟」的确认框 ----------
+    run("location.hash='session-A'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 3 Lecture'")
+    run("Settings.save({ deepseekKey: '', geminiKey: '' })")
+    run("document.querySelector('#toast').hidden = true")   # 上一步的提示条还没消失时会盖在按钮上
+    click('#s-fix')
+    wait('#ak-go')
+    assert p.locator('#tr-go').count() == 0 and '翻译' in text('#modal-box h2') and p.get_attribute('#ak-go', 'href') == '#settings~translate'
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    click('#modal-box button[data-close]')
+    click('#s-caps .cap.gap [data-gapfix]')
+    wait('#ak-go')
+    assert 'Gemini' in text('#modal-box') and p.get_attribute('#ak-go', 'href') == '#settings~ai' and len(Fake.of('audio')) == 0
+    click('#ak-go')
+    p.wait_for_function("location.hash === '#settings~ai' && document.querySelector('#modal').hidden")
+    run("Settings.save({ deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real' })")
+    print('OK 没填 key 时点翻译 / 补转：一步到设置，不先谎报「大约 N 分钟」')
+
+    # ---------- 6) 回看页点「优化笔记」又取消：不留下空的「课堂笔记」；点了开始的照常留着 ----------
+    run("location.hash='session-A'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 3 Lecture'")
+    notes0 = run("async () => (await DB.all('notes')).length")
+    click('#s-enhance')
+    wait('#ar-go')
+    assert run("async () => (await DB.all('notes')).length") == notes0 + 1   # 弹窗要用，先建了一份空的
+    click('#modal-box button[data-close]')
+    until(p, f"async () => (await DB.all('notes')).length === {notes0}")
+    click('#s-enhance')
+    wait('#ar-go')
+    p.keyboard.press('Escape')
+    until(p, f"async () => (await DB.all('notes')).length === {notes0}")
+    assert run("location.hash") == '#session-A'
+    # 点了「开始生成」：笔记留着，生成完跳到笔记页
+    click('#s-enhance')
+    wait('#ar-go')
+    click('#ar-go')
+    p.wait_for_function("location.hash.startsWith('#note-')")
+    made = run("async () => (await DB.all('notes')).filter(n => (n.sessionIds || []).includes('A'))")
+    assert len(made) == 1 and '机会成本' in made[0]['markdown'], made
+    p.wait_for_timeout(800)   # 清理的定时器早该过了：笔记还在
+    assert run("async () => (await DB.all('notes')).length") == notes0 + 1
+    print('OK 「优化笔记」取消（按钮 / Esc）不留空笔记；点了开始的笔记保留')
+
+    # ---------- 7) 生成笔记时人已经在笔记页：写完自己刷新出来，不用退出去再进来 ----------
+    Fake.chunk_delay = 0.06
+    nid = run("""async () => {
+      const course = await DB.get('courses', 'c');
+      const id = await startGeneration({ course, fileIds: [], sessionId: 'B', sessionIds: ['B'], title: '生成中打开的笔记', style: 'detailed', extra: '' });
+      location.hash = 'note-' + id;
+      return id;
+    }""")
+    wait('#ai-note-slot [data-ai-note]')
+    assert run(f"State.gens.has('{nid}')"), '假接口太快，没赶上「正在生成」'
+    assert '正在生成' in text('#ai-note-slot') and p.is_disabled('#ai-note-slot [data-ai-note]')
+    p.wait_for_function("(document.querySelector('#nb-right')?.textContent || '').includes('机会成本的定义')")
+    assert not run(f"State.gens.has('{nid}')") and '正在生成' not in text('#ai-note-slot')
+    Fake.chunk_delay = 0.012
+    print('OK 笔记页：生成进行中进来，按钮写明正在生成，写完自动显示正文')
+
+    # ---------- 8) 下课自动整理速览时切到后台、请求断了：回来自己再整理一次 ----------
+    run("""async () => {
+      const a = await DB.get('sessions', 'A');
+      const e = Object.assign({}, a, { id: 'E', title: '刚下课的', chat: [] });
+      delete e.brief; delete e.topics;
+      await DB.put('sessions', e);
+      window.__vis = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__vis });
+      window.__toasts.length = 0;
+    }""")
+    Fake.brief, Fake.brief_delay = 'fail', 0.8
+    before = len(Fake.of('brief'))
+    run("() => { Brief.want('E'); location.hash = 'session-E'; }")
+    wait('#bf-stop')
+    run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
+    p.wait_for_function("(document.querySelector('#s-brief .brief-error')?.textContent || '').includes('会自动再整理一次')")
+    assert len(Fake.of('brief')) == before + 1 and not any('速览没整理成' in x for x in run('window.__toasts')), '切后台导致的失败不该弹报错'
+    Fake.brief, Fake.brief_delay = 'ok', 0.35
+    run("() => { window.__vis = 'visible'; document.dispatchEvent(new Event('visibilitychange')); }")
+    wait('#s-brief .brief-tldr')
+    assert len(Fake.of('brief')) == before + 2 and run("DB.get('sessions','E')").get('brief')
+    # 在前台、联着网时失败：照旧报错，不反复自己试
+    run("""async () => {
+      const a = await DB.get('sessions', 'E'); const f = Object.assign({}, a, { id: 'F', title: '前台失败的' }); delete f.brief; delete f.topics;
+      await DB.put('sessions', f); window.__toasts.length = 0;
+    }""")
+    Fake.brief = 'fail'
+    run("() => { Brief.want('F'); location.hash = 'session-F'; }")
+    toasted('速览没整理成')
+    p.wait_for_timeout(2000)
+    assert len(Fake.of('brief')) == before + 3, '在前台失败不该自动重试'
+    Fake.brief = 'ok'
+    print('OK 自动整理速览时切到后台失败：回到前台自动再整理一次；前台失败照旧只报错')
+
+    # ---------- 9) 课间点了「全部补上」，回工作台接着录：补转直接停掉，马上录上；接着录的那段在回看页不让改名 / 改转写 ----------
+    run(FAKE_MIC)
+    run("""async () => {
+      const now = Date.now();
+      Settings.save({ saveAudio: true });
+      const segs = Array.from({ length: 30 }, (_, i) => ({ id: 'r' + i, t: i * 7, en: 'Resume point ' + i + ' about supply.', zh: '第 ' + i + ' 点讲供给', status: 'done', by: 'x' }));
+      segs.splice(10, 0, %s); segs.splice(21, 0, %s);
+      await DB.put('sessions', { id: 'R', title: '刚录的', courseId: 'c', startedAt: now - 600000, endedAt: now - 300000, duration: 300, hasAudio: true, segments: segs, highlights: [], glossary: {},
+        confused: [{ t: 30, near: 'Resume point 4 about supply.' }] });
+      for (let k = 0; k < 5; k++) await DB.put('audio', { id: 'R_000' + k, sessionId: 'R', idx: k, blob: new Blob([new Int16Array(16000 * 60)]) });
+      await DB.put('notes', { id: 'n2', courseId: 'c', title: '接着录的笔记', markdown: '# x', createdAt: now });
+      await linkSession(await DB.get('notes', 'n2'), 'R');
+      location.hash = 'session-R';
+    }""" % (GAP % ('g1', 66), GAP % ('g2', 136)))
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === '刚录的'")
+    assert not p.is_disabled('#s-rename') and not p.is_disabled('#s-editmode') and p.locator('#s-recnow').count() == 0
+    Fake.audio_delay = 6   # 每处空档 Gemini 要 6 秒：两处一共要十几秒
+    click('#s-gapall')
+    p.wait_for_function("Retranscribe.busy('R')")
+    run("location.hash='desk-n2'")
+    wait('#dk-rtabs [data-r="live"]')
+    click('#dk-rtabs [data-r="live"]')
+    wait('#dk-start')
+    p.wait_for_function("document.querySelector('#dk-startmode')?.textContent.includes('接着')")
+    run("window.__toasts.length = 0")
+    t0 = time.time()
+    click('#dk-start')
+    p.wait_for_function("!!(State.live && State.live.record && State.live.record.id === 'R')", timeout=4000)
+    assert time.time() - t0 < 4, '接着录被补转挡住了'
+    assert not run("Retranscribe.busy('R')") and any('没补完的那一处先停下了' in x for x in run('window.__toasts')), run('window.__toasts')
+    assert sum(1 for g in run("DB.get('sessions','R')")['segments'] if g.get('gap')) == 2, '被停下的补转不该改动转写'
+    Fake.audio_delay = 0
+    # 正在接着录的这一段：回看页上改名 / 修改转写 / 用中文重讲先不让点，并写明原因（改了会被录音的自动保存冲掉）
+    run("location.hash='session-R'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === '刚录的'")
+    wait('#s-recnow')
+    assert '正在接着录' in text('#s-recnow')
+    assert p.is_disabled('#s-rename') and p.is_disabled('#s-editmode') and p.is_disabled('[data-cf-ex]')
+    assert not p.is_visible('#s-fix') and p.locator('[data-gapfix]').count() == 0
+    assert not p.is_disabled('#s-ask'), '速览和问这段录音照常能用'
+    run("async () => { await State.live.save(); }")
+    assert run("DB.get('sessions','R')")['title'] == '刚录的'
+    run("async () => { try { await State.live.stop(); } catch (e) {} State.live = null; location.hash = 'home'; }")
+    run("location.hash='session-R'")
+    p.wait_for_function("document.querySelector('#s-title')?.textContent === '刚录的' && !document.querySelector('#s-recnow')")
+    assert not p.is_disabled('#s-rename') and not p.is_disabled('#s-editmode')
+    print('OK 接着录优先于补转（补转直接停下、转写不动）；正在接着录的那段在回看页不让改名 / 改转写 / 重讲')
+
+    # ---------- 10) 手机宽度的工作台只显示一栏时占满屏幕宽度 ----------
+    p.set_viewport_size({'width': 390, 'height': 844})
+    run("location.hash='desk-n2'")
+    wait('#dk-cols .dcol:not([hidden])')
+    p.wait_for_timeout(500)
+    if not p.is_visible('#dk-rtabs [data-r="live"]'):   # 切到右栏（翻译 / AI）：它记的宽度比例是 0.85，以前只占八成多
+        click('.dk-toggles [data-col="right"]')
+        p.wait_for_timeout(400)
+    assert p.is_visible('#dk-rtabs [data-r="live"]')
+    one = run("""() => {
+      const cols = document.querySelector('#dk-cols'), vis = [...cols.querySelectorAll('.dcol')].filter(c => !c.hidden && c.getClientRects().length);
+      const cs = getComputedStyle(cols), inner = cols.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      return { n: vis.length, w: vis[0] ? vis[0].getBoundingClientRect().width : 0, inner, stacked: cols.classList.contains('stacked'), tpl: cols.style.gridTemplateColumns };
+    }""")
+    assert one['n'] == 1 and one['w'] >= one['inner'] - 2, f'手机上工作台这一栏没占满：{one}'
+    p.set_viewport_size({'width': 1280, 'height': 900})
+    print('OK 手机宽度的工作台单栏占满宽度')
+
+    assert not errors, errors
+    leaked = [u for u in blocked if any(h in u for h in AI_HOSTS)]
+    assert not leaked, leaked
+    print('OK 第二轮复查的回归全程无脚本异常，没有任何请求发向真实的 AI 服务')
+    ctx.close()
+
 
 def serve():
     ThreadingHTTPServer.request_queue_size = 64
@@ -672,6 +1009,7 @@ if __name__ == '__main__':
             browser = playwright.chromium.launch(headless=True)
             try:
                 check(browser, f'http://127.0.0.1:{server.server_port}/')
+                check2(browser, f'http://127.0.0.1:{server.server_port}/')
             finally:
                 browser.close()
     finally:

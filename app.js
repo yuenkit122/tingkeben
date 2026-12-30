@@ -1896,6 +1896,21 @@ async function renderNote(id, tab = 'note', opt = {}) {
     const aiAfter = () => { if (location.hash.slice(1).startsWith('note-' + id)) renderNote(id); };
     mountAiNoteBtn($('#ai-note-slot'), note, course, firstFile, files, aiAfter);
     mountBoard(firstFile);
+    // 进来时这份笔记正在生成（比如从课程页点「生成笔记」直接跳到这页）：按钮写明「正在生成」，写完以后把这页重画一次。
+    // 以前这个视图不等生成结束：提示「笔记生成好了」，页面却一直是「这一块还没有字」和「生成 AI 笔记」按钮，像没生成一样，容易再点一次又花一次钱
+    if (gen) {
+      $$('#ai-note-slot [data-ai-note]').forEach((x, i, all) => { x.disabled = true; if (i === all.length - 1) x.textContent = '正在生成…'; });
+      const here = () => pane.isConnected && location.hash.slice(1).split('~')[0] === 'note-' + id;
+      const done = async () => {
+        if (!here()) { gen.listeners.delete(done); return; }
+        if (State.gens.has(id)) return;
+        gen.listeners.delete(done);
+        // 生成期间写在画板上的手写 / 文本框先落库（只存画板自己的字段），再重画
+        try { if (Board.current && Board.current.note === note) await Board.current.flush(); } catch (e) {}
+        if (here()) renderNote(id);
+      };
+      gen.listeners.add(done);
+    }
     Promise.resolve(noteDocPane($('#nb-left'), note, course, null, { onFile, onReady: x => { docPaneRef = x || null; } })).then(x => { docPaneRef = x || null; });
     return;
   }
@@ -2812,6 +2827,25 @@ const SessionTr = (() => {
   const recording = id => { try { return typeof State !== 'undefined' && !!(State.live && State.live.record && State.live.record.id === id); } catch (e) { return false; } };
   const mins = n => Math.max(1, Math.ceil(n / 6 * 8 / 60));
   const call = (run, name, arg) => { try { run.ui && run.ui[name] && run.ui[name](arg); } catch (e) {} };
+  // 连不上（断网、请求超时、iPad 切到后台时在途的请求被系统掐掉）：不是这几句的问题，等一会儿自己再试，不整个停下
+  const netErr = e => !!e && !e.invalidTranslation && (e.offline || (!e.status && (e.timeout || /^(TypeError|AbortError|TimeoutError)$/.test(e.name || ''))));
+  // 等一会儿再试：页面在后台就先等回到前台，断网就先等联网（最多等 10 分钟），然后再歇一小会儿（默认 21 秒，等各家翻译服务的 20 秒冷却过去）。
+  // 等的时候点「停止翻译」、或者回工作台接着录，照常马上停（run.wake）
+  const waitNet = run => new Promise(done => {
+    let tm = null, over = false;
+    const doc = typeof document !== 'undefined' ? document : null, win = typeof window !== 'undefined' ? window : null;
+    const blocked = () => !!(doc && doc.visibilityState === 'hidden') || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const fin = () => {
+      if (over) return; over = true;
+      clearTimeout(tm);
+      try { doc && doc.removeEventListener('visibilitychange', check); win && win.removeEventListener('online', check); } catch (e) {}
+      run.wake = null; done();
+    };
+    function check() { clearTimeout(tm); tm = setTimeout(fin, blocked() ? 600000 : Math.min(21000, (Settings.load().translateGap || 6000) * 3.5)); }
+    try { doc && doc.addEventListener('visibilitychange', check); win && win.addEventListener('online', check); } catch (e) {}
+    run.wake = fin;
+    check();
+  });
   // seed = { rec, course }：回看页手上现成的记录，只用来列出要翻哪些句子（不用等读库，点下去当场就发第一批）；落库时一律以库里最新的为准
   async function work(id, run, seed) {
     let job = null, finished = false, gone = false, err = null, liveNow = false, bad = 0;
@@ -2833,12 +2867,21 @@ const SessionTr = (() => {
         const blockDeepSeek = Settings.load().blockClassDeepSeek === true;
         if (recording(id)) { liveNow = true; break; }
         let r = null;
-        try { r = await AI.translateBatch({ classroom:true, blockDeepSeek, items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: rec.glossary || {}, courseName: course?.name, vocab: [] }); }
-        catch (e) {
-          // 这一批的译文全都不合格（数字和原文对不上 / 没给对应的译文）：记下来，接着翻后面的，不整段停。限流、断网这些照旧停下
-          if (!e || !e.invalidTranslation) throw e;
-          r = { items: [] };
+        for (let netTries = 0; !r && !run.stop;) {
+          try { r = await AI.translateBatch({ classroom:true, blockDeepSeek, signal: run.ctl ? run.ctl.signal : undefined, items: batch.map(({g}, j) => ({ id: 's' + j, en: g.en })), context: [], glossary: rec.glossary || {}, courseName: course?.name, vocab: [] }); }
+          catch (e) {
+            // 点了「停止翻译」/ 回工作台接着录：正在飞的这一批直接掐掉（不用等它回来），这不算出错
+            if (run.stop) break;
+            // 这一批的译文全都不合格（数字和原文对不上 / 没给对应的译文）：记下来，接着翻后面的，不整段停
+            if (e && e.invalidTranslation) { r = { items: [] }; break; }
+            // 连不上：同一批最多自己再试 3 次。以前断一下就整个停下，iPad 切到后台几乎必中，回来还得自己发现、再点一次。限流这些照旧停下
+            if (!netErr(e) || ++netTries > 3) throw e;
+            if (job) job.sub(`连不上翻译服务，${typeof document !== 'undefined' && document.visibilityState === 'hidden' ? '回到前台后' : '过一会儿'}自动接着翻（已翻 ${run.done} / ${todo.length} 句）`);
+            await waitNet(run);
+            if (job && !run.stop) job.sub(`已翻 ${run.done} / ${todo.length} 句`);
+          }
         }
+        if (!r) break;   // 等的时候 / 请求在飞的时候被叫停
         const by = new Map((r.items || []).map(it => [String(it.id).replace(/[<>]/g, ''), it]));
         const hit = [];
         batch.forEach(({g}, j) => { if (by.get('s' + j)?.zh?.trim()) tried.delete(keyOf(g)); else { tried.add(keyOf(g)); bad++; } });
@@ -2876,8 +2919,12 @@ const SessionTr = (() => {
         job.done();
       }
       runs.delete(id);
+      // 翻译期间云同步是一分钟一次（见 sync.js 的 schedule）：结束后两秒内把最后的结果传上去。带毫秒数 = 「同步一下」，不算新改动
+      try { if (typeof Sync !== 'undefined' && run.total) Sync.schedule(2000); } catch (e) {}
       const left = run.total - run.done;
-      if (err) toast(`翻译停下来了：${String(err.message || err).replace(/[。.\s]+$/, '')}。${run.done ? `已经翻好的 ${run.done} 句都留着，` : ''}稍后再点一次，从没翻的地方接着翻。`, 9000);
+      // 连不上时浏览器给的是英文（Safari 是 Load failed）：换成人话
+      const why = err && netErr(err) && !/[\u4e00-\u9fff]/.test(String(err.message || '')) ? '连不上翻译服务（网络断了，或者 iPad 切到后台了）' : String((err && err.message) || err).replace(/[。.\s]+$/, '');
+      if (err) toast(`翻译停下来了：${why}。${run.done ? `已经翻好的 ${run.done} 句都留着，` : ''}稍后再点一次，从没翻的地方接着翻。`, 9000);
       else if (gone) { /* 录音没了，不用提示 */ }
       else if (liveNow) toast(`这段录音正在接着录，翻译先停下了${run.done ? `（已经翻好的 ${run.done} 句都留着）` : ''}。下课停止录音后，再点一次「翻译成中文」接着翻。`, 9000);
       else if (run.stop) { if (!run.quiet) toast(run.done ? `已停止，翻好的 ${run.done} 句都留着。想继续再点一次「翻译成中文」。` : '已停止翻译'); }
@@ -2890,10 +2937,14 @@ const SessionTr = (() => {
   return {
     pending, count, label, mins, isChinese,
     running: id => runs.get(id) || null,
-    // 停下并等这一批收尾（接着录之前用：不等它停稳，录音那边一存就把刚翻的冲掉了）。quiet：不弹「已停止」
+    // 有没有哪段录音正在翻（云同步据此放慢到一分钟一次：每翻完一批就整条上传一遍太费流量）
+    busy: () => runs.size > 0,
+    // 停下并等它停稳（接着录之前用：不等它停稳，录音那边一存就把刚翻的冲掉了）。quiet：不弹「已停止」
+    // 正在飞的那一批直接掐掉，不等它回来：老师已经开讲了，不能让学生干等十几秒
     async halt(id, quiet) {
       const run = runs.get(id); if (!run) return false;
       run.stop = true; if (quiet) run.quiet = true; run.wake && run.wake();
+      try { run.ctl && run.ctl.abort(); } catch (e) {}
       try { await run.promise; } catch (e) {}
       return true;
     },
@@ -2901,15 +2952,50 @@ const SessionTr = (() => {
     start(id, ui, seed) {
       let run = runs.get(id);
       if (run) { run.ui = ui; return run; }
-      run = { stop: false, done: 0, total: 0, ui, wake: null, at: Date.now(), promise: null };
+      run = { stop: false, done: 0, total: 0, ui, wake: null, at: Date.now(), promise: null, ctl: typeof AbortController !== 'undefined' ? new AbortController() : null };
       runs.set(id, run);
       run.promise = work(id, run, seed);
       return run;
     },
     watch(id, ui) { const run = runs.get(id); if (run) run.ui = ui; return run || null; },
-    stop(id) { const run = runs.get(id); if (run) { run.stop = true; run.wake && run.wake(); } },
+    // 点了就停：正在飞的那一批掐掉（已经落库的都留着），不用停在「正在停…」等它回来
+    stop(id) { const run = runs.get(id); if (run) { run.stop = true; run.wake && run.wake(); try { run.ctl && run.ctl.abort(); } catch (e) {} } },
   };
 })();
+
+/* 要用的功能还没填 key：弹一个小窗，一步跳到设置里填 key 的那一栏（只弹一句提示的话，还得自己去找设置在哪） */
+function askForKey(title, text, cat = 'ai') {
+  modal(`<h2>${esc(title)}</h2><p style="margin:0">${esc(text)}</p>
+    <div class="row" style="justify-content:flex-end"><button class="btn" data-close>先不填</button><a class="btn primary" id="ak-go" href="#settings~${cat}" data-close>去设置填 key</a></div>`);
+}
+
+/* 回看页点「优化笔记」时，这段录音还没挂在任何笔记上，会先建一份空笔记给弹窗用。
+   弹窗被取消（不是点「开始生成」关掉的）就把这份空笔记删掉：以前每取消一次，课程里就多一份空的「课堂笔记」。
+   只删确实还是空的（没有正文、补充笔记、手写，也没在生成、没在录音）；拿不准就留着 */
+function dropNoteIfCancelled(noteId) {
+  const wrap = $('#modal');
+  if (!wrap || wrap.hidden || typeof MutationObserver === 'undefined') return;
+  let last = '';
+  const onClick = e => { last = e.target.closest && e.target.closest('#ar-go') ? 'go' : 'other'; };
+  const onKey = e => { if (e.key === 'Escape') last = 'esc'; };
+  const stop = () => { mo.disconnect(); wrap.removeEventListener('click', onClick, true); wrap.removeEventListener('keydown', onKey, true); };
+  const mo = new MutationObserver(() => {
+    if (!wrap.hidden) return;
+    if (last === 'go') { stop(); return; }   // 点「开始生成」关掉的：笔记要留着
+    setTimeout(async () => {
+      if (!wrap.hidden) return;              // 又弹出了窗口（去关联录音 → 回到生成窗口）：接着等
+      stop();
+      try {
+        if (State.gens.has(noteId) || State.live?.noteId === noteId) return;
+        const cur = await DB.get('notes', noteId);
+        if (!cur || String(cur.markdown || '').trim() || String(cur.extraNotes || cur.extra || '').trim() || cur.status === 'generating' || Board.hasInk(cur)) return;
+        await DB.del('notes', noteId);
+      } catch (e) { /* 删不掉就留着，不影响别的 */ }
+    }, 600);
+  });
+  mo.observe(wrap, { attributes: true, attributeFilter: ['hidden'] });
+  wrap.addEventListener('click', onClick, true); wrap.addEventListener('keydown', onKey, true);
+}
 
 /* ---------- 录音回看 ---------- */
 let sessionBriefOff = null;   // 回看页监听「速览生成好了」的事件，离开这页 / 重画时解绑
@@ -2928,6 +3014,11 @@ async function renderSession(id) {
   if (sessionBriefOff) sessionBriefOff();
   DeskHome.opened('录音',id);
   s.segments = s.segments || []; s.highlights = s.highlights || [];
+  // 这段录音是不是正在（接着）录。录音那边每隔一两秒把内存里的整条记录存回库（只保住速览 / 聊天 / 话题分段），
+  // 这时在这页改名、改转写、用中文重讲、换课程，都会显示成功、然后被下一次自动保存悄悄冲掉：所以先不让改
+  const recNow = () => !!(State.live && State.live.record && State.live.record.id === id);
+  const recordingNow = recNow();
+  const REC_WAIT = '这段录音正在接着录，现在改了会被录音的自动保存冲掉。停止录音后再改。';
   const view_ = Settings.load().captionView;
   const hasBrief = typeof Brief !== 'undefined', canRefill = typeof Retranscribe !== 'undefined';
   const briefOk = () => { try { return hasBrief && !!Brief.usable(s); } catch (e) { return false; } };
@@ -2959,6 +3050,7 @@ async function renderSession(id) {
         </div>
       </div>
     </div>
+    ${recordingNow ? '<div class="banner" id="s-recnow"><div class="grow">这段录音正在接着录。改名、修改转写、用中文重讲要等停止录音以后再做（现在改了会被录音的自动保存冲掉）；速览和问这段录音可以照常用。</div></div>' : ''}
     ${!course ? '<div class="banner"><div class="grow">这段录音没有归到课程里。要整理成笔记，先把它放进一门课。</div><select id="s-move" style="width:auto"><option value="">选择课程</option>' + State.courses.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('') + '</select></div>' : ''}
     <div id="s-brief-host"></div>
     ${!s.brief && (s.segments || []).length >= 12 && ((s.topics || []).length || !briefOk()) ? `<div class="topics noprint" id="s-topicbar">${(s.topics || []).length
@@ -3023,6 +3115,8 @@ async function renderSession(id) {
   };
   const todoBtn = $('#s-todo');
   if (todoBtn) todoBtn.onclick = async () => {
+    // 复习清单要放进这门课的一份笔记里：没归课程时先说清楚（以前直接弹一句英文报错）
+    if (!course) { toast('先在上面把这段录音放进一门课，再整理复习清单。', 6000); return; }
     todoBtn.disabled = true;
     try {
       const notes = await DB.byIndex('notes', 'courseId', s.courseId);
@@ -3036,9 +3130,11 @@ async function renderSession(id) {
   const enh = $('#s-enhance'); if (enh) enh.onclick = async () => {
     const notes = await DB.byIndex('notes', 'courseId', course.id);
     let n = notes.filter(x => noteSessionIds(x).includes(s.id)).sort((a, b) => b.createdAt - a.createdAt)[0];
+    const fresh = !n;   // 这段录音还没挂在任何笔记上：先建一份空的（弹窗里要用它）
     if (!n) { n = await newBlankNote(course, {}); }
     await linkSession(n, s.id);
     await enhanceNote(n, course, () => { location.hash = 'note-' + n.id; });
+    if (fresh) dropNoteIfCancelled(n.id);
   };
   const mg = $('#s-merge'); if (mg) mg.onclick = async () => {
     const notes = (await DB.byIndex('notes', 'courseId', course.id)).filter(n => n.markdown).sort((a, b) => b.createdAt - a.createdAt);
@@ -3052,8 +3148,10 @@ async function renderSession(id) {
   $$('[data-cf]').forEach(row => {
     const c = s.confused[Number(row.dataset.cf)];
     $('[data-cf-go]', row).onclick = () => { let k = 0; s.segments.forEach((g, i) => { if (g.t <= c.t - 8) k = i; }); const el = $(`.cap[data-i="${k}"]`); if (el) { el.scrollIntoView({ block: 'center' }); el.click(); el.classList.add('flash-hit'); setTimeout(() => el.classList.remove('flash-hit'), 1600); if (!s.hasAudio) toast('跳到了 ' + fmtTime(c.t) + '（这节没有保存录音，只能看文字）'); } };
+    if (recordingNow) $('[data-cf-ex]', row).disabled = true;
     $('[data-cf-ex]', row).onclick = async () => {
-      if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+      if (recNow()) { toast(REC_WAIT, 6000); return; }
+      if (!Settings.load().deepseekKey) { askForKey('「用中文重讲」要用 DeepSeek', '还没填 DeepSeek 的 API key。填好以后回到这一页再点一次。'); return; }
       const ex = $('.cf-ex', row); ex.hidden = false; ex.className = 'md cf-ex'; ex.innerHTML = '<span class="spin"></span>';
       const around = s.segments.filter(g => g.t >= c.t - 60 && g.t <= c.t + 20).map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n') || c.near;
       try {
@@ -3129,7 +3227,7 @@ async function renderSession(id) {
   // 只写用户改动过的句子。编辑过程中若其他设备改了同一句，保留输入供核对。
   let editing = false, savingEdit = false, gapBusy = 0;
   // 正在保存修改 / 正在翻译 / 正在用录音补转时，先不让改转写（句子正在变，改了也对不上）
-  const lockEdit = () => { edit.disabled = savingEdit || gapBusy > 0 || !!SessionTr.running(id); };
+  const lockEdit = () => { edit.disabled = recordingNow || savingEdit || gapBusy > 0 || !!SessionTr.running(id); };
   const sameSegment = (a,b) => a && a.id === b.id && a.t === b.t && a.en === b.en;
   function setEditing(on) {
     editing = on;
@@ -3177,7 +3275,8 @@ async function renderSession(id) {
   // 这节没存录音时，标记也能跳：只跳文字，不给假播放器
   $$('[data-hl]').forEach(b => { if (!b.onclick) b.onclick = () => { jumpTo(s.highlights[Number(b.dataset.hl)].t); toast('这节没保存录音，已经跳到对应文字'); }; });
   $$('[data-hl-play]').forEach(b => { if (!b.onclick) b.onclick = () => { const t = s.highlights[Number(b.dataset.hlPlay)].t; jumpTo(t); toast('这节没保存录音，已经跳到 ' + fmtTime(t)); }; });
-  $('#s-rename').onclick = () => modal(`<h2>改名</h2><input id="r-in" type="text" value="${esc(s.title)}"><div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="r-ok">保存</button></div>`, (box, close) => {
+  if (recordingNow) $('#s-rename').disabled = true;
+  $('#s-rename').onclick = () => recNow() ? toast(REC_WAIT, 6000) : modal(`<h2>改名</h2><input id="r-in" type="text" value="${esc(s.title)}"><div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="r-ok">保存</button></div>`, (box, close) => {
     $('#r-ok', box).onclick = async () => {
       const title = $('#r-in', box).value.trim() || s.title;
       if (!await DB.patch('sessions',id,cur => { cur.title = title; })) { toast('录音已移除'); return; }
@@ -3189,7 +3288,6 @@ async function renderSession(id) {
   const au = $('#s-audio'); if (au) au.onclick = async () => { const w = await sessionWav(s.id); if (!w) { toast('没有保存录音'); return; } download(w, s.title.replace(/[\\/:*?"<>|]/g, '_') + '.wav'); };
   /* ----- 补中文翻译：只录英文的课、上课时翻译失败的句子（真正干活的是上面的 SessionTr） ----- */
   const fx = $('#s-fix');
-  const recordingNow = !!(State.live && State.live.record && State.live.record.id === id);   // 这段还在录：停了再翻，免得和实时翻译抢着写
   function paintFix() {
     const run = SessionTr.running(id);
     if (run) { fx.hidden = false; fx.disabled = run.stop; fx.textContent = run.stop ? '正在停…' : '停止翻译'; }
@@ -3220,14 +3318,22 @@ async function renderSession(id) {
     const going = SessionTr.running(id);
     if (going) {
       if (Date.now() - (going.at || 0) < 800) return;   // 刚点开始就又点了一下（连点 / 双击）：不当成「停止」
-      SessionTr.stop(id); paintFix(); return;            // 进行中再点 = 停（这一批翻完就停）
+      SessionTr.stop(id); paintFix(); return;            // 进行中再点 = 停（正在翻的这一批不要了，已经落库的都留着）
     }
     const n = SessionTr.count(s.segments);
     if (!n || editing) return;
     if (navigator.onLine === false) { toast('现在没联网，翻译要联网。连上网后再点一次。', 5000); return; }
+    const st = Settings.load(), ds = st.translateProvider === 'deepseek';
+    // 一家能用的翻译服务都没有（没填 key）：直接说，并给一步到设置的按钮。以前先弹确认框说「大约 N 分钟」，点了开始才告诉你没有可用的翻译模型
+    let canTr = true;
+    try { canTr = ds ? !!String(st.deepseekKey || '').trim() : st.poolFallback === 'local' || AI.poolStatus().some(x => x.hasKey && !x.off); } catch (e) {}
+    if (!canTr) {
+      if (ds) askForKey('翻译要先填 DeepSeek 的 key', '你在设置里选了翻译「只用 DeepSeek」，但还没填 DeepSeek 的 API key。填好以后回到这一页再点一次「翻译成中文」。');
+      else askForKey('翻译要先填一个翻译服务的 key', '课后翻译和上课时的中文翻译用的是同一批翻译服务，现在一家都还没填 key（Gemini 的免费 key 就行）。填好以后回到这一页再点一次「翻译成中文」。', 'translate');
+      return;
+    }
     const go = () => { SessionTr.start(id, trUi, { rec: s, course }); paintFix(); };
     if (n <= 30) { go(); return; }
-    const st = Settings.load(), ds = st.translateProvider === 'deepseek';
     // 免费的被限流时，默认设置下会自动改用付费的 DeepSeek：这里如实说，不能只写「免费」
     let paidBackup = false;
     try { paidBackup = !ds && st.blockClassDeepSeek !== true && (st.poolFallback || 'deepseek') === 'deepseek' && AI.poolStatus().some(x => x.id === 'deepseek' && x.hasKey && !x.off); } catch (e) {}
@@ -3237,6 +3343,7 @@ async function renderSession(id) {
     modal(`<h2>把这节课翻译成中文</h2>
       <p>一共 ${n} 句要翻，${who}，大约要 ${SessionTr.mins(n)} 分钟。</p>
       <p class="hint">翻好一句显示一句，不用守着：进度显示在转写上方，离开这页后在左下角。想停随时点「停止翻译」，已经翻好的都留着，下次从没翻的地方接着翻。</p>
+      <p class="hint">iPad 上请让听课本留在前台、别锁屏（切到后台系统会把翻译暂停）；切走了也不要紧，回来以后会自己接着翻。</p>
       <div class="row" style="justify-content:flex-end"><button class="btn" data-close>先不翻</button><button class="btn primary" id="tr-go">开始翻译</button></div>`, (box, close) => {
       $('#tr-go', box).onclick = () => { close(); if (caps.isConnected && !editing && !SessionTr.running(id)) go(); };
     });
@@ -3244,7 +3351,8 @@ async function renderSession(id) {
   // 「翻译失败 · 重试」：翻好后那一行会重画，所以用事件委托
   caps.addEventListener('click', e => { if (e.target.closest('[data-retry]') && !fx.hidden && !SessionTr.running(id)) fx.click(); });
   confirmClick($('#s-del'), '确认删除', async () => { if (await deleteSession(s.id)) Nav.back(course ? 'course-' + course.id + '~sessions' : 'home'); });
-  const mv = $('#s-move'); if (mv) mv.onchange = async () => { if (!mv.value) return; if (await DB.patch('sessions', id, cur => { cur.courseId = mv.value; })) { toast('已放进课程'); renderSession(id); } };
+  const mv = $('#s-move'); if (mv && recordingNow) mv.disabled = true;
+  if (mv) mv.onchange = async () => { if (!mv.value) return; if (recNow()) { mv.value = ''; toast(REC_WAIT, 6000); return; } if (await DB.patch('sessions', id, cur => { cur.courseId = mv.value; })) { toast('已放进课程'); renderSession(id); } };
 
   /* ----- 2.8.0：时间点跳转、章节小标题、课后速览、问这段录音、用录音补转 ----- */
   const onPage = () => location.hash.slice(1) === 'session-' + id && caps.isConnected;
@@ -3302,6 +3410,19 @@ async function renderSession(id) {
     b.type = 'button'; b.id = 's-askback'; b.className = 'btn small primary ask-back noprint'; b.textContent = '💬 回到问答';
     b.onclick = () => { b.remove(); openAsk(); };
     caps.closest('.seg-list').after(b);
+    // 贴着屏幕下沿、停在播放条（没有播放条时是手机的底部导航）上方：按它们实际的位置算，
+    // 手机上播放条会折成两行、还叠着底部导航，写死一个高度不是压住进度条就是飘得太高
+    const place = () => {
+      if (!b.isConnected) { mo && mo.disconnect(); window.removeEventListener('resize', place); return; }
+      const pl = $('#player'), tb = $('#tabbar');
+      const foot = pl && !pl.hidden ? pl : tb && tb.getClientRects().length ? tb : null;
+      b.style.bottom = Math.round(foot ? Math.max(12, innerHeight - foot.getBoundingClientRect().top + 8) : 16) + 'px';
+    };
+    const pl = $('#player');
+    const mo = pl && typeof MutationObserver !== 'undefined' ? new MutationObserver(place) : null;   // 点了时间以后播放条才出现
+    if (mo) mo.observe(pl, { attributes: true, attributeFilter: ['hidden'] });
+    window.addEventListener('resize', place);
+    place();
   };
   sessionSeek = { id, fn: t => {
     if (!onPage()) return;
@@ -3338,9 +3459,30 @@ async function renderSession(id) {
     if (s.brief) $('#s-topicbar')?.remove();
     if (hasTerms()) $('#s-gloss')?.remove();
   }
-  function startBrief() {
+  // 刚下课自动整理的那一次：学生多半马上合上 iPad / 切到别的 App，页面被系统挂起、请求断掉。
+  // 记下这期间页面有没有进过后台；因为这个失败的，回到前台 / 连上网以后自己再整理一次（只一次），不用学生回来对着报错再点
+  let briefAuto = null;   // { hid, used, off }
+  const visible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  function retryBriefWhenBack() {
+    const go = () => {
+      if (!visible() || navigator.onLine === false) return;
+      document.removeEventListener('visibilitychange', go); window.removeEventListener('online', go);
+      setTimeout(() => { if (onPage() && !s.brief && !recNow() && !Brief.running(id)) startBrief(); }, 1500);
+    };
+    document.addEventListener('visibilitychange', go); window.addEventListener('online', go);
+    go();
+  }
+  function startBrief(isAuto) {
     if (!hasBrief) return;
     briefErr = '';
+    if (briefAuto && briefAuto.off) briefAuto.off();
+    briefAuto = null;
+    if (isAuto === true) {
+      const a = briefAuto = { hid: !visible(), used: false, off: null };
+      const mark = () => { if (!visible()) a.hid = true; };
+      document.addEventListener('visibilitychange', mark);
+      a.off = () => document.removeEventListener('visibilitychange', mark);
+    }
     let p = null;
     try { p = Brief.generate(s, course); } catch (e) { briefErr = e.message || String(e); }
     briefRun = p;
@@ -3385,7 +3527,16 @@ async function renderSession(id) {
     if (!onPage()) { if (location.hash.slice(1) !== 'session-' + id || !caps.isConnected) offBrief(); return; }
     const d = e.detail || {};
     if (d.id !== id) return;
+    const a = briefAuto; briefAuto = null;
+    if (a && a.off) a.off();
     if (d.brief) { s.brief = d.brief; briefErr = ''; if (hasChapters()) s.topics = s.brief.chapters.map(({ t, title }) => ({ t, title })); briefChanged(false); }
+    else if (d.error && a && !a.used && !d.aborted && !s.brief && (a.hid || navigator.onLine === false)) {
+      // 自动整理时切到了后台 / 断了网：不弹报错，等回来自己再整理一次
+      a.used = true;
+      briefErr = '刚才切到后台（或者断网）时连接断了。回到这一页、连上网以后会自动再整理一次，不用点';
+      paintBrief(false);
+      retryBriefWhenBack();
+    }
     else if (d.error) {
       briefErr = String(d.error); paintBrief(false);
       // 卡片可能被收起或滚出屏幕了：再弹一句，免得点了以后像没反应。自己点「停止」的不用弹
@@ -3420,7 +3571,7 @@ async function renderSession(id) {
     });
     let wanted = false, auto = false, running = false;
     try { wanted = !!Brief.wanted(id); running = !!Brief.running(id); auto = wanted && !running && !recordingNow && !!Brief.auto(s); } catch (e) {}
-    if (auto) startBrief(); else paintBrief(running);
+    if (auto) startBrief(true); else paintBrief(running);
   }
 
   // 断网空档：用本机存着的录音让 AI 重听一遍补上（按钮只在回看页加，capHTML 不动）
@@ -3444,7 +3595,7 @@ async function renderSession(id) {
   async function fixGaps(ids) {
     if (!canRefill || gapBusy) return;
     if (editing) { toast('先点「保存修改」，再来补这段'); return; }
-    if (!Settings.load().geminiKey) { toast('补转要用 Gemini，先去设置里填 key', 5000); return; }
+    if (!Settings.load().geminiKey) { askForKey('用录音补转要用 Gemini', '还没填 Gemini 的 API key（免费的就行）。填好以后回到这一页再点一次。'); return; }
     if (navigator.onLine === false) { toast('现在没联网，补转要联网。连上网后再点一次。', 5000); return; }
     let list = [];
     try { list = Retranscribe.gaps(s).filter(x => ids.includes(x.id)); } catch (e) {}
@@ -3820,7 +3971,7 @@ function cloudLoginModal(after, startTab) {
 function cloudAdminModal() {
   const close = modal('<h2>邀请朋友 / 管理账号</h2><div class="hint">读取中…</div>', () => {});
   const box = $('#modal-box');
-  const inviteText = code => `听课本云服务邀请\n1. 打开听课本 → 设置 → 云服务 →「我有邀请码，注册」\n2. 邀请码：${code}\n3. 用户名和密码自己定（密码至少 8 位）。密码我看不到，忘了告诉我，我帮你重置。\n云服务网址（一般已经填好）：${Sync.account().url}`;
+  const inviteText = code => `听课本云服务邀请\n1. 打开听课本 → 设置 → 云同步 →「我有邀请码，注册」\n2. 邀请码：${code}\n3. 用户名和密码自己定（密码至少 8 位）。密码我看不到，忘了告诉我，我帮你重置。\n云服务网址（一般已经填好）：${Sync.account().url}`;
   const showCode = c => c.slice(0, 5) + '-' + c.slice(5);
   const load = async (flash) => {
     let d;
@@ -3851,7 +4002,7 @@ function cloudAdminModal() {
     $$('[data-del]', box).forEach(b => confirmClick(b, '确认作废', async () => { try { await Sync.api('/admin/invites/' + b.dataset.del, 'DELETE'); await load(); } catch (e) { toast(e.message, 6000); } }));
     $$('[data-toggle]', box).forEach(b => confirmClick(b, b.dataset.on === '1' ? '确认恢复' : '确认停用', async () => { try { await Sync.api('/admin/users/' + b.dataset.toggle, 'POST', { disabled: b.dataset.on !== '1' }); await load(); } catch (e) { toast(e.message, 6000); } }));
     $$('[data-reset]', box).forEach(b => confirmClick(b, '确认重置', async () => {
-      try { const j = await Sync.api('/admin/users/' + b.dataset.reset, 'POST', { resetPassword: true }); await load(`<div class="hint">${esc(b.dataset.reset)} 的临时密码：<code>${j.tempPassword}</code>（只显示这一次。发给对方，让对方登录后在「设置 → 云服务 → 改密码」换掉）</div>`); }
+      try { const j = await Sync.api('/admin/users/' + b.dataset.reset, 'POST', { resetPassword: true }); await load(`<div class="hint">${esc(b.dataset.reset)} 的临时密码：<code>${j.tempPassword}</code>（只显示这一次。发给对方，让对方登录后在「设置 → 云同步 → 改密码」换掉）</div>`); }
       catch (e) { toast(e.message, 6000); }
     }));
   };

@@ -3179,10 +3179,13 @@ html.is-touch [data-gapfix] { min-height: 40px; padding: 0 16px; font-size: 14px
 .brief-busy #bf-stop { flex: none; }
 
 /* 窄屏点了回答里的时间、抽屉自动收起后：留在播放条上方的「回到问答」 */
-.ask-back {
+/* 选择器要写成 .btn.ask-back：只写 .ask-back 会被 .btn.primary 的 position: relative 盖掉，按钮就掉到整页转写的最底下去了。
+   bottom 是兜底值，实际位置由 app.js 按播放条 / 底部导航的真实位置算 */
+.btn.ask-back {
   position: sticky; bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 7; display: flex; width: fit-content; margin: 10px 4px 10px auto;
   box-shadow: var(--shadow);
 }
+@media (max-width: 760px) { .btn.ask-back { bottom: calc(174px + env(safe-area-inset-bottom)); } }
 html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
 
 /* ---------- 「问这段录音」抽屉停在右边时：宽屏给正文让出位置，底部播放条跟着正文走，不会被盖住 ---------- */

@@ -58,7 +58,9 @@ const AI = (() => {
   }
 
   /* ---------- 流式生成笔记 ---------- */
-  async function deepseekStream({ system, user, messages, onText, onThinking, signal, thinking, json, maxTokens, purpose }) {
+  /* onAlive：连接上每来一点数据就叫一次（排队时的 keep-alive、思考内容也算），给调用方判断「连接是不是挂死了」用；
+     onFinish(原因)：流结束时叫一次，原因是 'length' 表示写到字数上限被掐断（json 模式下正文里不会加提示，调用方自己处理） */
+  async function deepseekStream({ system, user, messages, onText, onThinking, onAlive, onFinish, signal, thinking, json, maxTokens, purpose }) {
     const p = notesProvider();
     const key = needKey(p.id);
     const useThink = thinking === undefined ? p.thinking : thinking;
@@ -102,6 +104,7 @@ const AI = (() => {
         throw new AIError(`和 ${p.label} 的连接中途断了（网络不稳？）${text ? '，已经写出来的部分留着' : ''}。`, 0);
       }
       if (done) break;
+      if (onAlive) { try { onAlive(); } catch (e) {} }
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop();
@@ -120,6 +123,7 @@ const AI = (() => {
         } catch (e) { /* 半行，忽略 */ }
       }
     }
+    if (onFinish) { try { onFinish(finish); } catch (e) {} }
     if (!text.trim()) throw new AIError(`${p.label} 没有返回内容，换个模型或少选几个文件再试。`, 0);
     // 写到字数上限被掐断：以前照常当成写完了，笔记 / 回答缺了后半截也没人知道
     if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。'; onText && onText(text); }
@@ -434,7 +438,8 @@ const AI = (() => {
       if (truncated && !text.includes('###')) text = text.slice(0, text.lastIndexOf('\n') + 1);
       return finishOutput(text, items, translationLines(text));
     } catch (e) {
-      if (e.name === 'AbortError' && !signal?.aborted) throw new AIError(`${p.label} 翻译超时，请稍后再试`, 0);
+      // 超时（4 秒没出第一个字、或出字后卡住）：带个 timeout 记号。同传那边据此把句子放回队列重试，不直接判失败
+      if (e.name === 'AbortError' && !signal?.aborted) throw Object.assign(new AIError(`${p.label} 翻译超时，请稍后再试`, 0), { timeout: true });
       throw e;
     } finally {
       clearTimeout(firstTimer); clearTimeout(totalTimer); clearTimeout(stallTimer);

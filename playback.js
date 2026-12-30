@@ -111,7 +111,11 @@ const SessionPlayer = (() => {
         stopAt = 0;
         await action(a);
       } catch (e) {
-        if (active() && e.name !== 'AbortError') toast('未能播放录音，请再点一次播放');
+        if (!active() || e.name === 'AbortError') return;
+        // iPad / iPhone 的 Safari 会拒绝「不是点击当场发起的播放」（这页第一次点时间要先把录音读出来、从别的页面点时间跳过来都算）。
+        // 位置其实已经定好了，播放条也显示着：说清楚点哪里，而不是「再点一次」（窄屏上那个时间按钮可能已经随抽屉收起来了）
+        if (e.name === 'NotAllowedError') toast(`已经定位到 ${fmtTime(audio ? audio.currentTime : 0)}，点一下播放条上的 ▶ 就从这里开始播`, 5000);
+        else toast('未能播放录音，请再点一次播放');
       }
     }
     const playAt = (t, duration = 0) => control(a => {

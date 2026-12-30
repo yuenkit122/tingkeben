@@ -310,11 +310,13 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
   {
     // 所有翻译服务都超时（没有 HTTP 回应）也算连不上；别的错误照旧直接标失败，不反复重试
     let n = 0;
-    const t = live(FAST, o => { if (++n === 1) throw new DOMException('aborted', 'AbortError'); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin();
+    // 超时的错误形状照 ai.js 实际抛的写：普通 Error、status 0、带 timeout 记号（不是 AbortError）
+    const t = live(FAST, o => { if (++n === 1) throw Object.assign(new Error('翻译超时，请稍后再试'), { status: 0, timeout: true }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin();
     s.onFinalText('First sentence here.'); await settle();
-    assert.equal(s.segments[0].status, 'pending');
+    assert.equal(s.segments[0].status, 'pending', '网卡住（超时）也放回队列');
     await t.advance(3000); assert.equal(s.segments[0].status, 'done');
-    for (const err of [Object.assign(new Error('server'), { status: 500 }), new Error('boom'), Object.assign(new TypeError('bad output'), { invalidTranslation: true })]) {
+    // 同样没有状态码、但不是网络的事（数据不完整、没返回内容）：不反复试
+    for (const err of [Object.assign(new Error('server'), { status: 500 }), new Error('boom'), Object.assign(new Error('翻译数据不完整，请稍后补翻。'), { status: 0 }), Object.assign(new TypeError('bad output'), { invalidTranslation: true })]) {
       const u = live(FAST, () => { throw err; }), v = u.begin();
       v.onFinalText('First sentence here.'); await settle();
       assert.equal(v.segments[0].status, 'failed'); await u.advance(60000); assert.equal(u.calls.length, 1);
@@ -555,4 +557,43 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     assert.equal(r.items[0].zh, '译文'); assert.equal(p.calls.length, 1);
   }
   console.log('OK 中途卡住 5 秒换下一家并翻完；只用 DeepSeek 时不提前放弃');
+
+  // 11. 真的 ai.js + 真的 live.js 连在一起：网「卡住」（请求发出去不回，被 4 秒超时掐掉）时句子放回队列，网好了自己翻出来。
+  //     以前只用假的 translateBatch 抛 AbortError 测过，而 ai.js 实际抛的是包过的超时错误，那条重试从没生效
+  {
+    const c = clockwork(Date.UTC(2026, 11, 30, 2)), storage = new Map();
+    let uid = 0, stuck = true, sent = 0;
+    const settings = { ...FAST, translateProvider: 'pool', geminiKey: 'k', poolFallback: 'pause' };
+    const ctx = vm.createContext({
+      AbortController, DOMException, TextDecoder, Blob, Response, Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout, setInterval: () => 0, clearInterval: () => {},
+      localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+      Settings: { load: () => settings }, DB: { uid: p => (p || '') + (++uid), put: async () => {} },
+      window: { addEventListener() {}, removeEventListener() {} },
+      fetch: (url, o) => {
+        sent++;
+        if (!stuck) return Promise.resolve(good());
+        return new Promise((_, reject) => o.signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError'))));
+      },
+    });
+    const api = vm.runInContext(aiSrc + '\n' + liveSrc + '\n;({ LiveSession, AI })', ctx);
+    const shape = api.AI.translateBatch(ask()).catch(e => e);
+    await settle(20); await c.advance(25000, 20);
+    const e = await shape;
+    assert.equal(e.name, 'Error'); assert.equal(e.status, 0); assert.equal(e.timeout, true, 'ai.js 的超时错误带 timeout 记号'); assert.match(e.message, /翻译超时/);
+    await c.advance(120000, 20);   // 让各家的冷却过去
+    const st = [];
+    const s = new api.LiveSession({ onStatus: x => st.push(x) });
+    s.record = { highlights: [], confused: [] }; s.newSamples = 16000 * 75;
+    const pump = s.pump.bind(s); s.pump = () => pump().catch(() => {});
+    s.onFinalText('First sentence here.'); await settle(20);
+    await c.advance(25000, 20);
+    assert.equal(s.segments[0].status, 'pending', '网卡住时这一句还在排队，没有被判成翻译失败');
+    assert.ok(s.segments[0].netTries >= 1); assert.ok(st.includes('offline'), '状态写的是连不上');
+    stuck = false;
+    await c.advance(60000, 20);
+    assert.equal(s.segments[0].status, 'done', '网好了自己翻出来，不用点重试'); assert.equal(s.segments[0].zh, '译文');
+    assert.equal(st.at(-1), 'live'); assert.ok(sent >= 3);
+    s.closed = true;
+  }
+  console.log('OK 真 ai.js + 真 live.js：请求卡住超时后句子放回队列，网恢复后自动翻出');
 })().catch(e => { console.error(e); process.exitCode = 1; });

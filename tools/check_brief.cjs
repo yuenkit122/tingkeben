@@ -467,7 +467,8 @@ const goodRaw = () => ({
   assert.equal(env.Brief.running('ses1'), false);
   assert.equal(env.calls.length, 1);
   let call = env.calls[0];
-  same([call.json, call.thinking, call.maxTokens, call.purpose], [true, false, 4000, 'brief']);
+  same([call.json, call.thinking, call.maxTokens, call.purpose], [true, false, 8000, 'brief']);
+  assert.equal(typeof call.onAlive, 'function'); assert.equal(typeof call.onFinish, 'function');
   assert.ok(call.user.includes('库里的新标题') && !call.user.includes('页面上的旧标题'), '用库里最新的记录');
   assert.ok(call.user.includes('课程：Microeconomics'));
   assert.equal(typeof call.onText, 'function');
@@ -514,8 +515,9 @@ const goodRaw = () => ({
     env.sandbox.AI.deepseekStream = opts => { hung++; env.calls.push(opts); return new Promise(() => {}); };
     let p = env.Brief.generate(clone(old), course);
     for (let k = 0; k < 50 && !timers.length; k++) await new Promise(r => setImmediate(r));
-    assert.equal(timers.length, 1); assert.equal(timers[0].ms, 45000); assert.equal(env.Brief.QUIET_MS, 45000);
-    timers.splice(0).forEach(t => t.fn());
+    // 两个表：45 秒没有任何动静就停；一直有动静但 4 分钟没写完也停
+    same(timers.map(t => t.ms).sort((a, b) => a - b), [45000, 240000]); assert.equal(env.Brief.QUIET_MS, 45000); assert.equal(env.Brief.HARD_MS, 240000);
+    timers.splice(0).filter(t => t.ms === 45000).forEach(t => t.fn());
     let e = await p.then(() => null, x => x);
     assert.ok(e && /等太久没有回应/.test(e.message) && /再点一次/.test(e.message), e && e.message);
     assert.ok(env.calls[0].signal.aborted, '超时后要把请求掐掉');
@@ -532,7 +534,54 @@ const goodRaw = () => ({
     assert.ok(env.events[1].detail.aborted && /已经停下来了/.test(env.events[1].detail.error));
     assert.equal(timers.length, 0, '停下后看门狗要清掉'); assert.equal(env.Brief.stop('ses1'), false);
     same(env.patches, []);
+    // AI 服务在排队（一直发心跳）或者先输出思考内容：连接是活的，不能在 45 秒时误杀。
+    // 假的流每来一次数据就调 onAlive（ai.js 里 keep-alive 行和思考内容都会触发它），不调 onText
+    let live = null;
+    env.sandbox.AI.deepseekStream = opts => { env.calls.push(opts); return new Promise(res => { live = { opts, res }; }); };
+    p = env.Brief.generate(clone(old), course);
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    const quiet0 = timers.find(t => t.ms === 45000), hard0 = timers.find(t => t.ms === 240000);
+    assert.ok(quiet0 && hard0);
+    live.opts.onAlive();
+    const quiet1 = timers.find(t => t.ms === 45000);
+    assert.ok(quiet1 && quiet1 !== quiet0, '来了心跳 / 思考内容：45 秒的表要重新算');
+    assert.equal(timers.find(t => t.ms === 240000), hard0, '4 分钟的总表不因为心跳往后推');
+    assert.equal(timers.length, 2);
+    live.res(JSON.stringify(goodRaw()));
+    b = await p;
+    assert.equal(b.chapters.length, 3, '排了一阵队以后照常整理出来'); assert.equal(timers.length, 0);
+    // 一直有心跳但 4 分钟还没写完：停下，话里不只说「检查网络」
+    live = null;
+    p = env.Brief.generate(clone(old), course);
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    live.opts.onAlive(); live.opts.onAlive();
+    timers.splice(0).filter(t => t.ms === 240000).forEach(t => t.fn());
+    e = await p.then(() => null, x => x);
+    assert.ok(e && /等太久/.test(e.message) && /AI 服务正忙/.test(e.message), e && e.message);
+    assert.ok(live.opts.signal.aborted);
   }
+  // 写到输出上限被掐断（JSON 不完整）：换精简版（段数减半）再试一次，不原样重来
+  {
+    env = makeEnv(); const long = makeSession(40); long.duration = 7200; env.store.sessions.set('ses1', long);
+    const full = JSON.stringify(goodRaw());
+    env.sandbox.AI.deepseekStream = async opts => { env.calls.push(opts); const n = env.calls.length; if (n === 1) { opts.onFinish('length'); return full.slice(0, Math.floor(full.length * .7)); } opts.onFinish('stop'); return full; };
+    b = await env.Brief.generate(clone(long), course);
+    assert.equal(env.calls.length, 2, '被掐断：换精简版再试一次');
+    assert.ok(/最多 24 段/.test(env.calls[0].user) && /最多 12 段/.test(env.calls[1].user), '第二次段数减半');
+    assert.ok(/写得紧凑/.test(env.calls[1].user) && !/写得紧凑/.test(env.calls[0].user));
+    assert.equal(b.chapters.length, 3); assert.ok(env.store.sessions.get('ses1').brief);
+    // 精简版还是被掐断：如实说，不再试，不写库
+    env = makeEnv(); env.store.sessions.set('ses1', clone(long));
+    env.sandbox.AI.deepseekStream = async opts => { env.calls.push(opts); opts.onFinish('length'); return full.slice(0, 200); };
+    await rejects(env.Brief.generate(clone(long), course), /写到一半被截断了/);
+    assert.equal(env.calls.length, 2); same(env.patches, []);
+    // 没被掐断、只是格式不对：照旧只试一次
+    env = makeEnv(); env.store.sessions.set('ses1', clone(long));
+    env.sandbox.AI.deepseekStream = async opts => { env.calls.push(opts); opts.onFinish('stop'); return '这不是 JSON'; };
+    await rejects(env.Brief.generate(clone(long), course), /没能整理出速览/);
+    assert.equal(env.calls.length, 1);
+  }
+  console.log('OK 排队心跳 / 思考内容不会被 45 秒看门狗误杀，4 分钟总上限仍然有效；输出被掐断时换精简版重试一次');
   console.log('OK generate 成功：用库里最新记录、只 patch 自己的字段、写回页面对象、发事件、进度条收尾；挂住 45 秒自己停、可以手动停');
 
   /* ---------- generate：太长重试 ---------- */
@@ -621,6 +670,29 @@ const goodRaw = () => ({
   assert.notEqual(p4, p1, '跑完以后再点是新的一次');
   await p4; assert.equal(env.calls.length, 3);
   console.log('OK generate 并发：同一段录音同时只跑一个');
+
+  /* ---------- 真的 ai.js 的 deepseekStream：心跳和思考内容会触发 onAlive，被掐断会经 onFinish 告诉调用方 ---------- */
+  {
+    const enc = new TextEncoder();
+    const data = o => `data: ${JSON.stringify(o)}\n\n`;
+    const parts = [': keep-alive\n\n', ': keep-alive\n\n', data({ choices: [{ delta: { reasoning_content: '想一想' } }] }), data({ choices: [{ delta: { content: '{"tldr":' } }] }), data({ choices: [{ delta: { content: '"半截' }, finish_reason: 'length' }] }), 'data: [DONE]\n\n'];
+    const box = {
+      console, TextDecoder, AbortController, DOMException, Date, setTimeout, clearTimeout,
+      localStorage: { getItem: () => null, setItem() {} },
+      Settings: { load: () => ({ deepseekKey: 'test-key-not-real' }) },
+      fetch: async () => new Response(new ReadableStream({ start(c) { for (const x of parts) c.enqueue(enc.encode(x)); c.close(); } })),
+    };
+    const AI = vm.runInNewContext(read('ai.js') + '\nAI', box);
+    const seen = [];
+    const out = await AI.deepseekStream({ system: 's', user: 'u', json: true, thinking: false, purpose: 'brief',
+      onAlive: () => seen.push('alive'), onText: () => seen.push('text'), onThinking: () => seen.push('think'), onFinish: why => seen.push('finish:' + why) });
+    assert.equal(out, '{"tldr":"半截', 'json 模式下被掐断不往正文里加提示');
+    const firstText = seen.indexOf('text');
+    assert.ok(seen.slice(0, firstText).filter(x => x === 'alive').length >= 1, '正文出来之前（心跳、思考内容）就要有 onAlive：' + seen.join(','));
+    assert.ok(seen.filter(x => x === 'alive').length >= 1 && seen.includes('think'));
+    assert.equal(seen.at(-1), 'finish:length', '写到上限被掐断要告诉调用方');
+    console.log('OK ai.js deepseekStream：心跳 / 思考内容触发 onAlive，被掐断经 onFinish 传出');
+  }
 
   console.log('全部通过：check_brief');
 })().catch(e => { console.error(e); process.exit(1); });

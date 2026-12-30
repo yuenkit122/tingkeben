@@ -195,6 +195,56 @@ def run(browser):
         await advance(2200);
         assert(uploads()===2 && latest()==='final','停止后未及时补传');
     """)
+    check(browser, "课后翻译进行中一分钟同步一次、不轮询，翻完两秒内补传，之后恢复轮询", CLOCK + """
+        Sync.setAuto(true); Sync.start(); await advance(3000);
+        calls.length=0;
+        let busy=true; window.SessionTr={busy:()=>busy};
+        const uploads=()=>calls.filter(x=>x==='PUT db/sessions/lecture.json').length;
+        const latest=()=>JSON.parse(objects['db/sessions/lecture.json']).text;
+        // 每 8 秒翻完一批、落一次库，一共 40 批（320 秒）
+        for(let i=0;i<40;i++) {
+            await DB.put('sessions',{id:'lecture',text:'batch '+i});
+            await advance(8000);
+        }
+        assert(uploads()>=4 && uploads()<=6,'翻译期间应约一分钟上传一次，实际 '+uploads()+' 次');
+        assert(polls()<=uploads()*2,'翻译期间不该另外轮询（每轮同步看两次索引），实际看了 '+polls()+' 次');
+        const before=uploads();
+        await DB.put('sessions',{id:'lecture',text:'final'});
+        busy=false; Sync.schedule(2000);
+        await advance(2200);
+        assert(uploads()===before+1 && latest()==='final','翻完后没有及时补传');
+        const idle=polls();
+        await advance(31000);
+        assert(polls()===idle+1,'翻完以后轮询没有恢复');
+    """)
+    check(browser, "旧版设备传来的录音没有速览和聊天这两栏时保住本机的；清空聊天、新速览照常同步；笔记不受影响", """
+        const segs=[{id:'g',t:0,en:'a'}];
+        await seed('sessions',{id:'s',title:'原名',updatedAt:10,segments:segs,brief:{v:1,tldr:'本机的速览'},chat:[{role:'user',content:'问'},{role:'assistant',content:'答'}]},
+            {id:'s',title:'旧版设备改的名字',updatedAt:20,segments:segs});
+        await seed('notes',{id:'n',title:'笔记',updatedAt:10,chat:[{role:'user',content:'旧'}]},{id:'n',title:'笔记改名',updatedAt:20});
+        let r=await Sync.syncNow();
+        let got=await DB.get('sessions','s');
+        assert(r.down===2 && !r.failed,'应下载两条');
+        assert(got.title==='旧版设备改的名字' && got.updatedAt===20,'云端的改动没有下来');
+        assert(got.brief && got.brief.tldr==='本机的速览' && got.chat.length===2,'本机的速览 / 聊天被旧版传来的记录换掉了');
+        assert(!calls.some(c=>c.startsWith('PUT')),'保住本机字段不该触发上传');
+        const note=await DB.get('notes','n');
+        assert(note.title==='笔记改名' && note.chat===undefined,'笔记照旧整条替换（旧版本来就认识笔记的聊天记录）');
+        // 新版设备清空了聊天、重新整理了速览：有这两栏，照常同步过来
+        index.items['sessions/s']={u:30};
+        objects['db/sessions/s.json']=JSON.stringify({id:'s',title:'旧版设备改的名字',updatedAt:30,segments:segs,brief:{v:1,tldr:'另一台设备新整理的'},chat:[]});
+        r=await Sync.syncNow();
+        got=await DB.get('sessions','s');
+        assert(r.down===1 && got.chat.length===0 && got.brief.tldr==='另一台设备新整理的','清空聊天 / 新速览没有同步过来');
+        // 本机之后改了这段录音：保住的内容跟着传上云
+        index.items['sessions/s']={u:40};
+        objects['db/sessions/s.json']=JSON.stringify({id:'s',title:'旧版又改名',updatedAt:40,segments:segs});
+        await Sync.syncNow();
+        await DB.patch('sessions','s',x=>{x.title='本机再改';});
+        await Sync.syncNow();
+        const up=JSON.parse(objects['db/sessions/s.json']);
+        assert(up.title==='本机再改' && up.brief && up.brief.tldr==='另一台设备新整理的' && Array.isArray(up.chat),'本机改动后速览没有跟着传上云');
+    """)
     check(browser, "请求等待时退出再登录，不会复用旧索引或漏掉新账号的首次核对", """
         let first=true;
         window.intercept=async (key,method)=>{

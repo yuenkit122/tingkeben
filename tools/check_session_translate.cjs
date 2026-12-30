@@ -3,14 +3,15 @@ const fs = require('fs'), path = require('path'), vm = require('vm'), assert = r
 const src = fs.readFileSync(process.argv[2] || path.join(__dirname, '..', 'app.js'), 'utf8');
 const a = src.indexOf('const SessionTr = (() => {'), b = src.indexOf('/* ---------- 录音回看 ---------- */');
 assert(a > 0 && b > a, '没在 app.js 里找到 SessionTr（这个测试靠「const SessionTr = (() => {」和「/* ---------- 录音回看 ---------- */」两处定位，挪动代码后要同步改这里）');
-const toasts = [], calls = [];
+const toasts = [], calls = [], synced = [], subs = [];
 let rec, fail = null, gapMs = 1;
 const clone = x => JSON.parse(JSON.stringify(x));
 const ctx = {
-  console, setTimeout, clearTimeout, toasts, State: { live: null },
+  console, setTimeout, clearTimeout, toasts, State: { live: null }, AbortController,
+  Sync: { schedule: ms => synced.push(ms) },
   toast: m => toasts.push(m),
   Settings: { load: () => ({ translateGap: gapMs }) },
-  Jobs: { start: () => { const api = { phase: () => api, len: () => api, sub: () => api, done: () => api, get: () => ({}) }; return api; } },
+  Jobs: { start: () => { const api = { phase: () => api, len: () => api, sub: m => { subs.push(m); return api; }, done: () => api, get: () => ({}) }; return api; } },
   DB: {
     get: async (st, id) => st === 'sessions' ? (rec && clone(rec)) : null,
     patch: async (st, id, fn) => { if (!rec) return null; const cur = clone(rec); if (fn(cur) === false) return cur; rec = cur; return clone(cur); },
@@ -124,5 +125,55 @@ const wait = async id => { for (let i = 0; i < 2000 && T.running(id); i++) await
   assert.strictEqual(rec.segments.filter(g => g.zh).length, 6); assert.strictEqual(toasts.length, nToast);
   assert.strictEqual(await T.halt('s', true), false);
   gapMs = 1;
+  // 连不上一次（iPad 切到后台时在途的请求被掐掉，Safari 报 Load failed）：自己等一会儿接着翻，不整个停下、不用再点
+  rec = mk(20); calls.length = 0; subs.length = 0; n = 0; let nt = toasts.length;
+  ctx.AI.translateBatch = async o => { if (++n === 2) { calls.push(['x']); throw new TypeError('Load failed'); } return real(o); };
+  assert.strictEqual(T.busy(), false);
+  T.start('s', {}); assert.strictEqual(T.busy(), true, '翻译进行中要让云同步知道'); await wait('s');
+  assert.strictEqual(rec.segments.filter(g => g.zh).length, 20, '断一下以后要自己接上');
+  assert.strictEqual(calls.length, 5, '第 2 批失败一次、重试一次，一共 5 次请求');
+  assert(subs.some(m => /连不上翻译服务/.test(m) && /自动接着翻/.test(m)), '等的时候进度里要说明');
+  assert.strictEqual(toasts.length, nt + 1); assert(/翻好了 20 句$/.test(toasts.pop()));
+  assert.strictEqual(T.busy(), false);
+  assert.strictEqual(synced.at(-1), 2000, '翻完以后马上同步一次（期间云同步是一分钟一次）');
+  // 超时（ai.js 抛的是带 timeout 记号的错误）、「大家都连不上正在歇」（429 + offline）同样算连不上
+  for (const mkErr of [() => Object.assign(new Error('Gemini 翻译超时，请稍后再试'), { status: 0, timeout: true }), () => Object.assign(new Error('翻译服务暂时连不上，可能是断网了。过一会儿再试'), { status: 429, offline: true })]) {
+    rec = mk(8); n = 0;
+    ctx.AI.translateBatch = async o => { if (++n === 1) throw mkErr(); return real(o); };
+    T.start('s', {}); await wait('s');
+    assert.strictEqual(rec.segments.filter(g => g.zh).length, 8); toasts.pop();
+  }
+  // 一直连不上：同一批试 4 次（1 次 + 重试 3 次）才停下，提示是中文、不带英文原文，已翻的留着
+  rec = mk(20); calls.length = 0; n = 0;
+  ctx.AI.translateBatch = async o => { if (++n >= 2) { calls.push(['x']); throw new TypeError('Load failed'); } return real(o); };
+  T.start('s', {}); await wait('s');
+  assert.strictEqual(calls.length, 5); assert.strictEqual(rec.segments.filter(g => g.zh).length, 6);
+  msg = toasts.pop(); assert(/翻译停下来了：连不上翻译服务（网络断了，或者 iPad 切到后台了）。已经翻好的 6 句都留着/.test(msg) && !/Load failed/.test(msg), msg);
+  // 真的限流（429，不带 offline）照旧直接停下，不反复试
+  rec = mk(8); calls.length = 0;
+  ctx.AI.translateBatch = async o => { calls.push(['x']); throw Object.assign(new Error('可用的翻译服务暂时受限'), { status: 429 }); };
+  T.start('s', {}); await wait('s');
+  assert.strictEqual(calls.length, 1); assert(/暂时受限/.test(toasts.pop()));
+  // 连不上、正在等着重试的时候点停止：马上停，不等那 21 秒
+  rec = mk(8); gapMs = 6000; nt = toasts.length;
+  ctx.AI.translateBatch = async o => { throw new TypeError('Failed to fetch'); };
+  T.start('s', {}); await new Promise(r => setTimeout(r, 20));
+  assert(T.running('s'), '应该正在等着重试');
+  let t0 = Date.now(); T.stop('s'); await wait('s');
+  assert(Date.now() - t0 < 1000, '等重试的时候点停止要马上停'); assert(/已停止/.test(toasts.pop()));
+  // 请求挂着不回的时候 halt（回工作台接着录）：直接掐掉这一批，不干等它回来；也不弹任何提示
+  rec = mk(8); nt = toasts.length; let sig = null;
+  ctx.AI.translateBatch = o => new Promise((_, reject) => { sig = o.signal; o.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))); });
+  T.start('s', {}); await new Promise(r => setTimeout(r, 20));
+  t0 = Date.now();
+  assert.strictEqual(await T.halt('s', true), true);
+  assert(sig && sig.aborted, '正在飞的请求要被掐掉'); assert(Date.now() - t0 < 500, 'halt 不能等请求自己回来');
+  assert(!T.running('s')); assert.strictEqual(rec.segments.filter(g => g.zh).length, 0); assert.strictEqual(toasts.length, nt, '被叫停不算出错，不弹提示');
+  // 点「停止翻译」同样掐掉在飞的请求，只弹「已停止」
+  T.start('s', {}); await new Promise(r => setTimeout(r, 20));
+  T.stop('s'); await wait('s');
+  assert(sig.aborted); assert.strictEqual(toasts.pop(), '已停止翻译');
+  ctx.AI.translateBatch = real; gapMs = 1;
   console.log('OK SessionTr：待翻判断、失败优先、分批落库、停止、出错保留、下标变化、不覆盖、删除不复活、中文原文不翻、坏批次不挡路、接着录时不写、halt');
+  console.log('OK SessionTr：连不上自动重试（最多 3 次）、提示说中文、限流照旧停下、等重试 / 请求挂住时点停止或接着录马上停、翻译期间告知云同步');
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

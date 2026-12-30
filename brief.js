@@ -88,11 +88,13 @@ const Brief = (() => {
     const p2 = n => String(n).padStart(2, '0');
     return `录音日期：${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}（星期${'日一二三四五六'[d.getDay()]}）`;
   }
-  function prompt(s, course, budget) {
+  // compact：精简版（上一次写到输出上限被掐断时用）——段数减半、每段更长，要点和术语也少要一些
+  function prompt(s, course, budget, compact) {
     s = s || {};
     const tr = transcript(s, budget);
     const dur = Number(s.duration) || 0;
-    const maxN = Math.min(24, Math.max(4, Math.ceil(dur / 300)));
+    const fullN = Math.min(24, Math.max(4, Math.ceil(dur / 300)));
+    const maxN = compact ? Math.max(4, Math.ceil(fullN / 2)) : fullN;
     const marks = marksLine(s);
     const user = [
       `课程：${one(course && course.name) || '（未归课程）'}`,
@@ -111,11 +113,12 @@ const Brief = (() => {
       '- 全部用简体中文写；专业术语第一次出现时保留英文原词，如「机会成本 (opportunity cost)」。',
       '- t 一律照抄转写行首出现过的时间，不要自己估算。',
       '- tldr：两三句话，说清这节课讲了什么、最该记住什么。',
-      `- chapters：按老师换话题的位置切；第一段必须是 0:00；每 3–8 分钟一段，最多 ${maxN} 段；title 8–16 个字，要具体（写讲的是什么，不要写「继续讲解」）；gist 一句话（不超过 40 字）。`,
-      '- points：5–10 条要点，优先老师强调的（行里带【老师强调】）、反复讲的、明说会考的；每条不超过 60 字。',
+      `- chapters：按老师换话题的位置切；第一段必须是 0:00；${compact ? '每 6–15 分钟一段' : '每 3–8 分钟一段'}，最多 ${maxN} 段；title 8–16 个字，要具体（写讲的是什么，不要写「继续讲解」）；gist 一句话（不超过 40 字）。`,
+      `- points：${compact ? '5–6' : '5–10'} 条要点，优先老师强调的（行里带【老师强调】）、反复讲的、明说会考的；每条不超过 60 字。`,
       '- todos：只写老师明确说出口的事——作业、考试范围、截止日期、下节课要带什么 / 讲什么；kind 只能是 作业 / 考试 / 截止 / 通知；一条都没有就给空数组，绝对不要编。',
       '- todos 里的截止时间照抄老师原话（比如 next Friday）；能按上面的录音日期推出具体日期的，在括号里补上，如「next Friday（12 月 25 日）」；推不出就不写日期。',
-      '- terms：这节课出现的 5–12 个专业术语；zh 是中文说法；note 是一句大白话解释（不超过 30 字）。',
+      `- terms：这节课出现的 ${compact ? '5–6' : '5–12'} 个专业术语；zh 是中文说法；note 是一句大白话解释（不超过 30 字）。`,
+      compact ? '- 整个 JSON 写得紧凑：不要缩进、不要多余的换行和空格。' : null,
       '- questions：3 个学生接下来最值得问 AI 的问题，要具体到这节课的内容，每个不超过 24 字。',
       '- 转写里看不出来的不要写；明显是语音识别听错的词，按上下文纠正后再写。',
     ].filter(line => line !== null).join('\n');
@@ -205,12 +208,17 @@ const Brief = (() => {
     } catch (e) {}
   }
   const noJob = () => { const j = { phase: () => j, len: () => j, sub: () => j, done: () => j }; return j; };
-  const QUIET_MS = 45000;   // 这么久一个新字都没来：当作连接挂住了，自己停下（不然卡片会永远停在「正在整理」）
-  const TIMED_OUT = '等太久没有回应，已经停下，没有改动原来的速览。检查一下网络，再点一次试试';
+  // 这么久连接上一点动静都没有：当作连接挂住了，自己停下（不然卡片会永远停在「正在整理」）。
+  // AI 服务忙的时候会先发一阵「还在排队」的心跳、或者先输出思考内容，这些都算动静，不会被误当成挂住
+  const QUIET_MS = 45000;
+  const HARD_MS = 240000;   // 一直有动静但 4 分钟还没写完：也停下，不无限等
+  const MAX_OUT = 8000;     // 输出上限（按实际写出来的字数计费，上限高不多花钱）；4000 时长课偶尔写不完
+  const TIMED_OUT = '等太久没有回应，已经停下，没有改动原来的速览。可能是网络不好，也可能是 AI 服务正忙，过一会儿再点一次试试';
+  const CUT_OFF = '这节课内容太多，速览写到一半被截断了（换成精简版又试了一次，还是没写完），没有改动原来的速览。过一会儿再点一次试试';
   const ctls = new Map();   // 录音 id → { stop() }：给「停止」按钮用
   /* 看门狗：外面取消、点了停止、或者太久没有新字，都把这次请求掐掉。lost 只会 reject，用来和请求赛跑 */
   function watchdog(id, outer) {
-    let timer = null, late = false, off = null, kill = null;
+    let timer = null, hard = null, late = false, off = null, kill = null;
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const abortErr = () => { const e = new Error('已取消'); e.name = 'AbortError'; return e; };
     const lost = new Promise((_, reject) => { kill = why => { try { ctl && ctl.abort(); } catch (e) {} reject(why); }; });
@@ -224,10 +232,17 @@ const Brief = (() => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, QUIET_MS);
     };
+    // 每发一次请求调一次：两个表都从头算
+    const arm = () => {
+      if (typeof setTimeout !== 'function') return;
+      if (hard) clearTimeout(hard);
+      hard = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, HARD_MS);
+      feed();
+    };
     const w = {
-      signal: ctl ? ctl.signal : outer, lost, feed, timedOut: () => late,
+      signal: ctl ? ctl.signal : outer, lost, feed, arm, timedOut: () => late,
       stop: () => kill(abortErr()),
-      clear() { if (timer) clearTimeout(timer); timer = null; if (off && outer && outer.removeEventListener) outer.removeEventListener('abort', off); if (ctls.get(id) === w) ctls.delete(id); },
+      clear() { if (timer) clearTimeout(timer); if (hard) clearTimeout(hard); timer = hard = null; if (off && outer && outer.removeEventListener) outer.removeEventListener('abort', off); if (ctls.get(id) === w) ctls.delete(id); },
     };
     ctls.set(id, w);
     return w;
@@ -243,25 +258,35 @@ const Brief = (() => {
     try { if (typeof Jobs !== 'undefined' && Jobs.start) job = Jobs.start('brief:' + s.id, '课后速览'); } catch (e) {}
     const dog = watchdog(s.id, signal);
     try {
-      const ask = budget => {
+      let cut = false;   // 最近一次请求是不是写到输出上限被掐断了
+      const ask = (budget, compact) => {
         job.phase('正在整理这节课的速览', .05, .95, { expectLen: 1800, expectSec: 20 });
-        const p = prompt(cur, course, budget);
-        dog.feed();
+        const p = prompt(cur, course, budget, compact);
+        cut = false;
+        dog.arm();
         return Promise.race([AI.deepseekStream({
-          system: p.system, user: p.user, json: true, thinking: false, maxTokens: 4000, purpose: 'brief', signal: dog.signal,
+          system: p.system, user: p.user, json: true, thinking: false, maxTokens: MAX_OUT, purpose: 'brief', signal: dog.signal,
           onText: t => { dog.feed(); job.len(String(t || '').length); },
+          onAlive: dog.feed,
+          onFinish: why => { cut = why === 'length'; },
         }), dog.lost]).catch(e => { if (dog.timedOut()) throw new Error(TIMED_OUT); throw e; });
       };
-      let out;
-      try { out = await ask(240000); }
+      const read = out => { try { return normalize(AI.parseJSON(out), cur); } catch (e) { return null; } };
+      let out, budget = 240000;
+      try { out = await ask(budget); }
       catch (e) {
         if (!e || !e.tooLong) throw e;
-        out = await ask(80000);   // 模型说太长：少带一些再试一次
+        budget = 80000;
+        out = await ask(budget);   // 模型说太长：少带一些再试一次
+      }
+      let b = read(out);
+      if (!b && cut) {
+        // 写到输出上限被掐断（JSON 不完整）：原样再来一次还是一样的下场、还白花一次钱。换成精简版（段数减半）再试一次
+        out = await ask(budget, true);
+        b = read(out);
+        if (!b && cut) throw new Error(CUT_OFF);
       }
       dog.clear();
-      let raw;
-      try { raw = AI.parseJSON(out); } catch (e) { throw new Error(BAD_JSON); }
-      const b = normalize(raw, cur);
       if (!b) throw new Error(BAD_JSON);
       const topics = b.chapters.length ? b.chapters.map(({ t, title }) => ({ t, title })) : null;
       const saved = await DB.patch('sessions', s.id, x => { x.brief = b; if (topics) x.topics = topics; });
@@ -374,5 +399,5 @@ const Brief = (() => {
 </section>`;
   }
 
-  return { MIN_SEGS, MIN_SECS, usable, stale, transcript, prompt, normalize, generate, stop, running: isRunning, QUIET_MS, want, wanted, auto, text, todosText, newTerms, html };
+  return { MIN_SEGS, MIN_SECS, usable, stale, transcript, prompt, normalize, generate, stop, running: isRunning, QUIET_MS, HARD_MS, MAX_OUT, want, wanted, auto, text, todosText, newTerms, html };
 })();
