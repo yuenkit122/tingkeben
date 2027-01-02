@@ -123,6 +123,7 @@ main {
 input[type=text], input[type=search], input[type=password], input[type=date], input[type=number], select, textarea {
   width: 100%; min-height: 42px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--paper);
 }
+select { padding-right: 30px; text-overflow: ellipsis; }
 textarea { min-height: 90px; resize: vertical; line-height: 1.5; }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
@@ -222,7 +223,6 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- 实时转写 ---------- */
-.live-top { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 14px 18px; }
 .recbtn { width: 56px; height: 56px; border-radius: 50%; border: 0; background: var(--danger); color: #fff; cursor: pointer; display: grid; place-items: center; flex: none; box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 20%, transparent); }
 .recbtn svg { width: 24px; height: 24px; fill: currentColor; }
 .recbtn.on { animation: pulse 1.6s ease-in-out infinite; }
@@ -242,13 +242,16 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .cap .wait { color: var(--faint); font-size: 14px; }
 .caret { display: inline-block; width: 2px; height: 1em; background: var(--accent); margin-left: 2px; vertical-align: -0.12em; animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
-.cap .failed { color: var(--danger); font-size: 13px; }
+.cap .failed { position: relative; display: inline-block; border: 0; background: none; padding: 2px 0; font: 500 13px/1.5 var(--font); color: var(--muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+html.is-touch .cap .failed::after { content: ""; position: absolute; inset: -11px -10px; }
+.cap .zh:has(> .failed) + .en { font-size: var(--cap, 20px); color: var(--ink); }   /* 没有中文可看时，英文就是正文 */
 .captions.only-zh .en { display: none; }
 .captions.only-en .zh { display: none; }
 .captions.only-en .en { font-size: var(--cap, 20px); color: var(--ink); }
 .interim { padding: 8px 18px 14px 82px; min-height: 2em; }
-.interim .d-zh { font-size: var(--cap, 20px); line-height: 1.55; color: var(--muted); }
-.interim .d-en { font-size: calc(var(--cap, 20px) * .72); color: var(--faint); font-style: italic; margin-top: 2px; }
+/* 正在说的那句：上课时眼睛就盯着它，要比上面定稿的英文更大更深 */
+.interim .d-zh { font-size: var(--cap, 20px); line-height: 1.55; color: var(--ink-2); }
+.interim .d-en { font-size: calc(var(--cap, 20px) * .9); line-height: 1.5; color: var(--ink); font-weight: 500; margin-top: 2px; }
 .captions.only-zh ~ .interim .d-en { display: none; }
 .captions.only-en ~ .interim .d-zh { display: none; }
 .cap .draft { color: var(--muted); }
@@ -301,7 +304,18 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .radios input { accent-color: var(--accent); }
 .radios label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .checklist { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
-.checklist label { display: flex; gap: 8px; align-items: center; font-size: 14px; padding: 4px; }
+.checklist label { flex: none; display: flex; gap: 8px; align-items: center; font-size: 14px; padding: 4px; min-width: 0; overflow-wrap: anywhere; }
+.checklist label > :is(.hint, .tag) { flex: none; }
+.modal input[type=checkbox] { flex: none; width: 20px; height: 20px; margin: 0; }
+.modal .tag { flex: none; white-space: nowrap; }
+/* 内容多的弹窗：最要紧的那个按钮一直贴在下沿，不用滚到底去找 */
+.modal-foot {
+  position: sticky; bottom: -22px; z-index: 2; margin: 0 -22px -22px; padding: 12px 22px max(12px, env(safe-area-inset-bottom));
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px;
+  background: var(--sheet); border-top: 1px solid var(--line);
+}
+.modal-foot .hint { flex: 1 1 200px; min-width: 0; }
+@media (max-width: 480px) { .modal-foot .hint { flex-basis: 100%; } .modal-foot .btn.primary { flex: 1; } }
 
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 
@@ -538,7 +552,6 @@ body.desk-mode .wrap { max-width: none; gap: 0; }
 .cap.confused .ts::after { content: " ❓"; }
 .confused-box .cf { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .confused-box .cf:last-child { border-bottom: 0; }
-.cf-near { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cf-ex { margin-top: 8px; padding: 10px 12px; background: var(--accent-soft); border-radius: 8px; font-size: 14.5px; }
 
 /* ---------- 用量看板 ---------- */
@@ -685,7 +698,7 @@ html.is-touch .side .course-link { padding: 10px; }
 html.is-touch input, html.is-touch select, html.is-touch textarea { font-size: 16px; } /* 小于 16px 时 iPad 会自动放大页面 */
 html.is-touch .dk-sel { min-height: 42px; font-size: 15px; }
 html.is-touch .switch input { width: 22px; height: 22px; }
-html.is-touch .checklist label { padding: 10px 4px; }
+html.is-touch .checklist label { padding: 10px 4px; min-height: 44px; }
 html.is-touch .board-tools .colors button { width: 44px; }
 html.is-touch .board-tools .colors button::after { width: 20px; height: 20px; }
 html.is-touch .board-page .pno .btn { min-height: 32px; padding: 0 12px; font-size: 12px; }
@@ -796,8 +809,8 @@ html.is-touch .chat-opt .seg button { min-height: 38px; min-width: 38px; padding
 
 /* ---------- 生成窗口：选要生成什么 ---------- */
 .outs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.out { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px 10px 34px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; position: relative; background: var(--sheet); }
-.out input { position: absolute; left: 11px; top: 12px; margin: 0; }
+.out { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px 10px 38px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; position: relative; background: var(--sheet); }
+.out input { position: absolute; left: 10px; top: 11px; margin: 0; }
 .out b { font-size: 14px; }
 .out small { font-size: 12px; color: var(--muted); }
 .out:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
@@ -1151,7 +1164,10 @@ body.desk-mode #view.tk-in, body.desk-mode #view.tk-in > * { animation: none !im
   transition: transform .14s var(--ease-out), background .16s var(--ease);
 }
 .mark-time:hover { transform: translateY(-1px); background: color-mix(in srgb, var(--accent) 14%, var(--sheet)); }
-.mark-near { font-size: 13.5px; color: var(--muted); line-height: 1.5; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.mark-near { display: block; min-width: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.near-zh, .near-en { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.near-zh { font-size: 14.5px; color: var(--ink); }
+.near-en { font-size: 13px; color: var(--muted); }
 
 /* 录音中：10 分钟没声音 */
 .quiet-banner {
@@ -1171,7 +1187,6 @@ body.desk-mode #view.tk-in, body.desk-mode #view.tk-in > * { animation: none !im
   .sched-item { flex-wrap: wrap; gap: 6px 10px; }
   .sched-time { min-width: 0; }
   .mark-item { padding: 6px 4px; }
-  .mark-near { -webkit-line-clamp: 2; }
   .mark-item .btn { padding: 4px 9px; font-size: 12px; }
 }
 
@@ -1632,6 +1647,9 @@ body.desk-mode #view.tk-in, body.desk-mode #view.tk-in > * { animation: none !im
 .more-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 html.is-touch .board-tools .seg button { min-height: 40px; min-width: 40px; padding: 4px 10px; }
 html.is-touch .board-tools .colors button, html.is-touch .board-tools .sizes button { width: 40px; }
+/* 颜色是正圆：上面那条给分段按钮的左右内边距，会把 30px 宽的按钮里的圆点压成椭圆 */
+html .board-tools .colors button { padding: 0; justify-content: center; }
+.board-tools .colors button::after, .doc-inkbar .colors button::after { flex: none; }
 .ic-stage.panning, .ic-stage.panning * { cursor: grabbing !important; }
 /* 页码小标签：点一下左边课件跳到那页 */
 .ic-block .pref { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 999px; font: 600 10.5px/17px var(--mono); color: var(--accent); background: var(--accent-soft); vertical-align: 1px; cursor: pointer; user-select: none; -webkit-user-select: none; }
@@ -2357,7 +2375,7 @@ h1 .ren-x:hover { opacity: 1; }
   .cap.important { background: color-mix(in srgb, var(--marker-soft) 70%, transparent); border-left-color: var(--marker); }
   .cap.hit { box-shadow: none; background: color-mix(in srgb, var(--marker) 30%, transparent); }
   .para-gap { border-bottom: 1px solid var(--line-soft); }   /* 虚线换细实线，margin 和高度不动 */
-  .interim .d-zh { color: var(--muted); }
+  .interim .d-zh { color: var(--ink-2); }
   .marks-card svg { stroke: var(--marker-deep); }
   .mark-item:hover { background: var(--hover); }
   .mark-time { background: var(--sel); border: 0; color: var(--accent); border-radius: var(--r-sm); }
@@ -2462,6 +2480,7 @@ h1 .ren-x:hover { opacity: 1; }
   #s-view { min-height: 32px !important; }    /* 录音页这个下拉框带内联 min-height:40px，只能这样盖 */
   /* 弹窗、菜单 */
   .modal .box { padding: 20px 22px; gap: 14px; }
+  .modal-foot { bottom: -20px; margin-bottom: -20px; }
   .more-menu > button, .more-menu > a, .more-menu .more-check { padding: 6px 10px; font-size: var(--fs-ui); }
   /* 笔记纸 */
   .sheet { padding: 36px 48px 56px 72px; }
@@ -2489,10 +2508,12 @@ h1 .ren-x:hover { opacity: 1; }
 /* 课程主页与资料检索。界面使用冷灰纸面、墨蓝文字和课程书脊色，画板及打印沿用原来的纸张。 */
 @media screen {
   :root:not([data-theme="dark"]) {
-    --paper: #f5f7fb; --side-bg: #fff; --ink: #192641; --ink-2: #364564; --muted: #586984; --faint: #697893;
+    --paper: #f5f7fb; --side-bg: #fff; --ink: #192641; --ink-2: #364564; --muted: #586984; --faint: #617089;
     --line: #dce3ef; --line-soft: #e7ecf4; --card-edge: #e1e7f1; --accent: #3054c4; --accent-fill: #3156c8;
     --accent-soft: #eaf0ff; --sel: #eaf0ff; --field-border: #ced8ea; --shadow: 0 2px 5px #20365c05;
     --btn-shadow: 0 0 0 1px #dbe2ee, 0 2px 3px #2a427609;
+    --paper-2: #eef2f9; --fill: rgba(70, 98, 160, .11); --fill-2: rgba(70, 98, 160, .06);
+    --material: rgba(250, 252, 255, .8); --material-solid: #f7f9fd;
   }
   :root { --surface-radius: 16px; --sky: #eaf1ff; --sky-end: #d0e4ff; --cover-ink: #264896; }
   :root[data-theme="dark"] {
@@ -2500,6 +2521,9 @@ h1 .ren-x:hover { opacity: 1; }
     --line: #344159; --line-soft: #2d394f; --card-edge: #303f5a; --muted: #acbcd8; --faint: #99abc8;
     --accent-soft: #253a67; --accent: #a5bfff; --accent-fill: #4065ce; --sky: #202f50; --sky-end: #344b73;
     --cover-ink: #c2d4ff; --btn-bg: #25334c; --btn-hover: #314260; --field-bg: #151f30;
+    --paper-2: #223049; --fill: rgba(150, 178, 235, .15); --fill-2: rgba(150, 178, 235, .08); --seg-thumb: #3d5173;
+    --note-paper: #182236; --canvas: #151f31; --glass: rgba(27, 37, 56, .92);
+    --material: rgba(30, 42, 64, .8); --material-solid: #1f2b42;
   }
   :is(button, a, summary, input, select, textarea):focus-visible, .course-drop:focus-within {
     outline: 3px solid var(--accent); outline-offset: 3px;
@@ -2537,7 +2561,8 @@ h1 .ren-x:hover { opacity: 1; }
   .home-top h1 { font-size: 27px; font-weight: 720; }
   .home-top > span { color: var(--muted); font-size: 13px; }
   .home-top > .row { margin-left: auto; gap: 12px; }
-  .study-home .btn, .course-heading .btn { min-height: 37px; border-radius: 10px; }
+  .study-home .btn { min-height: 37px; border-radius: 10px; }
+  .course-heading .btn { min-height: 36px; border-radius: 10px; }
   .find-open, .find-input { display: flex; align-items: center; gap: 9px; min-height: 37px; border-radius: 10px;
     background: var(--sheet); color: var(--muted); padding: 0 10px 0 13px; border: 1px solid var(--line); font-size: 13.5px; }
   .find-open:hover, .subject:hover, .quick-start button:hover { border-color: color-mix(in srgb, var(--accent) 46%, var(--line)); }
@@ -2849,38 +2874,44 @@ h1 .ren-x:hover { opacity: 1; }
 .find-snippet time { color:var(--accent); font-weight:600; font-variant-numeric:tabular-nums; margin-right:8px; }
 .find-snippet mark { color:inherit; background:color-mix(in srgb, var(--marker) 42%, transparent); border-radius:3px; }
 .session-filter, .paper-bar {
-  position:sticky; top:env(safe-area-inset-top,0px); z-index:5; padding:10px 12px; gap:8px;
+  position:sticky; top:calc(env(safe-area-inset-top,0px) + var(--s-top,0px)); z-index:5; padding:10px 12px; gap:8px;
   background:var(--sheet); border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow); }
 .transcript-search { flex:1 1 320px; min-width:0; flex-wrap:nowrap; gap:6px; }
 .transcript-search input { width:0; flex:1; min-width:0; min-height:40px; }
 .transcript-search .btn { font-size:17px; width:36px; height:40px; padding:0; flex-shrink:0; }
 #s-found { font-variant-numeric:tabular-nums; white-space:nowrap; }
-#s-caps .cap { scroll-margin:130px 0; overflow-wrap:anywhere; }
+#s-caps .cap { scroll-margin:180px 0 130px; overflow-wrap:anywhere; }
 #s-caps .cap.current-hit { border-left-color:var(--accent); background:var(--accent-soft); box-shadow:inset 0 0 0 1px var(--accent); }
 .exam .quiz { scroll-margin-top:112px; overflow-wrap:anywhere; }
 .exam .opt > span { min-width:0; }
 #p-seek { cursor:pointer; }
 @media(max-width:760px) {
   .session-filter { padding:8px; gap:6px; }
-  .transcript-search { flex-basis:100%; }
-  .transcript-search input { font-size:16px; }
+  .session-filter { flex-wrap:nowrap; }
+  .session-filter:is(.finding, :has(#s-learn:not(:empty))) { flex-wrap:wrap; }
+  .transcript-search { flex:1 1 0; }
+  .finding .transcript-search { flex-basis:100%; }
+  .session-filter > select, .session-filter > .btn { flex:none; }
+  .session-filter > #s-view { width:94px !important; padding-inline:12px 28px; }
+  .transcript-search input { font-size:16px; text-overflow:ellipsis; }
   #s-editmode { margin-left:auto; }
   .player#player { border-radius:16px; padding:9px; gap:5px; justify-content:space-between; }
   #player #p-seek { order:1; flex-basis:100%; margin:4px 0; }
-  .player#player .btn { padding:0 6px; min-height:38px; }
+  .player#player .btn { flex:none; padding:0 6px; min-width:40px; min-height:44px; }
+  .player#player #p-play { width:44px; min-height:44px; padding:0; }
   .player#player .clock { font-size:12px !important; }
   .paper-bar { padding:8px; }
 }
 /* 仅有英文的句子在中文视图也可读。 */
 #s-caps.only-zh .en:only-child { display:block; font-size:var(--cap,20px); color:var(--ink); }
-.session-actions { justify-content:flex-end; flex:1 0 auto; max-width:100%; }
+.session-actions { justify-content:flex-end; flex:0 0 auto; max-width:100%; }
 .session-actions .btn { min-height:38px; }
 #s-more[open] { z-index:10; }
-#s-title { overflow-wrap:anywhere; }
+#s-title { overflow-wrap:anywhere; text-wrap:wrap; }
 #p-follow[aria-pressed="true"] { color:var(--accent); background:var(--accent-soft); }
 @media(max-width:760px) {
   .session-actions { width:100%; gap:6px; justify-content:flex-start; }
-  .session-actions .btn { padding:0 10px; min-height:42px; }
+  .session-actions .btn { padding:0 8px; min-height:44px; font-size:13px; }
   .session-actions #s-more { margin-left:auto; }
   #s-more .more-menu button { min-height:42px; }
   #player #p-follow { flex-shrink:0; }
@@ -2914,14 +2945,11 @@ h1 .ren-x:hover { opacity: 1; }
   .live-sheet #captions { flex:1; min-height:90px; max-height:none; }
   .live-sheet #interim { flex:none; max-height:30%; overflow-y:auto; overflow-wrap:anywhere; }
   .live-sheet #interim:has(> [hidden] + [hidden]) { display:none; }
-  .live-sheet .only-en ~ #interim .d-en { color:var(--muted); font-size:var(--cap,20px); line-height:1.5; }
+  .live-sheet .only-en ~ #interim .d-en { font-size:var(--cap,20px); }
 }
 @media screen and (max-width:760px) {
   main:has(#view > .live-top) { padding-bottom:calc(76px + env(safe-area-inset-bottom)); }
   #view:has(> .live-top) { height:calc(100dvh - max(24px,env(safe-area-inset-top)) - 80px - env(safe-area-inset-bottom)); gap:9px; }
-  .live-top { padding:10px; gap:8px; }
-  .live-top .recbtn { height:44px; width:44px; }
-  .live-top .btn { padding:0 9px; }
   .live-sheet #interim { padding:6px 14px 10px; }
   .live-sheet .cap { padding:8px 12px; gap:7px; grid-template-columns:minmax(40px,max-content) minmax(0,1fr); }
 }
@@ -2948,15 +2976,6 @@ h1 .ren-x:hover { opacity: 1; }
   .interpret-bar { gap:5px; font-size:13px; padding:0; }
   .interpret-bar :is(select,.btn) { font-size:13px; min-height:36px; padding:4px 8px; }
 }
-.rec-start-row > div { flex:1 1 150px; }
-@media(max-width:600px) {
-  .live-top .live-course { flex:1 1 100%; display:flex; gap:6px; align-items:center; }
-  .live-top .live-course strong { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:14px; }
-  .live-top .live-course .hint { white-space:nowrap; flex-shrink:0; font-size:11px; }
-  .live-top #l-confused { font-size:13px; }
-  .live-top #l-mark { font-size:13px; }
-  .live-top #l-plus,.live-top #l-minus { min-width:32px; padding:0 6px; }
-}
 
 /* 课堂翻译的本机限制。开录页与设置页使用相同的提示和触控尺寸。 */
 .guard-row {
@@ -2971,12 +2990,8 @@ h1 .ren-x:hover { opacity: 1; }
 .guard-row .hint { flex:1 1 255px; min-width:0; line-height:1.55; }
 .guard-row a { font-weight:550; text-underline-offset:3px; }
 .interpret-setup .pace-note { flex:1 1 150px; }
-#l-focus { order:1; color:var(--accent); min-height:36px; }
 #l-focus[aria-pressed="true"] { background:var(--accent-soft); border-color:transparent; }
 @media (max-width:680px) {
-  #l-focus { order:0; margin-left:auto; font-size:13px; }
-  .live-top { gap:7px; }
-  .live-top .level { width:44px; }
   .guard-row { gap:3px; padding:6px 10px; }
   .guard-row .hint { flex-basis:100%; }
   .guard-row a { padding:3px 0; }
@@ -2995,12 +3010,11 @@ h1 .ren-x:hover { opacity: 1; }
     height:calc(100dvh - max(10px,env(safe-area-inset-top)) - max(10px,env(safe-area-inset-bottom)));
     gap:9px; max-width:1180px;
   }
-  #view:has(#l-focus[aria-pressed="true"]) .live-top { padding:8px 10px; box-shadow:none; }
+  #view:has(#l-focus[aria-pressed="true"]) .live-top { box-shadow:none; }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet { min-height:135px; box-shadow:none; }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .cap { padding-block:13px; }
 }
 @media screen and (min-width:761px) {
-  #view:has(#l-focus[aria-pressed="true"]) #l-mark { margin-left:auto; }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .zh { font-size:calc(var(--cap) * 1.2); }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .en { font-size:calc(var(--cap) * .9); }
   #view:has(#l-focus[aria-pressed="true"]) .live-sheet .only-en .en { font-size:calc(var(--cap) * 1.2); }
@@ -3141,8 +3155,11 @@ html.is-touch .chat.compact .msg-acts button, html.is-touch .chat.compact .msg-a
 .chat.compact .msg-next .chip { font-size: 12.5px; padding: 3px 9px; }
 html.is-touch .chat.compact .msg-next .chip { font-size: 13.5px; padding: 6px 11px; }
 html.is-touch .chat-quick button { min-height: 38px; padding: 6px 13px; font-size: 13.5px; }   /* 快捷问题：手指点得准 */
-/* 手机上录音页顶部那排按钮：前面「.head .row .btn」的 36px 比 .session-actions 的 42px 优先级高，这里补回来 */
-@media (max-width: 760px) { .head .session-actions .btn { min-height: 42px; } }
+/* 手机上录音页顶部那排按钮：前面「.head .row .btn」的 36px 优先级更高，这里补回来。图标收掉，四个按钮才排得进一行 */
+@media (max-width: 760px) {
+  .head .session-actions .btn { min-height: 44px; }
+  .session-actions .btn > :is(.ico, svg) { display: none; }
+}
 /* 抽屉又窄又矮（iPad 横屏只有 800 来高）：已经有聊天记录时，快捷问题收成一行横着滑，把地方让给回答（还没聊时照旧换行排开）。
    「资料」「模式」两组选项在抽屉里并成一行。 */
 #drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; margin-right: -4px; padding-right: 4px; }
@@ -3482,3 +3499,144 @@ html.is-touch .tref.td-hear::after { display: none; }
 .confused-box .cf-quick { margin: 8px 0 2px; padding: 8px 12px; border-left: 3px solid var(--warn); border-radius: 8px; background: var(--paper-2); font-size: 14.5px; line-height: 1.65; white-space: pre-line; overflow-wrap: anywhere; }
 .confused-box .cf-quick b { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 650; color: var(--muted); }
 @media print { .catchup { display: none !important; } }
+
+/* ==========================================================================
+   2.11 界面：回看页三个标签、笔记的阅读视图、录音页一条顶栏、开录页、工作台
+   ========================================================================== */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+html.is-touch .gnav { margin: 0 0 -10px -12px; }
+html.is-touch .gn-btn { min-height: 44px; }
+html.is-touch .course-heading .btn { min-height: 44px; }
+.desk-top .gnav, html.is-touch .desk-top .gnav, .live-top .gnav, html.is-touch .live-top .gnav { margin: 0; }
+
+/* ---------- 录音回看：速览｜转写｜标记 ---------- */
+.s-tabs { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 6; margin-bottom: -8px; background: var(--paper); }
+.s-tabs button { min-height: 44px; }
+.s-tabs #s-brief-st { font-size: 12px; font-weight: 500; color: var(--muted); }
+.s-pane { display: flex; flex-direction: column; gap: 16px; min-width: 0; --s-top: 44px; }
+html.is-touch .s-pane { --s-top: 50px; }   /* 标签条在触屏上高一些 */
+.s-pane > :empty, .s-tabs + [data-job-slot]:empty { display: none; }
+html.is-touch .player .btn { min-width: 44px; min-height: 44px; }
+/* 速览里的时间：安静的灰字，点的地方比看着的大一圈 */
+.brief .tref { background: none; border-color: transparent; color: var(--muted); font-weight: 500; padding: 0; }
+.brief .tref:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+html.is-touch .brief .tref { padding: 0; }
+html.is-touch .brief .tref::after { inset: -12px -10px; }
+.confused-box .cf > .row { flex-wrap: nowrap; align-items: flex-start; }
+.confused-box .cf .clock { padding-top: 2px; }
+.confused-box .cf .btn { flex: none; }
+.marks-card .mark-time { min-width: 56px; text-align: center; }
+@media (max-width: 640px) {
+  .confused-box .cf > .row { flex-wrap: wrap; }
+  .confused-box .cf-near { flex: 1 1 calc(100% - 60px); }
+  .mark-item { flex-wrap: wrap; align-items: flex-start; }
+  .mark-item .mark-near { flex: 1 1 calc(100% - 90px); }
+  .mark-item .btn { margin-left: auto; }
+}
+/* 打印、导出 PDF：三个标签的内容都印出来 */
+@media print {
+  .s-pane { display: block; }
+  .wrap .s-pane[hidden] { display: block !important; }
+  .near-zh, .near-en { display: block; overflow: visible; }
+}
+
+/* ---------- 笔记：阅读｜手写 ---------- */
+.note-acts .note-view { flex: none; margin-right: auto; }
+.note-view button { min-width: 64px; }
+html.is-touch .note-view button { min-height: 44px; }
+.note-read { padding: 28px 32px 40px; }
+.note-read::before { display: none; }
+.note-read .md { max-width: 42em; margin: 0 auto; font-size: max(16px, var(--rv-size, 17px)); line-height: 1.75; }
+.sheet.note-read .md > * { max-width: 100%; }
+.note-read .md h1 { font-size: 1.4em; } .note-read .md h2 { font-size: 1.22em; } .note-read .md h3 { font-size: 1.08em; }
+/* 表格不压扁：每列留够宽，放不下就横着滑 */
+.note-read .md .tbl { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.note-read .md table { width: max-content; min-width: 100%; max-width: none; font-size: max(15px, .92em); }
+.note-read .md :is(th, td) { min-width: 5.5em; max-width: 17em; vertical-align: top; }
+.note-read .md pre { overflow-x: auto; }
+.note-read .md .pref { position: relative; font-size: 12px; }
+html.is-touch .note-read .md .pref::after { content: ""; position: absolute; inset: -12px -8px; }
+.note-inkhint { display: flex; align-items: center; width: 100%; min-height: 44px; margin: 0 0 10px; padding: 8px 14px; border: 0; border-radius: 10px; background: var(--accent-soft); color: var(--accent); font: 600 14px/1.4 var(--font); text-align: left; cursor: pointer; }
+@media (max-width: 760px) {
+  .note-read { padding: 18px 16px 30px; }
+  .note-acts .note-view { flex: 1 1 100%; margin: 0; }
+  .note-view button { flex: 1; }
+}
+
+/* ---------- 正在录音：一条顶栏，其余都给字幕 ---------- */
+.live-top { position: relative; z-index: 6; display: flex; align-items: center; gap: 10px; padding: 8px 12px; min-width: 0; }
+.live-top > * { flex: none; }
+.live-top #gn-home { display: none; }   /* 侧栏 / 底栏里一直有「课程主页」，这里只留返回 */
+.live-top .recbtn { width: 46px; height: 46px; margin: 0 4px; }
+.live-state { flex: 0 1 auto !important; min-width: 0; }
+.live-state .clock { font-size: 20px; line-height: 1.2; }
+/* 时间右边是音量条，下面是状态：两行叠着放，省出来的宽度给课程名 */
+.live-state { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 1px 8px; }
+.live-state .row { display: contents; }
+.live-state .pill { grid-row: 2; grid-column: 1 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; display: block; line-height: 1.5; padding-block: 1px; }
+.live-state .level { grid-row: 1; grid-column: 2; width: 100%; max-width: 48px; }
+.live-top .live-course { flex: 1 1 0; min-width: 0; }
+.live-course strong, .live-course .hint { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-course strong { font-size: 15px; line-height: 1.35; }
+.live-course .hint { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.live-course #l-progress:not(:empty)::after { content: " · "; }
+.live-acts { display: flex; gap: 8px; }
+.live-top .btn { padding: 0 12px; white-space: nowrap; }
+#l-focus { color: var(--accent); }
+.live-aa > summary.btn { min-width: 46px; justify-content: center; font-weight: 650; }
+.live-aa.voicing > summary.btn { background: var(--accent); color: var(--accent-ink); }
+.aa-menu { width: 268px; padding: 8px !important; background: var(--material-solid); }   /* 底下就是字幕，半透明会透出字来 */
+.aa-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 3px 6px; font-size: 14px; }
+.aa-row .btn { width: auto; flex: none; }
+.aa-row select { width: auto; min-width: 104px; }
+.aa-row .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+.live-sheet #interim { border-top: 1px solid var(--line-soft); padding-top: 10px; }
+.live-sheet #interim:empty { display: none; }
+@media (max-width: 920px) {
+  .live-top { gap: 8px; padding: 8px 10px; }
+  .live-top .gn-btn { width: 36px; padding: 0; font-size: 0; }
+  .live-top .gn-btn::before { content: "←"; font-size: 18px; }
+  .live-top .btn { padding: 0 10px; }
+}
+@media (max-width: 760px) {
+  .live-top { flex-wrap: wrap; }
+  .live-top .recbtn { width: 44px; height: 44px; margin: 0 2px; }
+  .live-course strong { font-size: 14px; }
+  .live-acts { order: 1; flex: 1 0 100%; }
+  .live-acts .btn { flex: 1 1 auto; padding: 0 8px; font-size: 14px; }
+  .app:has(#l-focus[aria-pressed="true"]) .live-aa { margin-left: auto; }
+}
+@media screen and (min-width: 761px) {
+  .app:has(#l-focus[aria-pressed="true"]) .live-acts { margin-left: auto; }
+}
+
+/* ---------- 开录页 ---------- */
+.rec-card { display: flex; flex-direction: column; gap: 16px; }
+.rec-card > .interpret-setup .interpret-modes { width: 100%; }
+.rec-card .interpret-modes .btn { min-height: 44px; }
+.rec-card .rec-go.btn { width: 100%; min-height: 56px; gap: 10px; justify-content: center; border: 0; box-shadow: none; border-radius: 14px; background: var(--danger-fill); color: #fff; font-size: 17px; font-weight: 650; }
+.rec-card .rec-go.btn:hover { background: color-mix(in srgb, var(--danger-fill) 88%, #000); color: #fff; }
+.rec-go i { width: 14px; height: 14px; border-radius: 50%; background: currentColor; flex: none; }
+.rec-more { border-top: 1px solid var(--line-soft); margin-bottom: -8px; }
+.rec-more > summary, .rec-tips > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 0 10px; min-height: 48px; cursor: pointer; list-style: none; font-size: 14.5px; }
+.rec-more > summary::-webkit-details-marker, .rec-tips > summary::-webkit-details-marker { display: none; }
+.rec-more > summary::after, .rec-tips > summary::after { content: ""; width: 8px; height: 8px; margin: -4px 6px 0 auto; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg); flex: none; }
+.rec-more[open] > summary::after, .rec-tips[open] > summary::after { transform: rotate(-135deg); margin-top: 4px; }
+.rec-more > summary .hint { min-width: 0; }
+.rec-more-in { display: flex; flex-direction: column; gap: 14px; padding: 4px 0 12px; }
+.rec-more-in .interpret-setup .field { flex: 1 1 100%; }
+.rec-more-in .pace-note { flex: none; }
+.rec-more-in .interpret-setup select { align-self: flex-start; min-width: 200px; }
+.rec-tips { padding-block: 2px; font-size: 14px; color: var(--muted); line-height: 1.7; }
+.rec-tips > summary { font-weight: 600; color: var(--ink); }
+.rec-tips[open] { padding-bottom: 14px; }
+
+html.is-touch .class-guard { min-height: 44px; }
+html.is-touch .guard-row a { position: relative; }
+html.is-touch .guard-row a::after { content: ""; position: absolute; inset: -12px -8px; }
+
+/* ---------- 工作台：按钮文字不竖着折，放不下就整个换到下一行 ---------- */
+.dcol :is(.btn, .seg button, .dhead button), .desk-top :is(.btn, .seg button) { white-space: nowrap; }
+.doc-tools { flex-wrap: wrap; }
+.doc-tools .seg, .doc-tools .btn { flex: none; }
+.dk-live-top .btn { flex: none; }

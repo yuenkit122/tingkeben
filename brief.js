@@ -382,7 +382,7 @@ const Brief = (() => {
     if (!b && !usable(s)) return '';
     const key = hasKey();
     const err = error ? `<div class="brief-error">没整理成：${E(error)}</div>` : '';
-    const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，一般十几秒。可以先往下看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
+    const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，一般十几秒。可以先看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
     if (!b) {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
       const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${/Claude/.test(who().need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
@@ -409,7 +409,7 @@ const Brief = (() => {
   <div class="brief-body">
     ${b.tldr ? `<p class="brief-tldr">${E(b.tldr)}</p>` : ''}
     ${colA || colB ? `<div class="brief-grid">${colA}${colB}</div>` : ''}
-    ${terms.length ? `<div class="brief-terms"><h3>术语${s.courseId ? '<button type="button" class="brief-mini" id="bf-terms-save">加进这门课的专业词</button>' : ''}</h3><div class="chips">${terms.map(x => { const chip = `<button class="chip" data-q="${E(x.en)}"${x.note ? ` data-note="${E(x.note)}"` : ''}>${E(x.en)} <span>${E(x.zh)}</span></button>`; return x.note ? `<span class="brief-term">${chip}<em class="brief-note">${E(x.note)}</em></span>` : chip; }).join('')}</div><div class="hint brief-termhint">点一个术语，在下面的转写里找它出现的地方。</div></div>` : ''}
+    ${terms.length ? `<div class="brief-terms"><h3>术语${s.courseId ? '<button type="button" class="brief-mini" id="bf-terms-save">加进这门课的专业词</button>' : ''}</h3><div class="chips">${terms.map(x => { const chip = `<button class="chip" data-q="${E(x.en)}"${x.note ? ` data-note="${E(x.note)}"` : ''}>${E(x.en)} <span>${E(x.zh)}</span></button>`; return x.note ? `<span class="brief-term">${chip}<em class="brief-note">${E(x.note)}</em></span>` : chip; }).join('')}</div><div class="hint brief-termhint">点一个术语，在转写里找它出现的地方。</div></div>` : ''}
     ${questions.length ? `<div class="brief-ask"><span class="hint">接着问 AI：</span>${questions.map(q => `<button class="chip brief-q" data-ask="${E(q)}">${E(q)}</button>`).join('')}</div>` : ''}
   </div>
 </section>`;

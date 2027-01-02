@@ -58,6 +58,8 @@ def check(browser, device, width, height, snapshot=None):
       location.hash='live-c';
     }""")
     wait('#l-interpret')
+    assert p.is_hidden('#l-terms') and p.is_visible('#l-start')   # 关键词、听写方式这些平时折在「更多设置」里
+    click('#l-more > summary')
     p.fill('#l-terms','cash flow, credit sale, IFRS')
     click('#l-interpret')
     assert p.input_value('#l-pace') == 'fast'
@@ -82,6 +84,8 @@ def check(browser, device, width, height, snapshot=None):
       AudioCapture.prototype.start=async function(){starts++;this.stop=()=>{}};
       $('#l-start').onclick();$('#l-start').onclick();
     }''')
+    wait('#l-stop')
+    click('#l-aa > summary')   # 字号、双语、播报都在「Aa」里
     wait('#l-voice')
     assert run('starts===1')
     assert p.input_value('#l-view') == 'both'
@@ -113,10 +117,13 @@ def check(browser, device, width, height, snapshot=None):
     p.wait_for_function("document.querySelectorAll('#captions .zh').length===6")
     p.wait_for_timeout(280)
     assert run("!$('#tabbar').offsetHeight || $('#interim').getBoundingClientRect().bottom <= $('#tabbar').getBoundingClientRect().top + 1")
+    if p.is_hidden('#l-view'): click('#l-aa > summary')   # 刚才点了确认播报的小窗，「Aa」自己收起了
     p.select_option('#l-view','zh')
     assert p.locator('#captions .en').first.is_hidden()
     p.select_option('#l-view','both')
     assert p.locator('#captions .en').first.is_visible()
+    click('#l-aa > summary')
+    assert p.is_hidden('#l-view')
     run('document.querySelector("#l-clock")._syncClock()')
     shot('interpret')
     click('#l-focus')

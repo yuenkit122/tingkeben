@@ -262,6 +262,14 @@ def answered(page, n):
     page.wait_for_function("n => document.querySelectorAll('#drawer #chat-log > .msg').length === n && !document.querySelector('#drawer .msg.busy')", arg=n)
 
 
+def tab_on(p):
+    """回看页现在停在哪个标签：按钮状态和真正露出来的那一块要一致。"""
+    k = p.evaluate("document.querySelector('#s-tabs').dataset.tab")
+    assert p.locator('#s-tabs [aria-selected="true"]').get_attribute('data-stab') == k
+    assert [x for x in ('brief', 'text', 'marks') if p.evaluate("k => !document.querySelector('#s-pane-' + k).hidden", x)] == [k]
+    return k
+
+
 def check(browser, base):
     errors = []
     ctx, p, blocked = open_page(browser, base)
@@ -272,6 +280,9 @@ def check(browser, base):
 
     # ---------- a) 课后速览 ----------
     run("location.hash='session-A'")
+    wait('#s-caps .cap')
+    assert tab_on(p) == 'text', '还没有速览时直接打开转写'
+    click('#s-tab-brief')
     wait('#s-brief .brief-empty')
     assert p.is_visible('#bf-go') and '整理速览' == text('#bf-go')
     assert p.locator('#s-caps .chapter-head').count() == 0 and p.locator('#s-caps .cap').count() == 41
@@ -300,8 +311,10 @@ def check(browser, base):
     # 点章节时间：跳到那一句，并从那里播放
     click('.brief-chapters li:nth-child(3) .tref')
     wait('#s-caps .cap[data-i="21"].flash-hit')
+    assert tab_on(p) == 'text', '点速览里的时间自动切到转写'
     p.wait_for_function("window.players[0] && !players[0].paused && players[0].currentTime >= 313 && players[0].currentTime < 330")
     click('#p-play')
+    click('#s-tab-brief')
     # 交代的事：复制成带课程名和日期的纯文字
     click('#bf-copy-todos')
     p.wait_for_function("window.__clip.length === 1")
@@ -363,6 +376,7 @@ def check(browser, base):
     assert [x.strip() for x in trefs.all_inner_texts()] == ['0:30', '1:15']
     trefs.first.click()
     wait('#s-caps .cap[data-i="2"].flash-hit')
+    assert tab_on(p) == 'text', '点问答抽屉里的时间自动切到转写'
     p.wait_for_function("players.some(a => !a.paused && a.currentTime >= 28 && a.currentTime < 45)")
     click('#p-play')
     assert p.is_visible('#drawer.open'), '宽屏点时间不关抽屉'
@@ -518,6 +532,8 @@ def check(browser, base):
     wait('#s-autobrief')
     assert not p.is_checked('#s-autobrief')
     run("() => { Brief.want('B'); location.hash = 'session-B'; }")
+    wait('#s-caps .cap')
+    click('#s-tab-brief')
     wait('#s-brief .brief-empty')
     time.sleep(0.4)
     assert len(Fake.of('brief')) == 2 and p.locator('#s-brief .brief-busy').count() == 0, '关掉开关后下课不自动整理'
@@ -537,9 +553,12 @@ def check(browser, base):
 
     # ---------- f) 老数据、笔记页问 AI、工作台 ----------
     run("location.hash='session-B'")
+    wait('#s-tabs')
+    assert tab_on(p) == 'brief' and p.is_visible('#s-brief .brief-empty'), '这次打开期间选过的标签要记住'
+    click('#s-tab-text')
     wait('#s-caps .cap')
     assert [x.strip().split('\n')[0] for x in p.locator('#s-topicbar .topic').all_inner_texts()] == ['课程介绍', '需求曲线'], '老的话题横条照旧'
-    assert p.locator('#s-caps .chapter-head').count() == 2 and p.is_visible('#s-brief .brief-empty')
+    assert p.locator('#s-caps .chapter-head').count() == 2
     assert p.is_hidden('#s-fix') and p.locator('[data-gapfix]').count() == 0
     assert '1 处' in text('.gap-bar') and '2 分钟' in text('.gap-bar') and '没保存录音' in text('.gap-bar')
     assert p.locator('#s-gloss .chip').count() == 1 and p.locator('#player').count() == 0
@@ -573,8 +592,12 @@ def check(browser, base):
     assert p.is_visible('#dk-cols')
     # 刚下课（Brief.want）而且开关开着：进回看页自动整理一次
     run("() => { Brief.want('B'); location.hash = 'session-B'; }")
+    p.wait_for_function("document.querySelector('#s-brief-st')?.textContent.includes('整理中')")   # 停在转写标签时，标签上写着进度
+    assert tab_on(p) == 'text'
+    click('#s-tab-brief')
     wait('#s-brief .brief-busy')
     wait('#s-brief .brief-tldr')
+    assert p.is_hidden('#s-brief-st')
     assert p.locator('#s-topicbar').count() == 0 and p.locator('#s-caps .chapter-head').count() >= 2
     assert len(Fake.of('brief')) == 3 and run("DB.get('sessions','B')")['brief']['v'] == 1
     print('OK 老数据照常打开（话题横条、术语、没录音的空档提示）；笔记页问 AI 的时间能跳到录音；工作台正常；下课自动整理')
@@ -634,6 +657,7 @@ def check(browser, base):
     p.select_option('#s-view', 'both')
     # 速览整理中可以停：不卡在「正在整理」，也不留半截
     Fake.brief_delay = 4
+    click('#s-tab-brief')
     click('#bf-go')
     wait('#bf-stop')
     click('#bf-stop')
@@ -827,6 +851,8 @@ def check2(browser, base):
       window.__toasts.length = 0; location.hash = 'session-N';
     }""")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === '没归课程的'")
+    assert p.is_hidden('#s-todo')
+    click('#s-tab-marks')
     click('#s-todo')
     toasted('放进一门课')
     assert not any('Cannot read' in x for x in run('window.__toasts')) and not p.is_disabled('#s-todo')
@@ -928,6 +954,8 @@ def check2(browser, base):
     Fake.brief, Fake.brief_delay = 'drop', 0.8   # 连接被掐掉（iPad 切到后台时系统会这样），不是接口报错
     before = len(Fake.of('brief'))
     run("() => { Brief.want('E'); location.hash = 'session-E'; }")
+    wait('#bf-stop', state='attached')
+    click('#s-tab-brief')
     wait('#bf-stop')
     run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
     p.wait_for_function("(document.querySelector('#s-brief .brief-error')?.textContent || '').includes('会自动再整理一次')")
@@ -944,7 +972,8 @@ def check2(browser, base):
     Fake.brief, Fake.brief_delay = 'fail', 0.8
     run("() => { Brief.want('G'); location.hash = 'session-G'; }")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === '后台时接口报错的'")
-    wait('#bf-stop')
+    wait('#bf-stop', state='attached')
+    click('#s-tab-brief')
     run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
     toasted('速览没整理成')
     assert '会自动再整理一次' not in text('#s-brief .brief-error'), text('#s-brief .brief-error')

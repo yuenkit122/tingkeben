@@ -1062,7 +1062,7 @@ def check_todos(browser, base):
     sizes('#agenda-due', '#agenda-due .td-due-row button, #dl-ics')
     # 听原话：跳到那段录音的那一句
     p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="hear"]').click()
-    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '8', '跳到老师说这件事的那一句'
     run("location.hash='home'")
     p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
@@ -1272,7 +1272,7 @@ def check_todos(browser, base):
     one = Path(dl.value.path()).read_bytes().decode('utf-8').replace('\r\n ', '')
     assert one.count('BEGIN:VEVENT') == 2 and 'Essay draft' not in one, '课程页只存这门课老师交代的事'
     p.locator('.td-board > .td-group').nth(0).locator('[data-td-act="hear"]').nth(0).click()
-    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '10'
     # 一条都没有的课：说明白这里以后会有什么
     run("location.hash='course-c2~todos'")
@@ -1529,6 +1529,7 @@ def check_catchup(browser, base):
         rid = run("rec.record.id")
         click('#l-stop')
         p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        click('#s-tab-marks')   # 「没听懂」清单在「标记」里
         assert run("State.live") is None
         quick = p.locator('.confused-box .cf-quick')
         assert quick.count() == 6, quick.count()
@@ -1630,6 +1631,7 @@ def check_catchup(browser, base):
         rid = run("rec.record.id")
         click('#l-stop')
         p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        click('#s-tab-marks')   # 「没听懂」清单在「标记」里
         assert p.locator('.confused-box .cf-quick').count() == 0, '回答还没到'
         wait('.confused-box [data-cf="0"] .cf-quick')
         assert p.inner_text('.confused-box [data-cf="0"] .cf-quick').strip() == '课上看到的中文要点\n' + CU_ANSWER

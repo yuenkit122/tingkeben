@@ -400,7 +400,7 @@ def check_chat(browser, base):
 
     # 出处点得动：跳到那段录音那一句
     chips.nth(0).click()
-    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '2'
     run("location.hash = 'ask-c'")
     p.wait_for_function(IDLE, arg=6)
@@ -526,6 +526,7 @@ def check_rest(browser, base):
       await DB.put('files', { id: 'f', courseId: 'c', name: 'Week 1.pdf', type: 'application/pdf', status: 'ready', pages: 3, text: '=== 第1页 ===\\nGoodwill and impairment.\\n\\n=== 第2页 ===\\nLedger entries.', createdAt: Date.now() });
     }""")
     run("location.hash = 'session-w3'")
+    p.click('#s-tab-brief')
     p.wait_for_selector('#bf-go')
     Cl.answer, Cl.delay = json.dumps(BRIEF, ensure_ascii=False), 0.02
     p.click('#bf-go')
@@ -536,6 +537,7 @@ def check_rest(browser, base):
     # 「没听懂」用中文重讲：写到一半断了，写出来的留着看，下面说原因，不存；再点一次能重来
     Cl.reset()
     Cl.answer, Cl.cut, Cl.mid = '这里讲的是商誉减值，前半段已经写出来了。后面没写。' * 2, 20, 'drop'
+    p.click('#s-tab-marks')
     p.locator('.confused-box [data-cf] button', has_text='用中文重讲').first.click()
     p.wait_for_selector('.cf-ex .msg-why')
     assert '这里讲的是商誉减值' in w.text('.cf-ex') and '断了' in w.text('.cf-ex .msg-why') and not run("DB.get('sessions','w3').then(s => s.confused[0].explain || '')")

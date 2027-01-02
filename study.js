@@ -4177,6 +4177,15 @@ async function renderDesk(noteId) {
   const single = () => narrow() || (ipadPortrait() && !DeskPref.get().split);
   // AI 栏收起来时变成一个圆形按钮（不占栏位），点一下再弹回来
   const fabOn = () => { const p = DeskPref.get(); return !!p.rmin && !stacked() && !single() && p.right; };
+  // 三栏都想开、宽度却放不下（窗口大约窄于 1220）：先只摆两栏，少摆的那一栏在上面的按钮里点一下就出来（three = 你自己点开过第三栏，之后不再替你收）。
+  // 来上课的（右栏停在「录音 / 同传」，或者正在录）留课件和字幕，其他时候留课件和笔记。进来时定一次，中途换右栏的标签不会让栏跳来跳去
+  const COLS = ['left', 'mid', 'right'], spare = State.live || P.rtab === 'live' ? 'mid' : 'right';
+  const folded = k => { const p = DeskPref.get(); return k === spare && !p.three && !p.rmin && !stacked() && !single() && COLS.every(x => p[x]) && cols.clientWidth < 1200; };
+  // 每栏最窄多少：再窄工具条和按钮就要竖着折行了。实在摆不下（自己开了三栏的小窗口）才退回更窄的一档
+  const minW = k => {
+    const MIN = { left: 250, mid: 400, right: 300 }, vis = COLS.filter(x => !$(`.dcol[data-col=${x}]`, cols).hidden);
+    return vis.reduce((n, x) => n + MIN[x], 12 * (vis.length - 1)) <= cols.clientWidth ? MIN[k] : k === 'right' ? 260 : 200;
+  };
   // 只按当前偏好重算各栏宽度（拖动时用，不重建分隔条）
   const layoutTpl = () => {
     const p = DeskPref.get();
@@ -4186,7 +4195,7 @@ async function renderDesk(noteId) {
     const tpl = [];
     vis.forEach((k, i) => {
       if (i) tpl.push('12px');
-      tpl.push(`minmax(${k === 'right' ? 260 : 200}px,${(p.w && p.w[k]) || 1}fr)`);
+      tpl.push(`minmax(${minW(k)}px,${(p.w && p.w[k]) || 1}fr)`);
     });
     cols.style.gridTemplateColumns = tpl.join(' ') || '1fr';
   };
@@ -4201,7 +4210,7 @@ async function renderDesk(noteId) {
       cols.style.gridTemplateRows = `minmax(0,${p.splitRatio || 0.42}fr) auto minmax(0,${1 - (p.splitRatio || 0.42)}fr)`;
     } else {
       cols.style.gridTemplateRows = '';
-      $$('.dcol', cols).forEach(c => { const k = c.dataset.col; c.hidden = single() ? p.one !== k : !p[k]; });
+      $$('.dcol', cols).forEach(c => { const k = c.dataset.col; c.hidden = single() ? p.one !== k : !p[k] || folded(k); });
       rcol.classList.remove('mini');
       // 收成圆按钮：右栏整个从排版里拿掉，把宽度让给课件和笔记
       if (fabOn()) rcol.hidden = true;
@@ -4211,7 +4220,7 @@ async function renderDesk(noteId) {
       layoutTpl();
       $$('.dk-gut', cols).forEach(g => bindGut(g));
     }
-    $$('.dk-toggles button[data-col]').forEach(b => b.classList.toggle('on', stacked() ? b.dataset.col !== 'right' : single() ? p.one === b.dataset.col : p[b.dataset.col]));
+    $$('.dk-toggles button[data-col]').forEach(b => b.classList.toggle('on', stacked() ? b.dataset.col !== 'right' : single() ? p.one === b.dataset.col : p[b.dataset.col] && !folded(b.dataset.col)));
     const sp = $('#dk-split'); if (sp) { sp.hidden = !ipadPortrait(); sp.classList.toggle('on', !!p.split); }
     const dv = $('#dk-divider'); if (dv) dv.hidden = !stacked();
     const fab = $('#dk-fab');
@@ -4244,7 +4253,7 @@ async function renderDesk(noteId) {
       const A = $(`.dcol[data-col=${g.dataset.a}]`, cols), B = $(`.dcol[data-col=${g.dataset.b}]`, cols);
       const wa = A.getBoundingClientRect().width, wb = B.getBoundingClientRect().width, x0 = e.clientX;
       const p = DeskPref.get(), w = Object.assign({}, p.w), fa = w[g.dataset.a] || 1, fb = w[g.dataset.b] || 1, tot = fa + fb;
-      const min = k => k === 'right' ? 260 : 200;
+      const min = minW;
       g.classList.add('drag'); document.body.classList.add('dk-dragging');
       const move = ev => {
         let na = wa + (ev.clientX - x0); na = Math.max(min(g.dataset.a), Math.min(wa + wb - min(g.dataset.b), na));
@@ -4257,15 +4266,16 @@ async function renderDesk(noteId) {
     g.ondblclick = () => { const p = DeskPref.get(); DeskPref.set({ w: Object.assign({}, p.w, DeskPref.defaults().w) }); applyCols(); };
   }
   // AI 栏收成一个圆按钮 / 再弹回来
-  const setRmin = v => { DeskPref.set({ rmin: v }); applyCols(); };
+  const setRmin = v => { DeskPref.set(v ? { rmin: true } : { rmin: false, three: true }); applyCols(); };
   $('#dk-rmin').onclick = () => setRmin(true);
   const fabBtn = $('#dk-fab'); if (fabBtn) fabBtn.onclick = () => setRmin(false);
   $$('.dk-toggles button[data-col]').forEach(b => b.onclick = () => {
     const k = b.dataset.col, p = DeskPref.get();
     if (stacked()) DeskPref.set({ split: false, one: k });
     else if (single()) DeskPref.set({ one: k });
-    else if (k === 'right' && p.right && p.rmin) DeskPref.set({ rmin: false });
-    else { const next = !p[k]; if (!next && ['left', 'mid', 'right'].filter(x => p[x]).length <= 1) return; DeskPref.set({ [k]: next }); }
+    else if (folded(k)) DeskPref.set({ three: true });
+    else if (k === 'right' && p.right && p.rmin) DeskPref.set({ rmin: false, three: true });
+    else { const next = !p[k]; if (!next && COLS.filter(x => p[x]).length <= 1) return; DeskPref.set({ [k]: next, three: next }); }
     applyCols();
   });
   const spb = $('#dk-split'); if (spb) spb.onclick = () => { DeskPref.set({ split: !DeskPref.get().split }); applyCols(); };
@@ -4302,6 +4312,7 @@ async function renderDesk(noteId) {
     // 「＋到画板」：在笔记画布里给这一页开一块（已经有就直接跳过去），去中间写
     // （以前写进了旧的 board.pages，换成无限画布后那里已经不显示了，点了没反应）
     left._onAddPage = async (fid, page) => {
+      if (folded('mid')) { DeskPref.set({ three: true }); applyCols(); }   // 笔记栏因为地方不够收着：要往里写了，先摆出来
       // 只在画板开着的正是这份笔记时先存一下（画板卸掉后 Board.current 会是 null）；flush 也会把库里最新的其他字段拷回 note，下面整条写回时不会盖掉
       if (Board.current && Board.current.note && Board.current.note.id === note.id) await Board.current.flush();
       const wd = Board.world(note);
