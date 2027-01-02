@@ -123,6 +123,7 @@ const Claude = (() => {
   const aborted = partial => Object.assign(new Error('已取消'), { name: 'AbortError', provider: 'claude', partial });
   const CONSOLE = 'platform.claude.com';
   const SWITCH = '先到设置里把「文字 AI 用哪家」换回 DeepSeek';
+  const CLASS_OFF = '先到「设置 → 课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉';
   const AGAIN = [429, 500, 502, 503, 504, 529];
   /* 先看状态码和 error_code，再用英文原文挑一句更具体的。原文官方说过会改，所以每一支都有认不出来时的说法 */
   function explain(status, err, model) {
@@ -264,16 +265,18 @@ const Claude = (() => {
     }
   }
 
-  /* body：完整的请求体。purpose：记账用的用途（和 DeepSeek 那边同一套名字）。
+  /* body：完整的请求体。purpose：记账用的用途（和 DeepSeek 那边同一套名字）。retries：忙 / 限流时自动再试几次，课堂翻译传 0，马上交还给它换一家。
      onFinish(原因, { model, usd, usage })：写完时叫一次，'stop' 正常 / 'length' 写到字数上限 / 'refusal' 被安全检查拦下 */
   async function send(body, opts) {
     try { return await attempt(body, opts); }
     catch (e) {
+      // 课堂翻译用的 Haiku 只归它自己的开关管，型号也是固定的：换「文字 AI」、换模型都没用，给的办法要对得上
+      if (e && opts && opts.purpose === 'translate') e.message = String(e.message || e).replace(SWITCH, CLASS_OFF).replace(/去「设置 → AI 和 API key」的 Claude 那一栏换一个模型/, `请${CLASS_OFF}`);
       if (e && e.name !== 'AbortError') last = { at: Date.now(), message: String(e.message || e), detail: String(e.detail || '') };
       throw e;
     }
   }
-  async function attempt(body, { onText, onThinking, onAlive, onFinish, signal, purpose = 'other', emptyOk = false } = {}) {
+  async function attempt(body, { onText, onThinking, onAlive, onFinish, signal, purpose = 'other', emptyOk = false, retries = cfg.retries } = {}) {
     const call = (fn, ...a) => { if (fn) try { fn(...a); } catch (e) {} };   // 页面那边画界面出错，不能把这次回答弄断
     const key = readKey(), json = !!(body.output_config && body.output_config.format), me = {};
     const opts = { signal, json, purpose, text: t => call(onText, t), think: t => call(onThinking, t), alive: () => call(onAlive) };
@@ -288,7 +291,7 @@ const Claude = (() => {
           if (!e.again || e.partial) throw e;
           const ms = e.wait != null ? Math.ceil(e.wait * 1000) : cfg.backoff[Math.min(tries, cfg.backoff.length - 1)];
           if (ms > cfg.waitMax) { e.message = `Claude 现在不接新请求，让我们等大约 ${ms > 90000 ? Math.ceil(ms / 60000) + ' 分钟' : Math.ceil(ms / 1000) + ' 秒'}。到时候再点一次；急用就${SWITCH}。`; throw e; }
-          if (tries >= cfg.retries) { e.message += `（已经自动再试了 ${tries} 次）`; throw e; }
+          if (tries >= retries) { if (tries) e.message += `（已经自动再试了 ${tries} 次）`; throw e; }
           tries++;
           await pause(ms, signal, opts.alive);
           continue;

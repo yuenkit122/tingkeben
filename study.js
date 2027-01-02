@@ -5392,6 +5392,7 @@ function deskLive(note, course, el) {
     // 刚下课：记一笔，打开这段录音的回看页时自动整理一次课后速览（brief.js 没加载就跳过）
     try { if (rec && rec.id && typeof Brief !== 'undefined' && Brief.want) Brief.want(rec.id); } catch (e) {}
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
+    try { unsavedAudio(sess); } catch (e) {}
     // 停止时可能已切换笔记。原笔记已删或绑定失败，仍给出回放入口，不转挂当前笔记。
     let owner;
     try { owner = await linkDeskRecording(note, rec.id, sess.noteId || note.id); }

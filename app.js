@@ -2442,17 +2442,20 @@ function classTranslationGuard(prefix) {
     <span>课堂翻译不用 DeepSeek</span></label>`;
 }
 function classTranslationHint(s) {
+  // 「免费的忙不过来时用 Claude Haiku」开着：会花钱，要说在前头。选了「只用 DeepSeek」时不用它
+  const cl = s.translateProvider === 'deepseek' ? '' : AI.classClaude(s);
+  const haiku = { ok: '免费的忙不过来时会用 Claude Haiku（付费，算进 Claude 的花费上限）。', key: '「用 Claude Haiku」开着，但还没填 Claude key，现在不会用它。', cap: 'Claude 已经花到上限，现在不会用 Haiku。' }[cl] || '';
   if (s.blockClassDeepSeek) {
     if (s.translateProvider === 'deepseek') return '和「只用 DeepSeek」冲突，请先改用模型池或仅听写。';
-    return '已阻止同传、草稿和补翻使用 DeepSeek。其他服务按账号计费。';
+    return '已阻止同传、草稿和补翻使用 DeepSeek。' + haiku + '其他服务按账号计费。';
   }
   if (s.translateProvider === 'deepseek') return s.deepseekKey?.trim() ? '正式翻译使用 DeepSeek，按用量计费。' : '缺少 DeepSeek 密钥，请先填写或选择仅听写。';
   const draft = s.translatePace !== 'saver' && s.draftMode === 'deepseek';
   const fallback = (s.poolFallback || 'deepseek') === 'deepseek' && !s.poolOff?.deepseek;
   if (s.deepseekKey?.trim() && (draft || fallback)) {
-    return (draft ? '草稿使用 DeepSeek。' : '') + (fallback ? '限流、超时或报错时可能改用 DeepSeek。' : '') + '按用量计费。';
+    return (draft ? '草稿使用 DeepSeek。' : '') + haiku + (fallback ? (cl === 'ok' ? '还不行可能改用 DeepSeek。' : '限流、超时或报错时可能改用 DeepSeek。') : '') + '按用量计费。';
   }
-  return '原文和相关术语会发给已配置的翻译服务，费用取决于账号。';
+  return haiku + '原文和相关术语会发给已配置的翻译服务，费用取决于账号。';
 }
 // split：开录页把「选模式」和「节奏、翻译限制」拆开放，后一半收进「更多设置」；工作台右栏还是放在一起
 function interpretationSetup(prefix, split) {
@@ -2463,7 +2466,7 @@ function interpretationSetup(prefix, split) {
     </div>`;
   const pace = `<select aria-label="同传节奏" id="${prefix}-pace">
         <option value="fast" ${s.translatePace === 'fast' ? 'selected' : ''}>逐句快译</option>
-        <option value="balanced" ${s.translatePace === 'balanced' ? 'selected' : ''}>均衡 · 两句一译</option>
+        <option value="balanced" ${s.translatePace === 'balanced' ? 'selected' : ''}>均衡 · 额度够时一句一译</option>
         <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 不译草稿</option>
       </select>
       <span class="hint pace-note" id="${prefix}-pace-note"></span>`;
@@ -2500,7 +2503,8 @@ function bindInterpretation(root, prefix, redraw) {
   const explain = () => {
     el('policy').textContent = classTranslationHint(Settings.load());
     el('pace-note').textContent = {
-      fast:'成句即发送，请求较多。', balanced:'最多等约 4.5 秒凑一批。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
+      fast:'成句即发送，请求较多。',
+      balanced: Settings.load().translateProvider === 'deepseek' ? '每两句一起翻，最多等约 4.5 秒。' : '至少两个免费服务能用、今天还剩 500 次以上时一句一翻，免费次数会用得快一些；不够时自动改成两句一起翻。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
     }[pace.value];
   };
   explain();
@@ -2782,7 +2786,7 @@ const liveUI = {
         const {pace,tq,inFlight,lastTranslationMs,rateLimited} = ui.sess;
         const count = (tq?.length || 0) + (inFlight || 0);
         const progress = rateLimited ? '限流中' : count ? '待译 ' + count + ' 句' :
-          lastTranslationMs != null ? (ui.sess.lastProvider?.startsWith('DeepSeek') ? 'DeepSeek · ' : '上次翻译 ') + (lastTranslationMs / 1000).toFixed(1) + ' 秒' :
+          lastTranslationMs != null ? (/^(DeepSeek|Claude Haiku)/.exec(ui.sess.lastProvider || '')?.[0].concat(' · ') || '上次翻译 ') + (lastTranslationMs / 1000).toFixed(1) + ' 秒' :
           ({fast:'逐句快译',saver:'省额度',balanced:'均衡'})[pace] || '就绪';
         if (ui.progress.textContent !== progress) ui.progress.textContent = progress;
       }
@@ -2826,12 +2830,14 @@ const liveUI = {
   },
   status(st) {
     const el = $('#l-status'); if (!el) return;
-    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'] };
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'], nosound: ['bad', '收不到声音'] };
     const [cls, txt] = map[st] || ['mute', st];
     el.className = 'pill ' + cls; el.textContent = txt;
     // 连接恢复了：把「断开了，正在重连」那类横幅收起来。以前它会一直挂到下课，旁边却是绿色的「实时转写中」，两句话互相矛盾。
     // 别的横幅（存不进本机、麦克风重新打不开等）不是连接的事，照旧留着
-    if (st === 'live') { const err = $('#l-err'); if (err && err.dataset.kind === 'link') { err.hidden = true; err.dataset.kind = ''; } }
+    // 「收不到声音」那条（kind 是 mic）等声音回来了再收
+    const err = $('#l-err');
+    if (err && ((st === 'live' && err.dataset.kind === 'link') || (st !== 'nosound' && err.dataset.kind === 'mic'))) { err.hidden = true; err.dataset.kind = ''; }
   },
   // kind = 'link'：这条说的是「转写连接正断着」，连上以后自动收起（见上面的 status）；不传就一直留着
   // 页面上看得到这条横幅，就不再弹提示条：同一句话说两遍，提示条还正好盖住最下面的字幕。在别的页面、或者工作台右栏关着时照旧弹
@@ -2969,6 +2975,7 @@ function renderLiveRunning() {
     if (typeof Sync !== 'undefined') try { Sync.schedule(2000); } catch (e) {} // 补同步出问题也不能挡住后面跳回放页
     renderSide();
     if (sess.saveError) toast('录音停了，但最后几句没能存进本机（' + (sess.saveError.message || sess.saveError) + '）。多半是存储空间满了。', 9000);
+    unsavedAudio(sess);
     // 从工作台开始、在这一页停的：照样挂到那份笔记上（以前只改了 sessionId，没进 sessionIds，再录下一段时这一段就从笔记里掉了）
     if (sess.noteId) {
       try {
@@ -2981,6 +2988,35 @@ function renderLiveRunning() {
     try { if (typeof Brief !== 'undefined') Brief.want(rec.id); } catch (e) {}
     location.hash = 'session-' + rec.id;
   };
+}
+
+/* 停止录音时还有声音没存进本机（多半是存储空间满了）：它们还在内存里。明说，给一个「再试一次」，自己也每 10 秒再试。
+   关掉这一页、或者用户选了不要，才真的没了；录音记录里已经记着缺口，回听时那里是静音，后面的时间不会乱 */
+function unsavedAudio(sess) {
+  const count = () => { try { return sess.unsavedAudio?.() || 0; } catch (e) { return 0; } };
+  if (!count()) return;
+  const span = n => n < 90 ? n + ' 秒' : Math.round(n / 60) + ' 分钟', part = id => $('#' + id);
+  const leave = e => { e.preventDefault(); e.returnValue = '还有录音没存进本机，离开就没了'; };
+  const free = () => { clearInterval(timer); window.removeEventListener('beforeunload', leave); if (part('ua-try')) modal.close(); };
+  const again = async () => {
+    let r; try { r = await sess.saveLeftAudio(); } catch (e) {}
+    const left = count();
+    if (!left) { free(); if (r !== null) toast('剩下的录音都存好了', 4000); return; }
+    if (part('ua-n')) part('ua-n').textContent = span(left);
+  };
+  const timer = setInterval(again, 10000);
+  window.addEventListener('beforeunload', leave);
+  modal(`<h2>还有约 <span id="ua-n">${span(count())}</span>录音没存进这台设备</h2>
+    <p>多半是存储空间满了，文字不受影响。<b>先别关这一页</b>：清出一点空间，再点「再试一次」（不点也会每 10 秒自己再试）。关掉这一页，这几段声音就没了，回听时那里是静音。</p>
+    <p class="hint" id="ua-msg" role="status"></p>
+    <div class="row" style="justify-content:flex-end"><button class="btn" id="ua-drop">不要了</button><button class="btn primary" id="ua-try">再试一次</button></div>`, box => {
+    $('#ua-drop', box).onclick = free;
+    $('#ua-try', box).onclick = async () => {
+      const b = part('ua-try'), msg = part('ua-msg'); b.disabled = true; msg.textContent = '正在存…';
+      await again();
+      b.disabled = false; msg.textContent = '还是存不进去。再清出一些空间试试：比如删掉别的 App 或者旧录音。';
+    };
+  });
 }
 
 /* ---------- 课后补中文翻译 ----------
@@ -3818,9 +3854,21 @@ async function renderSession(id) {
   const hasTerms = () => !!(s.brief && Array.isArray(s.brief.terms) && s.brief.terms.length);
   // 断网空档：重听过、确实没人说话的（fixTried）不再算进「还没补」的
   const gapSecs = g => { try { if (canRefill) return Number(Retranscribe.secsOf(g)) || 60; } catch (e) {} return Number(g.gapSecs) || 60; };
-  const gapsLeft = s.segments.filter(g => g.gap && !g.fixTried);
+  // 「没有听出字」的（unsure，多半是没人讲话、放音乐）也不算，想补可以点那一行自己的按钮
+  const gapsLeft = s.segments.filter(g => g.gap && !g.fixTried && !g.unsure);
   const gapTotal = gapsLeft.reduce((n, g) => n + gapSecs(g), 0);
+  const gapWhy = gapsLeft.some(g => /连接断开/.test(g.zh || '')) ? '断网或连接断开' : '断网';
   const gapSpan = gapTotal >= 90 ? Math.round(gapTotal / 60) + ' 分钟' : Math.round(gapTotal) + ' 秒';
+  // 录音本身的缺口：上课时收不到声音（通话、静音）的，和没能存进本机的。老录音没有这两个字段
+  const span = n => n < 90 ? Math.round(n) + ' 秒' : Math.round(n / 60) + ' 分钟';
+  const lostRows = [
+    ...(Array.isArray(s.micLost) ? s.micLost : []).map(m => [Number(m.t) || 0, `这里有约 ${span(Number(m.secs) || 0)}没收到声音（可能在通话或被静音），没有录到`]),
+    ...(s.hasAudio && Array.isArray(s.audioHoles) ? s.audioHoles : []).filter(h => Number.isFinite(h.t)).sort((a, b) => a.t - b.t)
+      .reduce((out, h) => { const p = out[out.length - 1]; if (p && Math.abs(p.t + p.secs - h.t) <= 2) p.secs += h.secs; else out.push({ t: h.t, secs: h.secs }); return out; }, [])
+      .map(h => [h.t, `从 ${fmtTime(h.t)} 起约 ${span(h.secs)}的录音没能存进本机，回听时是静音`]),
+  ].sort((a, b) => a[0] - b[0]);
+  const lostHTML = upTo => { let out = ''; while (lostRows.length && lostRows[0][0] <= upTo) out += `<div class="cap-lost">${esc(lostRows.shift()[1])}</div>`; return out; };
+  const speed = typeof LivePerf !== 'undefined' ? LivePerf.rows(s.perf) : [];
   // 三个标签：速览 / 转写 / 标记。三块都画在页面上，切换只是藏起来（打印时三块都印，见 styles.css）
   const TABS = [['brief', '速览'], ['text', '转写'], ['marks', '标记']];
   const markN = s.highlights.length + (s.confused || []).length;
@@ -3890,14 +3938,18 @@ async function renderSession(id) {
     </div>
     <div id="s-learn-log" class="noprint"></div>
     ${!gapsLeft.length ? '' : s.hasAudio && !audioHere
-      ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
+      ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
       : s.hasAudio
-      ? (canRefill ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。录音还在本机，可以让 AI 重新听一遍补上。</div><button class="btn small primary" id="s-gapall">${gapsLeft.length > 1 ? '全部补上' : '补上这段'}</button></div>` : '')
-      : `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节没保存录音，补不了；想以后能补，去<a href="#settings~ai">设置</a>打开「同时保存录音」。</div></div>`}
+      ? (canRefill ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。录音还在本机，可以让 AI 重新听一遍补上。</div><button class="btn small primary" id="s-gapall">${gapsLeft.length > 1 ? '全部补上' : '补上这段'}</button></div>` : '')
+      : `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。这节没保存录音，补不了；想以后能补，去<a href="#settings~ai">设置</a>打开「同时保存录音」。</div></div>`}
     <div class="card seg-list"><div class="captions" id="s-caps" style="max-height:none">${s.segments.map((g, i) => {
       const gap = i > 0 && g.t - s.segments[i - 1].t > 25;
-      return `${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}${g.gap ? ' gap' : ''}" data-i="${i}">${capHTML(g)}</div>`;
-    }).join('') || '<div class="empty" style="margin:16px">这段录音没有识别到内容</div>'}</div></div>
+      return `${lostHTML(g.t)}${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}${g.gap ? ' gap' : ''}" data-i="${i}">${capHTML(g)}</div>`;
+    }).join('') || '<div class="empty" style="margin:16px">这段录音没有识别到内容</div>'}${lostHTML(Infinity)}</div></div>
+    ${speed.length ? `<details class="card pad rec-tips s-speed noprint" id="s-speed"><summary>这节课的速度</summary>
+      <div class="hint">三个数是中位 / 九成 / 最慢。只有数字，没有课上说的内容。</div>
+      <dl>${speed.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+      <button class="btn small" id="s-speed-copy">复制</button></details>` : ''}
     </section>
     ${s.hasAudio ? `<div class="player noprint" id="player" hidden>
       <button class="btn small ghost" id="p-back" aria-label="后退 5 秒">↺ 5</button>
@@ -4171,6 +4223,7 @@ async function renderSession(id) {
     };
   });
   $('#s-copy').onclick = async () => { try { await navigator.clipboard.writeText(sessionTranscript(s)); toast('已复制'); } catch (e) { toast('复制失败'); } };
+  const sp = $('#s-speed-copy'); if (sp) sp.onclick = async () => { try { await navigator.clipboard.writeText(LivePerf.text(s.perf)); toast('已复制'); } catch (e) { toast('复制失败'); } };
   const au = $('#s-audio'); if (au) au.onclick = async () => { const w = await sessionWav(s.id); if (!w) { toast('没有保存录音'); return; } download(w, s.title.replace(/[\\/:*?"<>|]/g, '_') + '.wav'); };
   /* ----- 补中文翻译：只录英文的课、上课时翻译失败的句子（真正干活的是上面的 SessionTr） ----- */
   const fx = $('#s-fix');
@@ -4219,6 +4272,7 @@ async function renderSession(id) {
       if (why === 'ds-guard') askForKey('翻译被「课堂翻译不用 DeepSeek」挡住了', '你在设置里选了翻译「只用 DeepSeek」，同时又开着「课堂翻译不用 DeepSeek」（课后翻译也归这个开关管），两个设置互相冲突，所以现在翻不了。去设置把「翻译方式」改成模型池，或者关掉「课堂翻译不用 DeepSeek」，再回到这一页点一次「翻译成中文」。', 'translate', '去设置改一下', '先不改');
       else if (why === 'ds-key') askForKey('翻译要先填 DeepSeek 的 key', '你在设置里选了翻译「只用 DeepSeek」，但还没填 DeepSeek 的 API key。填好以后回到这一页再点一次「翻译成中文」。');
       else if (why === 'guard') askForKey('翻译被「课堂翻译不用 DeepSeek」挡住了', '现在能用的翻译服务只有 DeepSeek（别的都还没填 key，或者被关掉了），但你开着「课堂翻译不用 DeepSeek」（课后翻译也归这个开关管），所以现在翻不了。去设置填一个免费翻译服务的 key（Gemini 的免费 key 就行），或者关掉这个开关，再回到这一页点一次「翻译成中文」。', 'translate', '去设置改一下', '先不改');
+      else if (why === 'cap') askForKey('Claude 已经花到你设的上限了', '现在能用的翻译服务只有 Claude Haiku，但 Claude 的花费已经到你设的上限，所以翻不了。去设置把上限调高，或者填一个免费翻译服务的 key（Gemini 的免费 key 就行），再回到这一页点一次「翻译成中文」。', 'ai', '去设置改一下', '先不改');
       else askForKey('翻译要先填一个翻译服务的 key', '课后翻译和上课时的中文翻译用的是同一批翻译服务，现在一家能用的都没有（还没填 key，或者在设置里都关掉了）。填一个 key 就行（Gemini 的免费 key 也可以），填好以后回到这一页再点一次「翻译成中文」。', 'translate');
       return;
     }
@@ -4227,7 +4281,10 @@ async function renderSession(id) {
     // 免费的被限流时，默认设置下会自动改用付费的 DeepSeek：这里如实说，不能只写「免费」
     let paidBackup = false;
     try { paidBackup = !ds && st.blockClassDeepSeek !== true && (st.poolFallback || 'deepseek') === 'deepseek' && AI.poolStatus().some(x => x.id === 'deepseek' && x.hasKey && !x.off); } catch (e) {}
+    // 「免费的忙不过来时用 Claude Haiku」开着也一样会花钱，而且排在 DeepSeek 前面
+    const haiku = !ds && AI.classClaude(st) === 'ok';
     const who = ds ? '用的是你在设置里选的 DeepSeek（和上课时一样，会花一点钱）'
+      : haiku ? `先用免费的翻译服务（和上课时一样）；免费额度不够用时会自动改用 Claude Haiku（付费，算进 Claude 的花费上限）${paidBackup ? '，它也用不了再改用 DeepSeek（也要花一点钱）' : ''}。不想花钱可以先去<a href="#settings~translate" data-close>设置</a>关掉「免费的忙不过来时用 Claude Haiku」${paidBackup ? '，再打开「课堂翻译不用 DeepSeek」' : ''}`
       : paidBackup ? '先用免费的翻译服务（和上课时一样）；免费额度不够用时会自动改用 DeepSeek（要花一点钱，不想花钱可以先去<a href="#settings~translate" data-close>设置</a>打开「课堂翻译不用 DeepSeek」）'
       : '用的是免费的翻译服务（和上课时一样）';
     modal(`<h2>把这节课翻译成中文</h2>
@@ -4601,10 +4658,10 @@ function renderSettings(cat = '') {
           </div>
           <div class="field"><label for="t-pace">正式翻译节奏</label>
             <select id="t-pace">
-              <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐） · 等 2 句或约 4.5 秒再提交翻译</option>
+              <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐） · 额度宽裕时一句一翻；快用完时自动改成两句一起翻</option>
               <option value="fast" ${s.translatePace === 'fast' ? 'selected' : ''}>极速：一句一翻，最快但最费额度</option>
               <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 等 3 句或约 8 秒再提交翻译</option>
-            </select><span class="hint">灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
+            </select><span class="hint">「均衡」要至少两个免费服务能用、今天还剩 500 次以上才一句一翻，免费次数会用得快一些；选了「只用 DeepSeek」时一直是两句一起翻。灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
           <div class="field"><label for="w-max">老师一直不停时，最多几秒强制翻一次</label><input id="w-max" type="number" min="3" max="20" value="${s.maxWaitSec || 6}"><span class="hint">越小中文越及时，但句子会被切得更碎；建议 5–8</span></div>
         </div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-micraw" ${s.micRaw ? 'checked' : ''}>关掉麦克风降噪（老师离得远、字幕漏词时试试，下次录音生效）</label>
@@ -4623,7 +4680,7 @@ function renderSettings(cat = '') {
           ${classTranslationGuard('set')}
           <div class="hint" id="set-policy" role="status"></div>
         </div>
-        <p>这个开关仅保存在本机，不影响笔记和问 AI。模型池按下方顺序尝试已配置的服务，超时、限流或出错时会尝试下一家。已有请求无法撤回。</p>
+        <p>这个开关仅保存在本机，不影响笔记和问 AI。模型池按下方顺序尝试已配置的服务，超时、限流或出错时会尝试下一家。上课时第一家 1.2 秒还没出字，会同时再问另一家，谁先翻好用谁，两次都算次数。已有请求无法撤回。</p>
         <p><a href="#settings~ai">调整草稿、翻译节奏和听写语言</a></p>
         <div class="field" style="margin-bottom:12px"><label for="t-prov">翻译方式</label><select id="t-prov">
           <option value="pool" ${s.translateProvider !== 'deepseek' ? 'selected' : ''}>模型池（按顺序尝试）</option>
@@ -4635,6 +4692,10 @@ function renderSettings(cat = '') {
           <option value="local" ${s.poolFallback === 'local' ? 'selected' : ''}>改用 Chrome 内置翻译（免费，质量差一些，iPad 不能用）</option>
           <option value="pause" ${s.poolFallback === 'pause' ? 'selected' : ''}>暂停翻译，只保留原文</option>
         </select></div>
+        <div id="haiku-row" style="margin-top:12px" hidden>
+          <label class="switch"><input type="checkbox" id="s-classclaude" ${s.classClaude === true ? 'checked' : ''}>免费的忙不过来时用 Claude Haiku（付费）</label>
+          <div class="hint" id="s-classclaude-st"></div>
+        </div>
       </section>
       <section class="card pad" id="text-ai">
         <h2>文字 AI 用哪家</h2>
@@ -4797,8 +4858,20 @@ function renderSettings(cat = '') {
   const refreshPolicy = () => {
     $('#set-policy').textContent = classTranslationHint(Settings.load());
     $('#p-fb').disabled = Settings.load().translateProvider === 'deepseek';
+    paintHaiku();
   };
-  for (const id of ['#set-guard','#t-prov','#p-fb','#d-mode','#t-pace','#k-deepseek']) $(id)?.addEventListener('change', refreshPolicy);
+  // Haiku 开关：没填 Claude key 时开不了，写明去哪填；已经开着的随时能关
+  const paintHaiku = () => {
+    const st = Settings.load(), box = $('#s-classclaude'), key = !!st.claudeKey?.trim(), only = st.translateProvider === 'deepseek';
+    $('#haiku-row').hidden = !AI.poolStatus().some(p => p.kind === 'claude');
+    box.disabled = (!key || only) && !box.checked;
+    $('#s-classclaude-st').innerHTML = '按用量计费，算进 Claude 的花费上限。一节 50 分钟的课全靠它翻，估计约 1 毛美元，课越长越多。只管上课和课后的翻译，和「课堂翻译不用 DeepSeek」那个开关无关；上面选了「暂停翻译，只保留原文」也照样会用它，不想用就关掉这里。只在这台设备上生效。'
+      + (!key ? '<br>要先填 Claude key：去 <a href="#settings~ai">设置 → AI 和 API key</a> 的 Claude 那一栏。' : only ? '<br>翻译方式选了「只用 DeepSeek」，现在不会用它。' : AI.classClaude(st) === 'cap' ? '<br>Claude 已经花到你设的上限，现在不会用它。上限在 <a href="#settings~ai">设置 → AI 和 API key</a> 里调。' : '');
+  };
+  bind('#s-classclaude','classClaude');
+  $('#s-classclaude').addEventListener('change', () => renderPool());
+  $('#k-claude').addEventListener('change', () => renderPool());
+  for (const id of ['#set-guard','#t-prov','#p-fb','#d-mode','#t-pace','#k-deepseek','#k-claude','#cl-cap','#cl-cap-on','#s-classclaude']) $(id)?.addEventListener('change', refreshPolicy);
   $('#pool').addEventListener('change',refreshPolicy);
   refreshPolicy();
   renderPool();
@@ -4853,24 +4926,26 @@ function renderSettings(cat = '') {
 }
 
 /* 免费模型池：每家一行，按优先顺序 */
+const poolPill = p => !p.hasKey ? ['mute', '没填 key'] : p.kind === 'claude' && p.off ? ['mute', '没打开'] : p.capped ? ['warn', '到花费上限'] : !p.model ? ['mute', '没填型号'] : p.gone ? ['warn', '型号已下架'] : p.cooling ? ['warn', '暂停中'] : ['ok', '可用'];
 function renderPool() {
   const box = $('#pool'); if (!box) return;
   const s = Settings.load();
   box.innerHTML = AI.poolStatus().map((p, i) => {
-    const shared = p.shareKey ? `用 ${p.shareKey} 的 key（这个模型有自己单独的免费额度）` : p.id === 'deepseek' ? '正式翻译可使用已配置的 DeepSeek 密钥，课堂限制优先。' : '';
+    const shared = p.shareKey ? `用 ${p.shareKey} 的 key（这个模型有自己单独的免费额度）` : p.id === 'deepseek' ? '正式翻译可使用已配置的 DeepSeek 密钥，课堂限制优先。' : p.kind === 'claude' ? '用 Claude 的 key。开关在下面：「免费的忙不过来时用 Claude Haiku」。' : '';
+    const [tone, state] = poolPill(p);
     return `
     <div class="prow ${p.off ? 'off' : ''}" data-id="${p.id}">
       <div class="pnum">${i + 1}</div>
       <div class="pmain">
         <div class="row" style="gap:8px"><strong>${esc(p.label)}</strong><span class="hint">${esc(p.note)}</span>
           <span class="grow"></span>
-          <span class="pill ${p.hasKey ? (p.cooling ? 'warn' : 'ok') : 'mute'}">${p.hasKey ? (p.cooling ? '暂停中' : '可用') : '没填 key'}</span>
+          <span class="pill ${tone}">${state}</span>
           <span class="hint" style="font-variant-numeric:tabular-nums">今天 ${p.today}${p.rpd < 1e8 ? ' / ' + p.rpd : ''} 次</span></div>
         ${shared ? `<div class="hint">${shared}</div>` : `
         <div class="keyrow" style="margin-top:6px"><input type="password" data-key="${p.keyField}" value="${esc(s[p.keyField] || '')}" placeholder="粘贴 ${esc(p.label)} API key" autocomplete="off" spellcheck="false">
           <a class="btn small" href="${p.signup}" target="_blank" rel="noopener">去申请</a></div>`}
         <div class="row" style="gap:8px;margin-top:6px">
-          <input type="text" data-model="${p.modelField}" value="${esc(p.model)}" style="max-width:260px;min-height:34px;font-family:var(--mono);font-size:13px" aria-label="${esc(p.label)} 模型">
+          ${p.kind === 'claude' ? '' : `<input type="text" data-model="${p.modelField}" value="${esc(p.model)}" placeholder="${p.defModel ? '' : '请填你账号里能用的型号'}" style="max-width:260px;min-height:34px;font-family:var(--mono);font-size:13px" aria-label="${esc(p.label)} 模型">`}
           <button class="btn small" data-ptest="${p.id}">测试</button>
           ${p.paid ? '' : `<label class="switch" style="font-size:13px"><input type="checkbox" data-poff="${p.id}" ${p.off ? '' : 'checked'}>启用</label>`}
           <span class="result" data-pres="${p.id}"></span>
@@ -4878,8 +4953,16 @@ function renderPool() {
       </div>
     </div>`;
   }).join('');
+  const repill = el => {
+    const row = el.closest('.prow'), now = row && AI.poolStatus().find(x => x.id === row.dataset.id), pill = row && $('.pill', row);
+    if (now && pill) { const [tone, state] = poolPill(now); pill.className = 'pill ' + tone; pill.textContent = state; }
+  };
   $$('[data-key]', box).forEach(i => i.onchange = () => { Settings.save({ [i.dataset.key]: i.value.trim() }); toast('已保存'); renderPool(); });
-  $$('[data-model]', box).forEach(i => i.onchange = () => { Settings.save({ [i.dataset.model]: i.value.trim() }); toast('已保存'); });
+  $$('[data-model]', box).forEach(i => i.onchange = () => {
+    Settings.save({ [i.dataset.model]: i.value.trim() }); toast('已保存');
+    // 换了型号，「型号已下架」「没填型号」马上跟着变。只改这一格，整块重画的话正要点的「测试」会点空
+    repill(i);
+  });
   $$('[data-poff]', box).forEach(c => c.onchange = () => { const off = Object.assign({}, Settings.load().poolOff || {}); off[c.dataset.poff] = !c.checked; Settings.save({ poolOff: off }); renderPool(); });
   $$('[data-ptest]', box).forEach(b => b.onclick = async () => {
     const p = AI.POOL.find(x => x.id === b.dataset.ptest), r = $(`[data-pres="${p.id}"]`, box);
@@ -4888,6 +4971,7 @@ function renderPool() {
     try {
       const out = await AI.translateWith(p, { items: [{ id: 's0', en: 'So when you record the bit side, the debit side, the accounting equation must still balance.' }], context: [], glossary: {}, courseName: 'MMD1010 Accounting 101', vocab: ['debit', 'accounting equation'] });
       r.className = 'result ok'; r.textContent = `✓ ${Math.round(performance.now() - t0)} 毫秒：${out.items[0].zh}`;
+      AI.revive(p.id); repill(b);   // 现在翻得通：之前歇着的（型号下架、限流）马上能用
     } catch (e) { r.className = 'result bad'; r.textContent = e.message; }
     b.disabled = false;
   });
@@ -5050,7 +5134,7 @@ function claudeCosts(row) {
   const s = Settings.load(), b = Claude.budget(s), c = row.claude || {};
   if (!s.claudeKey && !b.spent) return '';
   const tk = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(Math.round(n || 0));
-  const label = { ...PURPOSE, ocr: '识别扫描件', docex: '课件讲解', test: '测试 key', cut: '刚发出去就停了（估算）' };
+  const label = { ...PURPOSE, translate: '课堂翻译（Haiku）', ocr: '识别扫描件', docex: '课件讲解', test: '测试 key', cut: '刚发出去就停了（估算）' };
   const bars = Object.keys(row).filter(k => k.startsWith('cl_')).map(k => ({ t: label[k.slice(3)] || label.other, r: row[k] })).sort((x, y) => y.r.usd - x.r.usd);
   const top = Math.max(1e-6, ...bars.map(x => x.r.usd));
   return `<div id="cl-costs" style="margin-top:22px;padding-top:16px;border-top:1px solid var(--line)">
@@ -5082,7 +5166,7 @@ function renderCosts() {
     <div class="cost-tiles">
       <div class="tile"><div class="tk">DeepSeek 估算费用</div><div class="tv">¥${yuan.toFixed(2)}</div><div class="hint">${ds.calls || 0} 次 · 输入 ${tk((ds.miss || 0) + (ds.hit || 0))}（缓存命中 ${tk(ds.hit)}）· 输出 ${tk(ds.out)}</div></div>
       <div class="tile"><div class="tk">Gemini 实时转写</div><div class="tv">${Math.round((live.sec || 0) / 60)} 分钟</div><div class="hint">${live.sessions || 0} 节课 · 按账号计费</div></div>
-      <div class="tile"><div class="tk">翻译模型池调用</div><div class="tv">${poolRows.reduce((n, r) => n + r.n, 0)} 次</div><div class="hint">约 ${tk(pool.tokens)} tokens · 不含 DeepSeek</div></div>
+      <div class="tile"><div class="tk">翻译模型池调用</div><div class="tv">${poolRows.reduce((n, r) => n + r.n, 0)} 次</div><div class="hint">约 ${tk(pool.tokens)} tokens · 不含付费的 DeepSeek 和 Claude</div></div>
       <div class="tile"><div class="tk">Gemini 识别（扫描件 / 手写）</div><div class="tv">${gem.calls || 0} 次</div><div class="hint">按账号计费</div></div>
     </div>
     <p class="hint">仅统计本机记录的用量。DeepSeek 按下方固定单价估算，未区分时段。其他服务可能另行收费，实际金额以各家账单为准。</p>

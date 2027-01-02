@@ -43,7 +43,7 @@ const Brief = (() => {
     for (const g of list(s && s.segments)) {
       if (!g) continue;
       const head = `[${fmt(g.t)}]`;
-      if (g.gap) { rows.push({ head, body: '（这里有一段因为断网没有转写）', keep: true }); continue; }
+      if (g.gap) { rows.push({ head, body: g.unsure ? '（这里有一段没有听出字，可能没人讲话）' : '（这里有一段因为断网没有转写）', keep: true }); continue; }
       const en = one(g.en);
       if (!en) continue;
       const tags = (g.important ? '【老师强调】' : '') + (g.starred ? '【学生标记重点】' : '') + (g.confused ? '【学生没听懂】' : '');

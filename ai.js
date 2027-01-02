@@ -288,50 +288,89 @@ const AI = (() => {
     { id: 'gemini', label: 'Gemini 3.1 Flash-Lite Preview', keyField: 'geminiKey', modelField: 'gmPool1', defModel: 'gemini-3.1-flash-lite-preview', kind: 'gemini', rpm: 10, rpd: 500, tpm: 250000, shareKey: 'Gemini', note: '实测 0.7–0.8 秒' },
     { id: 'gemini2', label: 'Gemini 3.1 Flash-Lite', keyField: 'geminiKey', modelField: 'gmPool2', defModel: 'gemini-3.1-flash-lite', kind: 'gemini', rpm: 10, rpd: 500, tpm: 250000, shareKey: 'Gemini', note: '实测 0.9–1.1 秒' },
     { id: 'gemini3', label: 'Gemini 3.5 Flash-Lite', keyField: 'geminiKey', modelField: 'gmPool3', defModel: 'gemini-3.5-flash-lite', kind: 'gemini', rpm: 10, rpd: 500, tpm: 250000, shareKey: 'Gemini', note: '实测 0.7–2.4 秒，偶尔啰嗦' },
-    { id: 'cerebras', label: 'Cerebras', keyField: 'cerebrasKey', modelField: 'cerebrasModel', defModel: 'llama-3.3-70b', kind: 'openai', base: 'https://api.cerebras.ai/v1', rpm: 30, rpd: 14400, tpm: 60000, signup: 'https://cloud.cerebras.ai', note: '没申请到也没关系，会自动跳过' },
+    { id: 'cerebras', label: 'Cerebras', keyField: 'cerebrasKey', modelField: 'cerebrasModel', defModel: '', oldModel: 'llama-3.3-70b', kind: 'openai', base: 'https://api.cerebras.ai/v1', rpm: 30, rpd: 14400, tpm: 60000, signup: 'https://cloud.cerebras.ai', note: '原来默认的型号已经下线，请填你账号里能用的型号；没填就跳过' },
     { id: 'mistral', label: 'Mistral', keyField: 'mistralKey', modelField: 'mistralModel', defModel: 'mistral-small-latest', kind: 'openai', base: 'https://api.mistral.ai/v1', rpm: 50, rpd: 50000, tpm: 500000, signup: 'https://console.mistral.ai/api-keys', note: '免费档要同意数据用于训练' },
     { id: 'gemini4', label: 'Gemini 3.6 Flash', keyField: 'geminiKey', modelField: 'gmPool4', defModel: 'gemini-3.6-flash', kind: 'gemini', rpm: 5, rpd: 20, tpm: 250000, shareKey: 'Gemini', note: '翻得好但每天只有 20 次，放最后' },
+    // 付费，默认关（设置「课堂翻译」里的开关）。免费的都轮不上时才用它，只管课堂翻译。型号写死：Claude「快的」那一档用户可能换成关不掉思考的型号，字幕等不起
+    { id: 'claude', label: 'Claude Haiku 5.5（付费）', keyField: 'claudeKey', modelField: '', defModel: 'claude-haiku-5-5', kind: 'claude', rpm: 600, rpd: 1e9, tpm: 1e9, paid: true, note: '免费的忙不过来时用，算进 Claude 的花费上限' },
     { id: 'deepseek', label: 'DeepSeek（付费）', keyField: 'deepseekKey', modelField: 'deepseekModel', defModel: 'deepseek-flash', kind: 'openai', base: DEEPSEEK, rpm: 300, rpd: 1e9, tpm: 1e9, paid: true, extra: { thinking: { type: 'disabled' } }, note: '' },
   ];
   const USAGE_KEY = 'tingkeben.usage';
+  // live.js 顶部的开关表 LIVE_FLAGS：每条改法都能单独关掉。ai.js 先加载，所以用到时才读；表里没写的算打开
+  const flag = k => { const f = globalThis.LIVE_FLAGS; return !f || f[k] == null || !!f[k]; };
+  // 给「这节课的速度」记数（live.js 提供，没有就算了）。记数出错不能影响翻译
+  const note = (name, value) => { try { globalThis.LivePerf?.note(name, value); } catch (e) {} };
   const recent = {}, recentTok = {}, cooldown = {}, strikes = {}, slow = {};
+  const restedAs = {}, gone = {};      // 歇着的是哪个「型号 + key」（只在内存里）；是不是因为型号下架才歇的
+  const netCooled = new Set();         // 因为连不上才歇着的几家：网一回来就能放出来（netBack）
+  const modelOf = (p, s) => String((p.modelField && s[p.modelField]) || '').trim() || p.defModel || (!flag('quota') && p.oldModel) || '';
+  const sigOf = (p, s) => modelOf(p, s) + '\n' + String(s[p.keyField] || '').trim();
   let netDownUntil = 0;   // 上一批每一家都连不上（多半是本机断网）：这个时间之前，「没有一家可试」要如实说成连不上，不说成限流
   /* 某一家出错后先歇多久。连着出错才越歇越久，成功一次就清零：
      · 明说是每天的额度用完 → 6 小时
      · 其他限流（429）→ 1 分钟、5 分钟、30 分钟、6 小时。Gemini 每分钟限流的报错里也带 quota 这个词，
        以前一见 quota 就当成「今天用完」停 6 小时，三个 Gemini 模型一节课里各撞一次，免费翻译就只剩最慢的那条路
+     · 型号下架 / 名字写错（404）→ 6 小时，再撞多少次都一样。用户改了型号或 key 马上能用，见 resting()
      · 太慢或其他错误 → 20 秒、40 秒、80 秒、最多 2 分钟。以前固定 20 秒，这家一直慢的话每隔二十多秒就白等一次 4 秒 */
+  const wordsOf = e => [e.message, e.raw, e.detail].filter(Boolean).join(' ');   // detail 是 Claude 那边的英文原文
+  // 型号真的没了：要接口自己说「没有这个 model」才算。校园网登录页、网关吐出来的「404 Not Found」网页不算，照别的出错歇一会儿就再试
+  const isGone = e => e.status === 404 && flag('quota') && /\bmodels?\b/i.test(e.raw != null ? (/^\s*[[{]/.test(e.raw) ? e.raw : '') : e.detail || '');
   function rest(p, e) {
     // 限流和「太慢 / 出错」分开数：一家先慢了两次、再碰上一次普通的每分钟限流，不该直接停半小时
     if (e.status === 429) {
       const n = strikes[p.id] = (strikes[p.id] || 0) + 1;
       // 「每天」的标记常常只在原始报错里（Gemini 写在 quotaId：…PerDay…；Groq 写 tokens per day (TPD)），所以连原文一起看
-      const text = (e.message || '') + ' ' + (e.raw || '');
+      const text = wordsOf(e);
       if (/per[ _-]?day|daily|\b[RT]PD\b/i.test(text)) return 6 * 3600e3;
       // 对方明说多少秒后再试，就按它说的来（Gemini：retry in 36s；Groq：try again in 7.66s）
       const asked = /(?:retry|try again) in (\d+(?:\.\d+)?)\s*s/i.exec(text);
       if (n === 1 && asked && +asked[1] <= 120) return Math.ceil(+asked[1]) * 1000 + 1000;
+      if (n === 1 && e.wait != null && e.wait <= 120) return Math.ceil(e.wait) * 1000 + 1000;   // Claude 把秒数写在响应头里
       return [60e3, 300e3, 1800e3][n - 1] || 6 * 3600e3;
     }
+    if (isGone(e)) return 6 * 3600e3;
     const n = slow[p.id] = (slow[p.id] || 0) + 1;
     return Math.min(20e3 * 2 ** (n - 1), 120e3);
   }
+  function cool(p, ms, as) { cooldown[p.id] = Date.now() + ms; restedAs[p.id] = as; gone[p.id] = false; }
+  // 还在歇着吗。歇着的时候用户换了型号或 key，就当没歇过：不然改好了还要再等 6 小时
+  function resting(p, s) {
+    if (!((cooldown[p.id] || 0) > Date.now())) return false;
+    if (!flag('quota') || restedAs[p.id] == null || restedAs[p.id] === sigOf(p, s)) return true;
+    cooldown[p.id] = strikes[p.id] = slow[p.id] = lag[p.id] = 0; gone[p.id] = false; netCooled.delete(p.id);
+    return false;
+  }
+  // 设置里点「测试」翻通了：说明现在能用，之前歇着的（型号下架、限流、连不上）马上放出来
+  function revive(id) { cooldown[id] = strikes[id] = slow[id] = lag[id] = 0; gone[id] = false; netCooled.delete(id); }
   const estTokens = text => Math.ceil(text.length / 2.2) + 250; // 粗估：提示词 + 输出
+  // Gemini 的每日额度在美国太平洋时间零点重置，所以按那边的日期另外数（u.g）；别家照旧按本机日期。格式化对象只建一次，新建很慢
+  let pacific = null;
+  const pacificDay = () => (pacific = pacific || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' })).format(Date.now());
   function usage() {
     let u = {}; try { u = JSON.parse(localStorage.getItem(USAGE_KEY) || '{}'); } catch (e) {}
-    const today = new Date().toDateString();
-    if (u.date !== today) u = { date: today, n: {} };
+    const today = new Date().toDateString(), day = pacificDay();
+    if (u.date !== today) u = { date: today, n: {}, g: u.g };
+    if (!u.g || u.g.date !== day || !u.g.n) u.g = { date: day, n: {} };   // 旧格式没有 g：当成新的一天
     return u;
   }
-  function bump(id, tokens) {
-    const u = usage(); u.n[id] = (u.n[id] || 0) + 1;
-    if (id !== 'deepseek') Costs.add('pool', { [id]: 1, tokens: tokens || 0 });
+  const tally = (u, p) => (p.kind === 'gemini' && flag('quota') ? u.g.n : u.n);
+  function bump(p, tokens) {
+    const id = p.id, u = usage(), n = tally(u, p); n[id] = (n[id] || 0) + 1;
+    if (!p.paid) Costs.add('pool', { [id]: 1, tokens: tokens || 0 });   // 这一项只数免费的；付费的两家各有自己的账
     try { localStorage.setItem(USAGE_KEY, JSON.stringify(u)); } catch (e) {}
     (recent[id] = recent[id] || []).push(Date.now());
     if (tokens) (recentTok[id] = recentTok[id] || []).push({ t: Date.now(), n: tokens });
   }
+  /* 课堂翻译能不能用 Claude Haiku：'' 没打开开关 | 'key' 打开了但没填 Claude key | 'cap' Claude 花到上限了（当它不存在） | 'ok' 能用 */
+  function classClaude(s = Settings.load()) {
+    if (!flag('classClaude') || s.classClaude !== true || typeof Claude === 'undefined') return '';
+    if (!String(s.claudeKey || '').trim()) return 'key';
+    const b = Claude.budget(s);
+    return b.on && b.spent >= b.cap ? 'cap' : 'ok';
+  }
   function enabled(p, s) {
-    return !!s[p.keyField]?.trim() && !s.poolOff?.[p.id] && (!p.paid || (s.poolFallback || 'deepseek') === 'deepseek');
+    if (p.kind === 'claude') return classClaude(s) === 'ok';
+    return !!s[p.keyField]?.trim() && !!modelOf(p, s) && !s.poolOff?.[p.id] && (!p.paid || (s.poolFallback || 'deepseek') === 'deepseek');
   }
   function canUse(p, tokens, s) {
     if (!enabled(p, s)) return false;
@@ -340,15 +379,34 @@ const AI = (() => {
       const used = (recentTok[p.id] = (recentTok[p.id] || []).filter(x => Date.now() - x.t < 60000)).reduce((a, x) => a + x.n, 0);
       if (used + tokens > p.tpm * 0.9) return false;
     }
-    if ((cooldown[p.id] || 0) > Date.now()) return false;
-    const n = usage().n[p.id] || 0;
+    if (resting(p, s)) return false;
+    const n = tally(usage(), p)[p.id] || 0;
     if (n >= p.rpd * 0.97) return false;
     const r = (recent[p.id] = (recent[p.id] || []).filter(t => Date.now() - t < 60000));
     return r.length < p.rpm * 0.9;
   }
   function poolStatus() {
     const s = Settings.load(), u = usage();
-    return POOL.map(p => ({ ...p, model: s[p.modelField] || p.defModel, hasKey: !!s[p.keyField], off: !!(s.poolOff || {})[p.id], today: u.n[p.id] || 0, cooling: (cooldown[p.id] || 0) > Date.now() }));
+    return POOL.filter(p => p.kind !== 'claude' || flag('classClaude')).map(p => {
+      const cooling = resting(p, s);
+      return { ...p, model: modelOf(p, s), hasKey: !!s[p.keyField], off: p.kind === 'claude' ? s.classClaude !== true : !!(s.poolOff || {})[p.id], today: tally(u, p)[p.id] || 0, cooling, gone: cooling && !!gone[p.id], capped: p.kind === 'claude' && classClaude(s) === 'cap' };
+    });
+  }
+
+  // 今天免费的还剩几次。要歇很久的（今天的额度用完、型号下架）不算在内
+  function freeLeft(s) {
+    const u = usage();
+    return POOL.reduce((n, p) => (p.paid || !enabled(p, s) || (resting(p, s) && cooldown[p.id] > Date.now() + 600e3) ? n : n + Math.max(0, Math.floor(p.rpd * 0.97) - (tally(u, p)[p.id] || 0))), 0);
+  }
+  // 额度宽不宽裕：「均衡」节奏据此决定要不要等第二句（live.js 的 pumpLoop）
+  function roomy() {
+    const s = Settings.load();
+    return s.translateProvider !== 'deepseek' && freeLeft(s) >= 500 && POOL.filter(p => !p.paid && canUse(p, 900, s)).length >= 2;
+  }
+  // 网回来了：因为连不上才歇着的几家马上放出来。真限流（429）的不在这个名单里，照旧歇着
+  function netBack() {
+    for (const id of netCooled) { cooldown[id] = 0; slow[id] = 0; }
+    netCooled.clear(); netDownUntil = 0;
   }
 
   /* 翻译模式：pool（免费模型池，默认）或 deepseek（只用 DeepSeek） */
@@ -356,22 +414,131 @@ const AI = (() => {
   function blockClassDeepSeek(opts, settings) {
     return opts.classroom === true && (opts.blockDeepSeek === true || settings.blockClassDeepSeek === true);
   }
-  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上
-  const candidates = (onlyDs, blocked) => POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs);
+  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上。Claude Haiku 只管课堂翻译，划词翻译这些不找它
+  const candidates = (onlyDs, blocked, classroom) => POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs && (p.kind !== 'claude' || classroom === true));
   /* 按现在的设置，这次翻译有没有一家能用（opts 和 translateBatch 的一样，只看 classroom / blockDeepSeek）。
      界面上先问这里，就不会「先弹确认框说大约 N 分钟，点了开始才报没有可用的翻译模型」。
      能翻 → ''；不能翻 → 原因：
        'ds-guard' 选了「只用 DeepSeek」，但课堂翻译不许用 DeepSeek      'ds-key' 选了「只用 DeepSeek」，没填 key
-       'guard'    能用的只有 DeepSeek，但课堂翻译不许用它               'none'   一家能用的都没有（没填 key / 都关掉了） */
+       'guard'    能用的只有 DeepSeek，但课堂翻译不许用它               'none'   一家能用的都没有（没填 key / 都关掉了）
+       'cap'      能用的只有 Claude Haiku，但 Claude 已经花到上限了 */
   function translateBlocker(opts = {}) {
     const s = Settings.load();
     const onlyDs = s.translateProvider === 'deepseek', blocked = blockClassDeepSeek(opts, s);
     if (onlyDs) return blocked ? 'ds-guard' : s.deepseekKey?.trim() ? '' : 'ds-key';
-    if (candidates(onlyDs, blocked).some(p => enabled(p, s))) return '';
+    if (candidates(onlyDs, blocked, opts.classroom).some(p => enabled(p, s))) return '';
     if (s.poolFallback === 'local' && localT) return '';   // Chrome 内置翻译已经就绪
+    if (opts.classroom === true && classClaude(s) === 'cap') return 'cap';
     return blocked && enabled(POOL.find(p => p.id === 'deepseek'), s) ? 'guard' : 'none';
   }
   const canTranslate = opts => !translateBlocker(opts);
+
+  /* 某一家这次没翻成：记账、定它歇多久。run 是这一批的账，as 是发出去时用的「型号 + key」，others() 问此刻还有没有别家能用 */
+  function fault(run, p, e, as, others) {
+    if (e.capped) return;            // Claude 到花费上限：当它不存在
+    run.lastErr = e;
+    if (e.refusal) return;           // 拒答是这几句的事：换下一家，不歇它，也不算连不上
+    run.tried++;
+    // 没有任何 HTTP 回应：断网或超时。对方明确回了话（限流、报错）就不是网络的事，网回来时不能跟着放出来
+    if (!e.status) { run.netFails++; netCooled.add(p.id); } else netCooled.delete(p.id);
+    const again = run.ids.has(p.id); run.ids.add(p.id);
+    if (again && e.status !== 429) return;   // 同一家的两份都没成（Haiku 自己陪自己跑）：算一次，不加倍罚
+    // 只剩它一家能用、头一次超时或 5xx：只歇 3 秒。照常歇 20 秒的话，这 20 秒就一句中文都没有。
+    // 条件一个都不能少：网卡住时每家都会超时，放宽了会很快把句子的三次机会用完
+    const alone = flag('lastOne') && (e.timeout || e.status >= 500) && run.ids.size === 1 && !slow[p.id] && !others();
+    const ms = rest(p, e);           // 歇多久见 rest()
+    cool(p, alone ? 3000 : ms, as);
+    gone[p.id] = isGone(e);
+    if (e.status !== 429 && !alone && !gone[p.id]) run.slowed.push(p);
+  }
+  function worked(run, p) {
+    strikes[p.id] = slow[p.id] = lag[p.id] = 0; netDownUntil = 0; netCooled.delete(p.id);
+    if (run.ids.has(p.id)) cooldown[p.id] = 0;   // 同一家的另一份刚才没成，这份成了：不用歇
+  }
+
+  /* ---------- 抢跑 ----------
+     第一家 1.2 秒还没出第一个字，就叫另一家公司的一起翻，谁先出字先显示谁。最多两家同时跑。
+     另一家等领跑的写完、数字核对过、一句不漏才停：领跑的数字翻错或漏了句子，慢的那家翻的正好补上（付费来陪跑的输了就马上停，省钱）。
+     平时 0.7 秒内就出字，几乎不会触发。只有上课时的翻译队列用（opts.hedge），课后补翻、划词翻译不抢。
+     花费闸：最多攒 5 次、每 20 秒补 1 次；今天免费的剩不到 300 次就不找免费的陪跑。 */
+  const HEDGE_MS = 1200, lag = {};     // lag：连着几次被后起跑的那家抢先
+  let hedgeTok = 5, hedgeAt = 0;
+  function takeHedge() {
+    const now = Date.now();
+    hedgeTok = Math.min(5, hedgeTok + Math.max(0, now - hedgeAt) / 20000); hedgeAt = now;
+    if (hedgeTok < 1) return false;
+    hedgeTok--; return true;
+  }
+  // 翻成了给结果；能试的都试过了还不成给 null，由 translateBatch 照旧收尾
+  function race({ opts, list, prompt, tokens, until, can, run }) {
+    const used = new Set(), flights = new Set();
+    const spare = new Set();   // 只是慢了一步被停掉的：没出过错，领跑的半路断了还能再找它
+    let leader = null, over = false, part = null;   // part：已经写完、但漏了句子的那份
+    return new Promise((resolve, reject) => {
+      const drop = f => { f.dropped = true; clearTimeout(f.timer); flights.delete(f); f.ctl.abort(); };
+      const finish = fn => { if (over) return; over = true; [...flights].forEach(drop); opts.signal?.removeEventListener('abort', cancel); fn(); };
+      const cancel = () => finish(() => reject(new DOMException('已取消翻译', 'AbortError')));
+      const next = () => {
+        const p = Date.now() < until ? list.find(x => !used.has(x) && can(x)) || list.find(x => spare.has(x) && can(x)) : null;
+        if (p) { spare.delete(p); launch(p, false); } else finish(() => resolve(null));
+      };
+      // 找谁陪跑：另一家公司的免费服务（同一家公司慢，多半一起慢），这一分钟至少还剩 3 次；没有就找 Haiku（打开了开关才有），它自己慢就再发一份；都没有就不抢
+      const partner = p => {
+        const now = Date.now(), left = q => Math.ceil(q.rpm * 0.9) - (recent[q.id] || []).filter(t => now - t < 60000).length;
+        const free = freeLeft(Settings.load()) >= 300 && list.find(q => !q.paid && !used.has(q) && q.keyField !== p.keyField && can(q) && left(q) >= 3);
+        return free || list.find(q => q.kind === 'claude' && (q === p || !used.has(q)) && can(q));
+      };
+      // 先出字的领跑。被后起跑的抢先：偶尔一次不罚；连着两次、而且另外还有两家免费的能用，才歇
+      const lead = f => {
+        leader = f;
+        for (const x of [...flights]) if (x !== f) {
+          if (x.p.paid && (x.second || x.p === f.p)) { drop(x); if (x.p !== f.p) spare.add(x.p); }
+          if (x.second || x.p === f.p) continue;
+          const n = lag[x.p.id] = (lag[x.p.id] || 0) + 1;
+          if (n >= 2 && list.filter(o => !o.paid && o !== x.p && can(o)).length >= 2) cool(x.p, Math.min(20e3 * 2 ** (n - 2), 120e3), x.as);
+        }
+      };
+      const launch = (p, second) => {
+        const f = { p, second, ctl: new AbortController(), as: sigOf(p, Settings.load()), timer: null };
+        used.add(p); flights.add(f);
+        bump(p, tokens);   // 发出去就记一次，中途停掉的也算：宁可多记
+        if (second) note('hedge', 1);
+        else f.timer = setTimeout(() => {
+          if (over || leader || flights.size !== 1 || Date.now() >= until) return;
+          let q = null; try { q = partner(p); } catch (e) {}   // 抢跑只是锦上添花，出错就不抢
+          if (q && takeHedge()) launch(q, true);
+        }, HEDGE_MS);
+        const landed = () => { clearTimeout(f.timer); flights.delete(f); };
+        translateWith(p, { ...opts, signal: f.ctl.signal, onPartial: zh => {
+          if (over || f.dropped) return;
+          if (!leader && Object.values(zh).some(x => x && x.trim())) lead(f);
+          if (leader === f && opts.onPartial) opts.onPartial(part ? { ...zh, ...Object.fromEntries(part.items.map(i => [i.id, i.zh])) } : zh);
+        } }, prompt, until - Date.now(), true).then(r => {
+          if (over || f.dropped) return;
+          if (!leader) lead(f);
+          landed(); worked(run, p); r.provider = p.label;
+          if (part) {   // 前一份漏了几句：只拿这一份来补
+            const have = new Set(part.items.map(i => i.id));
+            r = { ...part, items: part.items.concat(r.items.filter(i => !have.has(i.id)).map(i => ({ ...i, by: p.label }))), terms: part.terms.concat(r.terms) };
+          } else if (second) note('hedgeWin', 1);
+          if (r.items.length >= opts.items.length || !flights.size) { finish(() => resolve(r)); return; }
+          part = r; leader = null;
+        }, e => {
+          if (over || f.dropped) return;
+          const led = leader === f; landed(); if (led) leader = null;
+          // 译文不合格（数字对不上、回了空）：另一家还在翻就等它，没有才照旧报出去，不换家
+          if (e.invalidTranslation) { if (!flights.size) finish(() => (part ? resolve(part) : reject(e))); return; }
+          fault(run, p, e, f.as, () => [...flights].some(x => x.p !== p) || list.some(o => o !== p && can(o)));
+          if (!flights.size) { if (part) finish(() => resolve(part)); else next(); return; }
+          // 领跑的半路断了，剩下那家还没出字：不干等它，马上再叫一家免费的
+          const q = led && !part && Date.now() < until && list.find(x => !x.paid && !used.has(x) && can(x));
+          if (q) launch(q, false);
+        }).catch(e => finish(() => reject(e)));   // 上面自己出错也要交差，不能让这一批一直悬着
+      };
+      opts.signal?.addEventListener('abort', cancel);
+      next();
+    });
+  }
 
   async function translateBatch(opts) {
     const s = Settings.load();
@@ -380,33 +547,36 @@ const AI = (() => {
     const blocked = blockClassDeepSeek(opts, s);
     if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
-    const list = candidates(onlyDs, blocked);
-    let lastErr = null, tried = 0, netFails = 0;
-    const slowed = [];
+    const list = candidates(onlyDs, blocked, opts.classroom);
+    const run = { lastErr: null, tried: 0, netFails: 0, slowed: [], ids: new Set() };
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
     const tokens = estTokens(prompt), until = Date.now() + 20000;
-    for (const p of list) {
-      // 免费模型等待期间也可能刚开启限制，回退前再检查一次。
-      if (p.id === 'deepseek' && blockClassDeepSeek(opts, Settings.load())) continue;
-      if (!onlyDs && !canUse(p, tokens, s)) continue;
+    // 免费模型等待期间也可能刚开启限制，每次要用 DeepSeek 之前都再检查一次。
+    const can = p => !(p.id === 'deepseek' && blockClassDeepSeek(opts, Settings.load())) && canUse(p, tokens, Settings.load());
+    if (opts.hedge && !onlyDs && flag('hedge')) {
+      // 等的时候用户改成了「只用 DeepSeek」：没发出去的不再发给别家，这一批按新设置重来
+      const switched = () => Settings.load().translateProvider === 'deepseek';
+      const r = await race({ opts, list, prompt, tokens, until, run, can: p => !(p.id !== 'deepseek' && switched()) && can(p) });
+      if (r) return r;
+      if (switched()) return translateBatch(opts);
+    } else for (const p of list) {
+      if (!onlyDs && !can(p)) continue;
       if (Date.now() >= until) break;
+      const as = sigOf(p, s);
       try {
         const r = await translateWith(p, opts, prompt, until - Date.now(), !onlyDs);
-        bump(p.id, tokens);
-        strikes[p.id] = 0; slow[p.id] = 0; netDownUntil = 0;
+        bump(p, tokens); worked(run, p);
         r.provider = p.label;
         return r;
       } catch (e) {
         if (opts.signal?.aborted) throw e;
-        lastErr = e;
-        bump(p.id, tokens);
+        bump(p, tokens);
         if (onlyDs || e.invalidTranslation) throw e;
-        tried++; if (!e.status) netFails++;   // 没有任何 HTTP 回应：断网或超时
-        cooldown[p.id] = Date.now() + rest(p, e);   // 歇多久见 rest()
-        if (e.status !== 429) slowed.push(p);
+        fault(run, p, e, as, () => list.some(o => o !== p && can(o)));
       }
     }
+    const { lastErr, tried, netFails, slowed } = run;
     // 这一批没有一家翻成：多半是本机断网，不是哪一家特别慢。这次不算进「越歇越久」，都只歇 20 秒，网一恢复就能接上
     for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
     if (tried && netFails === tried) netDownUntil = Date.now() + 20e3;
@@ -419,7 +589,15 @@ const AI = (() => {
       }
       return { ...finishOutput('', opts.items, zh), provider: 'Chrome 内置翻译' };
     }
+    // 开着的几家全是型号下架（404）：等多久都没用，别说成「限流」
+    const on = list.filter(p => enabled(p, s));
+    if (!onlyDs && on.length && on.every(p => gone[p.id] && resting(p, s))) {
+      const fixed = on.every(p => p.kind === 'claude');   // Haiku 的型号是固定的，换不了
+      throw Object.assign(new AIError(fixed ? '这个 Claude 账号用不了 Claude Haiku（404），现在一句都翻不了。先到「设置 → 课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉，再填一个免费翻译服务的 key。'
+        : '翻译服务说没有你选的型号（404，可能已经下架），现在一句都翻不了。去「设置 → 课堂翻译」换一个型号，换好马上生效。', 404), { gone: true });
+    }
     if (lastErr && lastErr.status !== 429) throw lastErr;
+    if (!list.some(p => enabled(p, s)) && opts.classroom === true && classClaude(s) === 'cap') throw new AIError('Claude 已经花到你设的上限，别的翻译服务也没有能用的，翻译先停在这里。去「设置 → AI 和 API key」调高上限，或者填一个免费翻译服务的 key。', 403);
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
     // 刚才每一家都连不上、现在都在歇：不是额度的事。状态码照旧是 429（各处照旧「等一会儿再试」），多带一个 offline 记号，界面上才不会写成「限流」
     if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true });
@@ -442,8 +620,9 @@ const AI = (() => {
     const s = Settings.load();
     const key = (s[p.keyField] || '').trim();
     if (!key) throw new AIError(p.label + ' 还没有填写 API key。', 401);
-    const model = s[p.modelField] || p.defModel;
-    const ctl = new AbortController();
+    const model = modelOf(p, s);
+    if (!model) throw new AIError(p.label + ' 还没有填写型号，请填你账号里能用的型号。', 400);
+    const ctl = new AbortController(), t0 = Date.now();
     const onOuter = () => ctl.abort(); signal && signal.addEventListener('abort', onOuter);
     let firstTimer = setTimeout(() => ctl.abort(), 4000);
     const totalTimer = setTimeout(() => ctl.abort(), budget);
@@ -451,8 +630,24 @@ const AI = (() => {
     // 没有下一家可换时（只用 DeepSeek）不提前放弃：网络抖一下流还会接上，放弃了这一批就直接算失败
     let stallTimer = null;
     const alive = () => { if (!canSwitch) return; clearTimeout(stallTimer); stallTimer = setTimeout(() => ctl.abort(), 5000); };
+    const firstWord = () => { clearTimeout(firstTimer); firstTimer = null; if (opts.hedge && !signal?.aborted) note('first:' + p.id, Date.now() - t0); };
     let res;
     try {
+      if (p.kind === 'claude') {
+        // 固定的规则和输出格式放 system，课程、术语、前文和这批句子放正文。发请求、记账、花费上限都归 claude.js 管；上课等不起，忙就马上换一家，不在里面排队重试
+        let cut = false;
+        let text = await Claude.send({
+          model, max_tokens: 1500, stream: true, thinking: { type: 'disabled' }, output_config: { effort: 'low' },
+          system: [{ type: 'text', text: TR_RULES + OUT_FORMAT }],
+          messages: [{ role: 'user', content: prompt.slice(TR_RULES.length, prompt.length - OUT_FORMAT.length).trim() }],
+        }, { purpose: 'translate', signal: ctl.signal, retries: 0, emptyOk: true, onFinish: why => { cut = why === 'length'; }, onText: t => {
+          if (firstTimer && t.trim()) firstWord();
+          if (!firstTimer) alive();
+          if (onPartial) onPartial(translationLines(t));
+        } });
+        if (cut && !text.includes('###')) text = text.slice(0, text.lastIndexOf('\n') + 1);
+        return finishOutput(text, items, translationLines(text));
+      }
       if (p.kind === 'gemini') {
         const gc = { temperature: 0.3, maxOutputTokens: 1200 };
         if (/^gemini-3/.test(model)) gc.thinkingConfig = { thinkingLevel: 'minimal' };
@@ -483,7 +678,7 @@ const AI = (() => {
         if (!c) return;
         if (!text.includes('###')) changed = true;
         text += c;
-        if (firstTimer && text.trim()) { clearTimeout(firstTimer); firstTimer = null; }
+        if (firstTimer && text.trim()) firstWord();
         if (!firstTimer) alive();
       }, () => {
         if (changed && onPartial) onPartial(translationLines(text));
@@ -495,6 +690,10 @@ const AI = (() => {
     } catch (e) {
       // 超时（4 秒没出第一个字、或出字后卡住）：带个 timeout 记号。同传那边据此把句子放回队列重试，不直接判失败
       if (e.name === 'AbortError' && !signal?.aborted) throw Object.assign(new AIError(`${p.label} 翻译超时，请稍后再试`, 0), { timeout: true });
+      if (e.provider === 'claude' && !e.status) {
+        if (e.net) throw Object.assign(new AIError(`${p.label} 连不上，请稍后再试`, 0), { timeout: true });   // 句子放回队列，和别家断网时一样
+        if (!e.refusal && !e.capped) e.status = 401;   // key 里混进了空格、中文：不是网络的事，照 key 不对来提示
+      }
       throw e;
     } finally {
       clearTimeout(firstTimer); clearTimeout(totalTimer); clearTimeout(stallTimer);
@@ -981,5 +1180,5 @@ ${context}
     }));
   }
 
-  return { Costs, textAI, writer, write, CUT_NOTE, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
+  return { Costs, textAI, writer, write, CUT_NOTE, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, classClaude, roomy, netBack, revive, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
 })();
