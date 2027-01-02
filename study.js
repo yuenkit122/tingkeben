@@ -3160,7 +3160,7 @@ const Chat = (() => {
     // 模型名和贵几倍都按设置里真选的两档算，不写死
     const deeperWhy = () => {
       const m = Claude.modelOf('deep'), price = k => (Claude.MODELS[k] && Claude.MODELS[k].price.out) || 0, a = price(m), b = price(Claude.modelOf('main')), x = a && b ? a / b : 0;
-      return `用 ${Claude.nameOf(m)} 想透了再答。更慢${x > 1.05 ? `，也更贵，单价是 ${Math.round(x * 10) / 10} 倍` : ''}。关掉聊天框就变回来`;
+      return `用 ${Claude.nameOf(m)} 想透了再答。更慢，也更贵${x > 1.05 ? `，单价是 ${Math.round(x * 10) / 10} 倍` : '（想得多，写得也多）'}。关掉聊天框就变回来`;
     };
 
     /* ---------- 两个菜单 ---------- */
@@ -4360,7 +4360,7 @@ const DocEx = (() => {
   }
   const estimate = f => { const chars = (f.text || '').length; return Math.max(0.01, (chars / 3.5 * 2 + chars * 1.2 * 8) / 1e6); };
   // 整份解析一遍大概多少钱（写给人看的）
-  const price = f => { const chars = (f.text || '').length; return AI.textAI().id === 'claude' ? '$' + Math.max(0.01, Claude.cost(Claude.modelOf('main'), { in: chars / 3.5, read: 0, write: 0, out: chars * 1.2 })).toFixed(2) : '¥' + (estimate(f) * 7.2).toFixed(2); };
+  const price = f => { const chars = (f.text || '').length; return AI.textAI().id === 'claude' ? '$' + Math.max(0.01, Claude.cost(Claude.modelOf('plain'), { in: chars / 3.5, read: 0, write: 0, out: chars * 1.2 })).toFixed(2) : '¥' + (estimate(f) * 7.2).toFixed(2); };
   return { explain, estimate, price, running };
 })();
 
