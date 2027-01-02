@@ -151,7 +151,7 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
     const POOL1 = { ...ON, cerebrasKey: 'c', cerebrasModel: 'm' };   // 只有一家免费的：没有 Haiku 就不够「一句一翻」
     assert.equal(load(POOL1, () => haiku(GOOD)).AI.roomy(), true);
     for (const s of [{ claudeKey: '' }, { classClaude: false }, { translateProvider: 'deepseek' }]) assert.equal(load({ ...POOL1, ...s }, () => haiku(GOOD)).AI.roomy(), false, JSON.stringify(s));
-    const p = load({ ...ON, ...DS }, LOW); assert.equal(p.AI.roomy(), true); await p.tr(); assert.equal(p.AI.roomy(), false, '没额度了就回到老规矩');
+    const p = load({ ...ON, ...DS }, w => (w === 'haiku' ? LOW() : other(GOOD))); assert.equal(p.AI.roomy(), true); await p.tr(); assert.equal(p.AI.roomy(), false, '没额度了就回到老规矩');
   }
   console.log('OK 「均衡」：Haiku 能接班时一直一句一翻，它用不了时看免费的还剩多少');
 
