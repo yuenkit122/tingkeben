@@ -251,10 +251,11 @@ const Settings = (() => {
     translateGap: 6000,
     translateProvider: 'pool',
     groqKey: '', groqModel: 'qwen/qwen3.8-27b', groqModel2: 'openai/gpt-oss-120b',
-    cerebrasKey: '', cerebrasModel: 'llama-3.3-70b',
+    cerebrasKey: '', cerebrasModel: '',   // 原来默认的 llama-3.3-70b 已经下线，型号要用户自己填
     mistralKey: '', mistralModel: 'mistral-small-latest',
     poolOff: {},
     blockClassDeepSeek: false, // 本机课堂翻译保护，不跟随密钥同步，也不影响整理笔记和问 AI
+    classClaude: false,        // 免费的忙不过来时，课堂翻译用 Claude Haiku（付费）。只在本机，不跟着设置搬到别的设备，不然另一台会跟着花钱
     poolFallback: 'deepseek',
     draftMode: 'free',
     maxWaitSec: 6,
@@ -289,6 +290,12 @@ const Settings = (() => {
       cache.migrated3 = true;
       try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) {}
     }
+    // Cerebras 原来默认的型号已经下线：存着的旧默认值清空，等用户填自己账号里能用的
+    if (!cache.migrated5) {
+      if (cache.cerebrasModel === 'llama-3.3-70b') cache.cerebrasModel = '';
+      cache.migrated5 = true;
+      try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) {}
+    }
     return cache;
   }
   function save(patch) {
@@ -303,7 +310,7 @@ const Settings = (() => {
     let all, next;
     try { all = JSON.parse(e.newValue); next = all?.blockClassDeepSeek; } catch { return; }
     // 在另一个标签页换了文字 AI 或模型、删了 Claude key、调低了花费上限：这一页也要马上照做（不跟的话，这一页下次存设置会把旧的写回去）
-    for (const k of ['textProvider', 'claudeKey', 'claudeMain', 'claudeFast', 'claudeDeep', 'claudeBudget', 'claudeBudgetOff']) if (all && k in all) cache[k] = all[k];
+    for (const k of ['textProvider', 'claudeKey', 'claudeMain', 'claudeFast', 'claudeDeep', 'claudeBudget', 'claudeBudgetOff', 'classClaude']) if (all && k in all) cache[k] = all[k];
     if (typeof next !== 'boolean' || next === cache.blockClassDeepSeek) return;
     cache.blockClassDeepSeek = next;
     window.dispatchEvent(new Event('class-policy-change'));

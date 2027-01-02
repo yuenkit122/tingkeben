@@ -264,7 +264,7 @@ const Claude = (() => {
     }
   }
 
-  /* body：完整的请求体。purpose：记账用的用途（和 DeepSeek 那边同一套名字）。
+  /* body：完整的请求体。purpose：记账用的用途（和 DeepSeek 那边同一套名字）。retries：忙 / 限流时自动再试几次，课堂翻译传 0，马上交还给它换一家。
      onFinish(原因, { model, usd, usage })：写完时叫一次，'stop' 正常 / 'length' 写到字数上限 / 'refusal' 被安全检查拦下 */
   async function send(body, opts) {
     try { return await attempt(body, opts); }
@@ -273,7 +273,7 @@ const Claude = (() => {
       throw e;
     }
   }
-  async function attempt(body, { onText, onThinking, onAlive, onFinish, signal, purpose = 'other', emptyOk = false } = {}) {
+  async function attempt(body, { onText, onThinking, onAlive, onFinish, signal, purpose = 'other', emptyOk = false, retries = cfg.retries } = {}) {
     const call = (fn, ...a) => { if (fn) try { fn(...a); } catch (e) {} };   // 页面那边画界面出错，不能把这次回答弄断
     const key = readKey(), json = !!(body.output_config && body.output_config.format), me = {};
     const opts = { signal, json, purpose, text: t => call(onText, t), think: t => call(onThinking, t), alive: () => call(onAlive) };
@@ -288,7 +288,7 @@ const Claude = (() => {
           if (!e.again || e.partial) throw e;
           const ms = e.wait != null ? Math.ceil(e.wait * 1000) : cfg.backoff[Math.min(tries, cfg.backoff.length - 1)];
           if (ms > cfg.waitMax) { e.message = `Claude 现在不接新请求，让我们等大约 ${ms > 90000 ? Math.ceil(ms / 60000) + ' 分钟' : Math.ceil(ms / 1000) + ' 秒'}。到时候再点一次；急用就${SWITCH}。`; throw e; }
-          if (tries >= cfg.retries) { e.message += `（已经自动再试了 ${tries} 次）`; throw e; }
+          if (tries >= retries) { if (tries) e.message += `（已经自动再试了 ${tries} 次）`; throw e; }
           tries++;
           await pause(ms, signal, opts.alive);
           continue;

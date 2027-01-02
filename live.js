@@ -3,8 +3,9 @@
         → 每凑够一句 → Gemini Flash-Lite 结合前文和术语表翻成中文 → 存进本机。
    Gemini Live 单次连接最长 10 分钟：到 9 分钟自动无缝换一条新连接，中间的声音先缓存不丢。 */
 
-/* 开关表：哪一条出了问题，把它的 1 改成 0，就退回 2.10.0 的做法。写死在这里，不做成设置项 */
+/* 开关表：哪一条出了问题，把它的 1 改成 0，就退回 2.10.0 的做法，别的不受影响。写死在这里，不做成设置项 */
 globalThis.LIVE_FLAGS = Object.assign({
+  // 录音和听写的稳
   audioSafe: 1,    // 录音 20 秒存一次（原来 60 秒）；存失败的留着再存；真丢了就记下缺口，回放时补静音
   chaseClock: 1,   // 断网后补听出来的字，按老师说话那时的时间记
   cumulGuard: 1,   // 听写的定稿万一变成「从头到现在的全文」，只取新增的
@@ -12,6 +13,13 @@ globalThis.LIVE_FLAGS = Object.assign({
   perf: 1,         // 记这节课的速度（只有数字，没有内容），回看页能看、能复制
   micWatch: 1,     // 收不到声音时先唤醒一次，还不行就提示。不自动重开麦克风
   quickStall: 1,   // 连着、有人声、却 15 秒不出字就换线（原来要等 1 分钟）
+  // 翻译的快（实现大半在 ai.js 的模型池里）
+  quota: 1,        // 额度表：型号下架歇 6 小时（改了型号 / key 马上能用）、Gemini 按太平洋时间的日期数每天用了几次、Cerebras 没填型号就跳过
+  netBack: 1,      // 网一回来就把因为连不上而歇着的翻译服务放出来，没翻成的句子自动补翻
+  hedge: 1,        // 抢跑：第一家 1.2 秒没出字就叫另一家公司的一起翻，谁先出字用谁
+  lastOne: 1,      // 只剩一家能用时，头一次超时只歇 3 秒，不歇 20 秒
+  easyPace: 1,     // 「均衡」节奏：免费额度宽裕时一句一翻，不等第二句
+  classClaude: 1,  // 设置里「免费的忙不过来时用 Claude Haiku」这个开关；0 = 整条通道连开关一起去掉
 }, globalThis.LIVE_FLAGS);
 
 const WORKLET_SRC = `
@@ -855,9 +863,10 @@ globalThis.LivePerf = {
     out.push(['连接', `定时换线 ${n(c.rotate)} 次，断开重连 ${n(c.relink)} 次，不出字换线 ${n(c.stall)} 次`]);
     if (n(c.mic)) out.push(['收不到声音', n(c.mic) + ' 次']);
     for (const b of Array.isArray(perf.back) ? perf.back : []) out.push(['断网后补听', `积压 ${b[0]} 秒，${b[1]} 秒追上`]);
+    const who = id => (typeof AI !== 'undefined' && AI.POOL?.find(p => p.id === id)?.label) || id;
     for (const [k, v] of Object.entries(perf.notes || {})) {
       // 各家翻译的首字（first:groq 这样的名字）记的是毫秒，换成秒来看
-      if (/^first:/.test(k) && Array.isArray(v)) line('首字 · ' + k.slice(6), [v[0], ...v.slice(1).map(x => Math.round(x / 10) / 100)]);
+      if (/^first:/.test(k) && Array.isArray(v)) line('首字 · ' + who(k.slice(6)), [v[0], ...v.slice(1).map(x => Math.round(x / 10) / 100)]);
       else if (Array.isArray(v)) line(this.NAMES[k] || k, v, ''); else out.push([this.NAMES[k] || k, v + ' 次']);
     }
     return out;
@@ -941,7 +950,7 @@ class LiveSession {
       onCut: (secs, ago, why) => { this.flushBuffer(); this.markCut(secs, ago, why); },
       onLate: t => this.lateText(t),
       onLink: kind => this.clockIt(p => p.count(kind)),
-      onStatus: st => this.report(st, true),
+      onStatus: st => { this.report(st, true); if (st === 'live') { try { this.netBack(); } catch (e) {} } },
       onError: (m, kind) => this.onError && this.onError(m, kind),
       onGap: secs => { this.flushBuffer(); this.markGap(secs); },
     });
@@ -1077,6 +1086,23 @@ class LiveSession {
     this.micOut = null;
     this.report(this.linkStatus || 'connecting', true);
     this.scheduleSave();
+  }
+  /* 转写连接刚接上 = 网回来了：翻译也马上接着干，不等各家歇满 20 秒。
+     只在之前真的断过时才做，15 秒最多一次；网其实没好的话，句子照旧回队列。 */
+  netBack() {
+    if (!LIVE_FLAGS.netBack || this.stopped || this.closed || this.originalOnly) return;
+    const now = Date.now();
+    if (!this.netDown && !this.netHeld && !this.segments.slice(-40).some(g => g.netFailed && g.status === 'failed')) return;
+    if (now - (this.netBackAt || 0) < 15000) return;
+    this.netBackAt = now; this.netHeld = false;
+    AI.netBack?.();
+    this.gap = 0; this.lastCall = null;
+    for (const g of this.tq) g.netTries = 0;
+    // 断网时试满三次、判成「没翻成」的：3 分钟以内的放回队首，按原来的先后，每句最多自动放回两次
+    const again = this.segments.filter(g => g.netFailed && g.status === 'failed' && now - g.netFailed < 180000 && (g.netBacks || 0) < 2);
+    for (const g of again) { g.netBacks = (g.netBacks || 0) + 1; g.netFailed = 0; g.netTries = 0; g.status = 'pending'; g.error = ''; }
+    if (again.length) { this.tq.unshift(...again); this.emit(); }
+    this.pump();
   }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
      下课了忘了点停止、或者麦克风被系统静音，会一直录下去——两个半小时的空录音很常见。
@@ -1490,7 +1516,9 @@ class LiveSession {
       // 句子还不够一批、也没等太久：再等等，让后面的句子一起翻（停止录音时不等）
       // 老师停下来了（后面没有正在说的半句）：这句等不到「下一句一起翻」，最多再等 1.5 秒就发，不干等满 4.5 秒
       const age = Date.now() - (this.tq[0].queuedAt || 0);
-      const hold = this.pace !== 'saver' && this.speakerPaused() ? Math.min(P.hold, 1500) : P.hold;
+      // 「均衡」：免费额度还宽裕就不等第二句，一句一翻；快用完了自动改回两句一起翻
+      const easy = this.pace === 'balanced' && LIVE_FLAGS.easyPace && AI.roomy?.();
+      const hold = easy ? 0 : this.pace !== 'saver' && this.speakerPaused() ? Math.min(P.hold, 1500) : P.hold;
       if (!this.stopped && this.tq.length < P.min && age < hold) { await this.waitBatch(hold - age); continue; }
       // 卡了一阵之后队列里积了很多句：一批多带几句，少跑几轮就能追上。
       // 多带的部分按英文总词数封顶（约 120 词）：句子太长时译文会被截断，后面几句就直接算没翻成
@@ -1511,13 +1539,15 @@ class LiveSession {
       let lastPaint = 0;
       try {
         const r = await AI.translateBatch({
-          classroom:true, blockDeepSeek:this.blockDeepSeek,
+          classroom:true, blockDeepSeek:this.blockDeepSeek, hedge:true,
           items: batch.map((s, i) => ({ id: 's' + i, en: s.en })),
           context: done, glossary: this.glossary, courseName: this.course?.name, vocab: this.vocab, lean: P.lean,
           // 流式：中文一边出来一边显示
           onPartial: zh => {
             if (this.closed) return;
-            batch.forEach((seg, i) => { if (!seg.superseded && zh['s' + i]) { seg.zh = zh['s' + i]; seg.status = 'streaming'; } });
+            // 翻到一半换了一家，新的从头写起：屏上的字先留着，等新的不比它短、或者这一句已经写完（后面一句开始了）才换，字幕不会缩回去再长出来
+            const fresh = i => !LIVE_FLAGS.hedge || zh['s' + i].length >= (batch[i].zh || '').length || batch.some((_, j) => j > i && zh['s' + j]);
+            batch.forEach((seg, i) => { if (!seg.superseded && zh['s' + i] && fresh(i)) { seg.zh = zh['s' + i]; seg.status = 'streaming'; } });
             if (Date.now() - lastPaint > 120) { lastPaint = Date.now(); this.emit(); }
           },
         });
@@ -1541,12 +1571,15 @@ class LiveSession {
           if (!this.turn || (seg.voiceToken && this.segments.indexOf(seg) < this.turn.first)) this.speakFinal(seg);
         });
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
+        this.netHeld = false;
         if (this.rateLimited || this.netDown) { this.rateLimited = this.netDown = false; this.report(this.connectionStatus || 'live'); }
         // 限流过去了就尽快回到正常节奏。以前成功一次只降一成，歇过 60 秒要七八分钟才追平；
         // 模型池自己已经按每家的次数和冷却限速，这里不需要再慢慢恢复。
         this.gap = this.gap > 3000 ? 3000 : Math.max(minGap, this.gap < 400 ? 0 : this.gap * 0.5);
       } catch (e) {
         batch.forEach(g => { g.zh = ''; });
+        if (e.offline) this.netHeld = true;   // 状态码是 429，其实是断网：网回来时要接着翻（见 netBack）
+        const cut = !e.status && !e.invalidTranslation && (e.timeout || /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '')), byNet = cut || e.offline;
         if (e.status === 429 && !this.closed && !this.stopped) {
           this.rateLimited = true;
           // 额度到了：放慢节奏，把这批放回队列稍后再翻
@@ -1556,12 +1589,11 @@ class LiveSession {
           this.tq.unshift(...retry);
           this.report(e.offline ? 'offline' : 'slow');   // offline：不是限流，是刚才每一家都连不上、现在都在歇（见 ai.js）
           if (this.gap >= 60000) {
-            batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
+            batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet) s.netFailed = Date.now(); });
             this.tq.splice(0, retry.length);
             this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。');
           }
-        } else if (!e.status && !e.invalidTranslation && (e.timeout || /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '')) &&
-            !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
+        } else if (cut && !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
           // 连不上（断网、超时）：不是这几句的问题。放回队列过几秒再试，同一句最多试 3 次。
           // 网「卡住」时 ai.js 抛的是带 timeout 记号的超时错误（名字不是 AbortError），也算在这里；
           // 「翻译数据不完整」「没有返回内容」同样没有状态码，但不是网络的事，不反复试
@@ -1572,7 +1604,7 @@ class LiveSession {
           this.tq.unshift(...batch.filter(g => !g.superseded));
           this.report('offline');
         } else {
-          batch.forEach(s => { s.status = 'failed'; s.error = e.message; });
+          batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet) s.netFailed = Date.now(); });
           if (e.status === 401 || e.status === 403) this.onError && this.onError(e.message);
         }
       }
