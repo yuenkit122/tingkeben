@@ -7,7 +7,6 @@ const Brief = (() => {
   const MIN_SEGS = 12, MIN_SECS = 180;
   const KINDS = ['作业', '考试', '截止', '通知'];
   const SYSTEM = '你是中国留学生的课后助教。学生刚上完一节英文授课的大学课，下面是这节课的语音转写（每行开头是时间；语音识别会有错字、断句不准）。你的任务是整理一份「课后速览」。只输出 JSON，不要任何多余文字。';
-  const NO_KEY = '课后速览要用 DeepSeek，先去设置里填 key';
   const TOO_SHORT = '这段录音太短，还整理不出速览。多录一会儿（至少十几句话）再试';
   const BAD_JSON = 'AI 没能整理出速览，再点一次试试';
   const GONE = '这段录音已经被删除了';
@@ -23,7 +22,10 @@ const Brief = (() => {
   const clip = (x, n) => { const s = one(x); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
   const list = x => (Array.isArray(x) ? x : []);
   const isObj = x => !!x && typeof x === 'object' && !Array.isArray(x);
-  const hasKey = () => { try { return !!String(Settings.load().deepseekKey || '').trim(); } catch (e) { return false; } };
+  // 现在用哪家 AI 整理、有没有 key 可用（DeepSeek 或 Claude，看设置）
+  const who = () => { try { return AI.textAI(); } catch (e) { return { id: 'deepseek', label: 'DeepSeek', ready: false, need: '先去设置里填 DeepSeek key' }; } };
+  const hasKey = () => who().ready;
+  const noKey = () => { const w = who(); return /Claude/.test(w.need) ? '课后速览还用不了：' + w.need : '课后速览要用 DeepSeek，先去设置里填 key'; };
   // 有内容的句子：不是断网空档、英文不为空
   const content = s => list(s && s.segments).filter(g => g && !g.gap && String(g.en || '').trim());
 
@@ -123,6 +125,11 @@ const Brief = (() => {
       '- 转写里看不出来的不要写；明显是语音识别听错的词，按上下文纠正后再写。',
     ].filter(line => line !== null).join('\n');
     return { system: SYSTEM, user, sampled: tr.sampled };
+  }
+  // 同一份材料分好类给 Claude（它的规则和输出格式写在 prompts-claude.js）
+  function material(s, course, budget, compact) {
+    const tr = transcript(s, budget);
+    return { courseName: one(course && course.name), title: one(s.title), dur: Number(s.duration) || 0, n: content(s).length, day: dayLine(s), marks: marksLine(s), text: tr.text, sampled: tr.sampled, compact: !!compact };
   }
 
   /* ---------- 把 AI 给的东西收拾成能存的样子（绝不抛异常） ---------- */
@@ -249,7 +256,7 @@ const Brief = (() => {
   }
   async function run(s, course, signal) {
     if (!s || !s.id) throw new Error(GONE);
-    if (!hasKey()) throw new Error(NO_KEY);
+    if (!hasKey()) throw new Error(noKey());
     const cur = await DB.get('sessions', s.id);   // 以库里最新的为准：页面上的对象可能是旧的
     if (!cur) throw new Error(GONE);
     if (!usable(cur)) throw new Error(TOO_SHORT);
@@ -264,7 +271,7 @@ const Brief = (() => {
         const p = prompt(cur, course, budget, compact);
         cut = false;
         dog.arm();
-        return Promise.race([AI.deepseekStream({
+        return Promise.race([AI.write('brief', () => material(cur, course, budget, compact), {
           system: p.system, user: p.user, json: true, thinking: false, maxTokens: MAX_OUT, purpose: 'brief', signal: dog.signal,
           onText: t => { dog.feed(); job.len(String(t || '').length); },
           onAlive: dog.feed,
@@ -378,8 +385,8 @@ const Brief = (() => {
     const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，一般十几秒。可以先往下看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
     if (!b) {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
-      const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : '<a class="btn" href="#settings~ai">先去设置填 DeepSeek key</a>';
-      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">✨ 课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。约花几分钱。</div></div>${go}</div>${err}</section>`;
+      const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${/Claude/.test(who().need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
+      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">✨ 课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${who().id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';

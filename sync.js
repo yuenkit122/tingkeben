@@ -655,7 +655,7 @@ const Sync = (() => {
   }
 
   /* 两台设备之间搬设置（API key 等），通过剪贴板 / 隔空投送 */
-  const MOVE_KEYS = ['geminiKey', 'deepseekKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'r2Account', 'r2KeyId', 'r2Secret', 'r2Bucket', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'translatePace', 'draftMode'];
+  const MOVE_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'r2Account', 'r2KeyId', 'r2Secret', 'r2Bucket', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'translatePace', 'draftMode'];
   function exportSettings() { const s = Settings.load(); const o = {}; MOVE_KEYS.forEach(k => { if (s[k]) o[k] = s[k]; }); return 'TKB1:' + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); }
   function importSettings(code) {
     const t = String(code).trim().replace(/^TKB1:/, '');
@@ -665,7 +665,8 @@ const Sync = (() => {
   }
 
   /* ---------- 听课本云服务：密码登录 + 云端保管 API key ---------- */
-  const VAULT_KEYS = ['geminiKey', 'deepseekKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'liveMode', 'translatePace', 'draftMode', 'translateProvider', 'poolFallback', 'maxWaitSec', 'dsPriceIn', 'dsPriceHit', 'dsPriceOut'];
+  // Claude 只带 key。用哪家、哪个模型、花费上限每台设备各自定，不然一台换了 Claude，另一台会跟着开始花钱
+  const VAULT_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'liveMode', 'translatePace', 'draftMode', 'translateProvider', 'poolFallback', 'maxWaitSec', 'dsPriceIn', 'dsPriceHit', 'dsPriceOut'];
   /* 账号：云服务的主人只用密码；朋友用邀请码注册自己的用户名和密码，数据各存各的 */
   const login = (url, password, name) => enter(url, '/login', { password, name: String(name || '').trim().toLowerCase() });
   const register = (url, invite, name, password) => enter(url, '/register', { invite: String(invite || '').trim(), name: String(name || '').trim().toLowerCase(), password });

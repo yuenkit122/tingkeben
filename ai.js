@@ -57,6 +57,40 @@ const AI = (() => {
     return { id: 'deepseek', label: 'DeepSeek', url: DEEPSEEK + '/chat/completions', model: s.deepseekModel || 'deepseek-flash', thinking: s.deepseekThinking };
   }
 
+  /* ---------- 文字 AI 现在用哪家 ----------
+     笔记、问 AI、重点和测验、速览、课上没跟上、课件翻译这些「写字」的功能，能不能用、用哪家，都问这一个函数，别再各自去看 deepseekKey。
+     设置里选了 Claude、而且填了 Claude key，才算用 Claude；其他情况一律是 DeepSeek，和以前一样。
+     课堂翻译、实时转写、手写识别不归这里管（看 translateBlocker 和 geminiKey）。
+     返回 { id: 'claude' | 'deepseek', label: 给人看的名字, ready: 有没有 key 可用, need: 不能用时该怎么办（能用时是空的），
+            lack: 不能用时缺的是哪家的 key（给「还没填：…」这种短状态用；key 有了只是没切换时是空的） } */
+  function textAI(s = Settings.load()) {
+    const filled = k => !!String(s[k] || '').trim();
+    if (s.textProvider === 'claude' && filled('claudeKey')) return { id: 'claude', label: 'Claude', ready: true, need: '', lack: '' };
+    const ready = filled('deepseekKey');
+    return { id: 'deepseek', label: 'DeepSeek', ready, lack: ready || filled('claudeKey') ? '' : s.textProvider === 'claude' ? 'Claude' : 'DeepSeek', need: ready ? '' : filled('claudeKey') ? '先去设置里把「文字 AI 用哪家」换成 Claude（key 已经填好了），或者填 DeepSeek key' : s.textProvider === 'claude' ? '先去设置里填 Claude key（填 DeepSeek key 也行）' : '先去设置里填 DeepSeek key' };
+  }
+
+  // 长文现在由谁来写：「用 X 生成」「正在连接 X」和笔记记录里的 model 都看这里。name 是给人看的模型名
+  const writer = () => {
+    const { id, label } = textAI(), model = id === 'claude' ? Claude.modelOf('main') : notesProvider().model;
+    return { id, label, model, name: id === 'claude' ? Claude.nameOf(model) : model };
+  };
+
+  /* ---------- 分流 ----------
+     所有「写字」的功能都从这里发请求，各处不用自己判断用哪家：
+     id      这件事在 prompts-claude.js 里的编号
+     params  给 Claude 的材料，已经分好类。写成函数的话，只有真的用 Claude 时才会去拼
+     ds      给 DeepSeek 的整份参数，原样交给 deepseekStream（选 DeepSeek 时和 2.9.0 一字不差）。
+             回调、signal、purpose 两家共用这里面的；提示词、json、maxTokens、thinking 是 DeepSeek 自己的，Claude 那边写在提示词文件里 */
+  async function write(id, params, ds) {
+    if (textAI().id !== 'claude') return AI.deepseekStream(ds);
+    const { onText, onThinking, onAlive, onFinish, signal, purpose } = ds;
+    return Claude.run(id, typeof params === 'function' ? params() : params, { onText, onThinking, onAlive, onFinish, signal, purpose });
+  }
+
+  // 写到字数上限被掐断时，接在正文后面的那句话（DeepSeek 和 Claude 用同一句）
+  const CUT_NOTE = '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。';
+
   /* ---------- 流式生成笔记 ---------- */
   /* onAlive：连接上每来一点数据就叫一次（排队时的 keep-alive、思考内容也算），给调用方判断「连接是不是挂死了」用；
      onFinish(原因)：流结束时叫一次，原因是 'length' 表示写到字数上限被掐断（json 模式下正文里不会加提示，调用方自己处理） */
@@ -127,7 +161,7 @@ const AI = (() => {
     if (onFinish) { try { onFinish(finish); } catch (e) {} }
     if (!text.trim()) throw new AIError(`${p.label} 没有返回内容，换个模型或少选几个文件再试。`, 0);
     // 写到字数上限被掐断：以前照常当成写完了，笔记 / 回答缺了后半截也没人知道
-    if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。'; onText && onText(text); }
+    if (finish === 'length' && !json && (purpose === 'chat' || purpose === 'notes')) { text += CUT_NOTE; onText && onText(text); }
     return text;
   }
 
@@ -167,15 +201,15 @@ const AI = (() => {
     return btoa(s);
   };
 
-  /* 扫描版 PDF / 照片 / 全是图的 PPT：用 DeepSeek（flash）识图读出文字。
-     一次送 4 页图片，逐批拼起来；DeepSeek 没配 key 或不接受图片时，才退回 Gemini。
+  /* 扫描版 PDF / 照片 / 全是图的 PPT：用 DeepSeek（flash）或 Claude 识图读出文字，看设置里选了哪家。
+     一次送 4 页图片，逐批拼起来；那家没配 key 或不接受图片时，才退回 Gemini。
      返回 { text, pages } */
   const OCR_PROMPT = '这是一份大学课件（或白板/讲义照片）。逐页完整转写上面所有文字，保持原文语言，不要翻译、不要总结。每页用一行“[第N页]”开头。标题保留层级，数学公式用 LaTeX（行内 $…$），表格用 Markdown 表格，图表用一句话说明它表达了什么，写成“（图：……）”。只输出转写内容。';
   async function ocr(blob, mimeType, name, onProgress) {
     const s = Settings.load();
-    if (!s.deepseekKey) {
+    if (!textAI(s).ready) {
       if (s.geminiKey) return { text: await geminiOcr(blob, mimeType), pages: null };
-      throw new AIError('还没填 DeepSeek 的 API key，识图读不了。先去「设置」填。', 0);
+      throw new AIError(`识图读不了这份课件：${textAI(s).need}。`, 0);
     }
     const doc = await Extract.pageImages(blob, name || 'file.pdf');
     const BATCH = 4, parts = [];
@@ -185,7 +219,7 @@ const AI = (() => {
       const imgs = await doc.images(from, to);
       let text;
       try {
-        text = await deepseekStream({
+        text = await write('ocr', { imgs, from, to, pages: doc.pages }, {
           system: '你是课件文字识别（OCR）助手，只输出图片里的文字转写。',
           messages: [{ role: 'user', content: [
             { type: 'text', text: OCR_PROMPT + `\n这一批是第 ${from}–${to} 页（共 ${doc.pages} 页），页码从 ${from} 开始编。` },
@@ -194,8 +228,12 @@ const AI = (() => {
           thinking: false, maxTokens: 8000, purpose: 'ocr',
         });
       } catch (e) {
-        // DeepSeek 不收图片（400 / 422）且有 Gemini key：整份交给 Gemini，别直接报「读不了」
-        if (from === 1 && [400, 404, 415, 422].includes(e.status) && s.geminiKey) return { text: await geminiOcr(blob, mimeType), pages: null };
+        // 不收图片（400 / 422）且有 Gemini key：整份交给 Gemini，别直接报「读不了」。
+        // Claude 余额不够、账号没开权限也是 400：那是账号的事，直接告诉用户，别不声不响地换一家
+        if (from === 1 && [400, 404, 415, 422].includes(e.status) && s.geminiKey && !e.account) {
+          if (e.provider === 'claude' && typeof toast === 'function') toast(`Claude 没读成「${name || '这份课件'}」，这份改用 Gemini 识别。`, 6000);
+          return { text: await geminiOcr(blob, mimeType), pages: null };
+        }
         throw e;
       }
       parts.push(String(text || '').trim());
@@ -742,17 +780,20 @@ ${!want.includes('points') && known && known.length ? `\n已有的知识点（po
 ${markdown ? `\n<笔记>\n${markdown}\n</笔记>` : ''}
 ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</课件原文>` : ''}`;
   }
+  // Claude 写满字数上限被掐断：原样再发一遍多半还是写不完，钱却要付两次，所以第二次要精简版（lean，写在提示词文件里），还不行就说清楚。DeepSeek 照旧原样再试
+  const overflow = (cut, e, lean) => (cut && textAI().id === 'claude' ? new AIError(`内容太多，${lean ? '换成精简版还是' : ''}一次写不完。少放几份课件，或者把课件拆开再试。`, 0) : e);
   async function studyPack({ title, markdown, sources, signal, onText, parts = ['points', 'quiz'], points: known }) {
-    let j;
+    let j, cut = false;
     const want = Object.keys(STUDY_PARTS).filter(k => parts.includes(k));
     const maxTokens = 2000 + want.reduce((n, k) => n + ({ points: 4500, quiz: 8000 })[k], 0);
     for (let attempt = 0; ; attempt++) {
-      const text = await deepseekStream({ system: STUDY_SYSTEM, user: studyPrompt({ title, markdown, sources, parts: want, points: known }), signal, onText, thinking: false, json: true, maxTokens, purpose: 'study' });
+      const lean = cut; cut = false;
+      const text = await write('study', { title, markdown, sources, parts: want, points: known, lean }, { system: STUDY_SYSTEM, user: studyPrompt({ title, markdown, sources, parts: want, points: known }), signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens, purpose: 'study' });
       let out;
-      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw e; continue; } // 偶尔格式坏掉，自动再来一次
+      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); continue; } // 偶尔格式坏掉，自动再来一次
       const empty = want.filter(k => !out[k].length);
       if (!empty.length) return out;
-      if (attempt >= 1) throw new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0); // 格式对但内容是空的，也算没成功
+      if (attempt >= 1) throw overflow(cut, new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0), lean); // 格式对但内容是空的，也算没成功
     }
   }
   // 模型有时把答案写成字母 "B"，当成数字就成了 0，判分全错
@@ -800,10 +841,11 @@ ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</�
 <课件>
 ${String(text).slice(0, 60000)}
 </课件>`;
-    let j;
+    let j, cut = false;
     for (let attempt = 0; ; attempt++) {
-      const out = await deepseekStream({ system: '你是给英语不好的中国留学生做课前预习材料的助教。中英分开：中文解释，英文原词放括号里。只输出 JSON。', user, signal, onText, thinking: false, json: true, maxTokens: 8000, purpose: 'prep' });
-      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw e; }
+      const lean = cut; cut = false;   // 见上面 overflow 的说明
+      const out = await write('prep_pack', { name, text, courseName, lean }, { system: '你是给英语不好的中国留学生做课前预习材料的助教。中英分开：中文解释，英文原词放括号里。只输出 JSON。', user, signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens: 8000, purpose: 'prep' });
+      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); }
     }
     const pv = j.preview || {};
     return {
@@ -816,7 +858,7 @@ ${String(text).slice(0, 60000)}
   /* ---------- 补音标：给已经生成过的术语补 IPA（一次一批，便宜） ---------- */
   async function ipaFor(words) {
     if (!words.length) return {};
-    const out = await deepseekStream({
+    const out = await write('ipa', { words }, {
       thinking: false, json: true, maxTokens: 2000, purpose: 'prep',
       system: '你是英语发音词典。只输出 JSON，不要解释。',
       user: `给下面这些英文术语标注英式音标（RP），用国际音标，写成 /.../。不确定的留空字符串，不要编。只输出 JSON：{"items":[{"en":"术语","ipa":"/.../"}]}\n\n${words.map(w => '- ' + w).join('\n')}`,
@@ -914,7 +956,7 @@ ${context}
   /* ---------- 每页要点：不论这页讲什么，都从这页文字里提炼要点，标出重点 ---------- */
   async function pagePoints({ name, pages, onText }) {
     const body = pages.map(p => `[第${p.n}页]\n${String(p.text || '').slice(0, 1600)}`).join('\n\n');
-    const out = await deepseekStream({
+    const out = await write('page_points', { name, pages }, {
       thinking: false, json: true, maxTokens: 6000, purpose: 'prep', onText,
       system: '你是商科助教，负责把课件一页一页讲清楚。学生英语不好，用简体中文写，专业术语写成 中文（English）。只输出 JSON。',
       user: `课件：${name}\n\n给每一页提炼要点。不要照抄英文，用中文讲这页在说什么；术语保留英文原词。只输出 JSON：\n{"pages":[{"n":1,"title":"6-14 字小标题","points":[{"t":"一条要点（不超过 40 字）","strong":true}]}]}\n\n规则：\n- 每页 2-5 条；这页没什么内容就给 1 条或空数组。\n- strong=true 只给真正的重点：定义、公式、考点、老师一定会问的东西。每页最多 2 条。\n- 页数必须和下面完全一致，不要合并、不要漏页。\n\n${body}`,
@@ -927,5 +969,5 @@ ${context}
     }));
   }
 
-  return { Costs, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
+  return { Costs, textAI, writer, write, CUT_NOTE, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
 })();
