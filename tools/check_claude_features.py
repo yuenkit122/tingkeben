@@ -613,6 +613,8 @@ def check_catchup(browser, base):
             continue
         # 到了上限：卡片说得清楚，录音不受影响（同一分钟里连着点不会重发，所以先等过 10 秒）
         Cl.reset()
+        # 等的时候假麦克风要像真的一样一直交声音：8 秒一块都没有，收音看门狗会如实改报「收不到声音」
+        run("window.mic = setInterval(() => rec.capture.onChunk(new Int16Array(1600), .01), 100)")
         p.wait_for_timeout(10500)
         run("AI.Costs.add('claude', { usd: 5 }); Settings.save({ claudeBudget: 5 }); rec.newSamples += 16000 * 60; say('A brand new sentence about residual value.', 3);")
         n0 = len(Cl.log)

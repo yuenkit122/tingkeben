@@ -2826,12 +2826,14 @@ const liveUI = {
   },
   status(st) {
     const el = $('#l-status'); if (!el) return;
-    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'] };
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'], nosound: ['bad', '收不到声音'] };
     const [cls, txt] = map[st] || ['mute', st];
     el.className = 'pill ' + cls; el.textContent = txt;
     // 连接恢复了：把「断开了，正在重连」那类横幅收起来。以前它会一直挂到下课，旁边却是绿色的「实时转写中」，两句话互相矛盾。
     // 别的横幅（存不进本机、麦克风重新打不开等）不是连接的事，照旧留着
-    if (st === 'live') { const err = $('#l-err'); if (err && err.dataset.kind === 'link') { err.hidden = true; err.dataset.kind = ''; } }
+    // 「收不到声音」那条（kind 是 mic）等声音回来了再收
+    const err = $('#l-err');
+    if (err && ((st === 'live' && err.dataset.kind === 'link') || (st !== 'nosound' && err.dataset.kind === 'mic'))) { err.hidden = true; err.dataset.kind = ''; }
   },
   // kind = 'link'：这条说的是「转写连接正断着」，连上以后自动收起（见上面的 status）；不传就一直留着
   // 页面上看得到这条横幅，就不再弹提示条：同一句话说两遍，提示条还正好盖住最下面的字幕。在别的页面、或者工作台右栏关着时照旧弹
@@ -3820,7 +3822,18 @@ async function renderSession(id) {
   const gapSecs = g => { try { if (canRefill) return Number(Retranscribe.secsOf(g)) || 60; } catch (e) {} return Number(g.gapSecs) || 60; };
   const gapsLeft = s.segments.filter(g => g.gap && !g.fixTried);
   const gapTotal = gapsLeft.reduce((n, g) => n + gapSecs(g), 0);
+  const gapWhy = gapsLeft.some(g => /连接断开/.test(g.zh || '')) ? '断网或连接断开' : '断网';
   const gapSpan = gapTotal >= 90 ? Math.round(gapTotal / 60) + ' 分钟' : Math.round(gapTotal) + ' 秒';
+  // 录音本身的缺口：上课时收不到声音（通话、静音）的，和没能存进本机的。老录音没有这两个字段
+  const span = n => n < 90 ? Math.round(n) + ' 秒' : Math.round(n / 60) + ' 分钟';
+  const lostRows = [
+    ...(Array.isArray(s.micLost) ? s.micLost : []).map(m => [Number(m.t) || 0, `这里有约 ${span(Number(m.secs) || 0)}没收到声音（可能在通话或被静音），没有录到`]),
+    ...(s.hasAudio && Array.isArray(s.audioHoles) ? s.audioHoles : []).filter(h => Number.isFinite(h.t)).sort((a, b) => a.t - b.t)
+      .reduce((out, h) => { const p = out[out.length - 1]; if (p && Math.abs(p.t + p.secs - h.t) <= 2) p.secs += h.secs; else out.push({ t: h.t, secs: h.secs }); return out; }, [])
+      .map(h => [h.t, `从 ${fmtTime(h.t)} 起约 ${span(h.secs)}的录音没能存进本机，回听时是静音`]),
+  ].sort((a, b) => a[0] - b[0]);
+  const lostHTML = upTo => { let out = ''; while (lostRows.length && lostRows[0][0] <= upTo) out += `<div class="cap-lost">${esc(lostRows.shift()[1])}</div>`; return out; };
+  const speed = typeof LivePerf !== 'undefined' ? LivePerf.rows(s.perf) : [];
   // 三个标签：速览 / 转写 / 标记。三块都画在页面上，切换只是藏起来（打印时三块都印，见 styles.css）
   const TABS = [['brief', '速览'], ['text', '转写'], ['marks', '标记']];
   const markN = s.highlights.length + (s.confused || []).length;
@@ -3890,14 +3903,18 @@ async function renderSession(id) {
     </div>
     <div id="s-learn-log" class="noprint"></div>
     ${!gapsLeft.length ? '' : s.hasAudio && !audioHere
-      ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
+      ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
       : s.hasAudio
-      ? (canRefill ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。录音还在本机，可以让 AI 重新听一遍补上。</div><button class="btn small primary" id="s-gapall">${gapsLeft.length > 1 ? '全部补上' : '补上这段'}</button></div>` : '')
-      : `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节没保存录音，补不了；想以后能补，去<a href="#settings~ai">设置</a>打开「同时保存录音」。</div></div>`}
+      ? (canRefill ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。录音还在本机，可以让 AI 重新听一遍补上。</div><button class="btn small primary" id="s-gapall">${gapsLeft.length > 1 ? '全部补上' : '补上这段'}</button></div>` : '')
+      : `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为${gapWhy}没转写（共约 ${gapSpan}）。这节没保存录音，补不了；想以后能补，去<a href="#settings~ai">设置</a>打开「同时保存录音」。</div></div>`}
     <div class="card seg-list"><div class="captions" id="s-caps" style="max-height:none">${s.segments.map((g, i) => {
       const gap = i > 0 && g.t - s.segments[i - 1].t > 25;
-      return `${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}${g.gap ? ' gap' : ''}" data-i="${i}">${capHTML(g)}</div>`;
-    }).join('') || '<div class="empty" style="margin:16px">这段录音没有识别到内容</div>'}</div></div>
+      return `${lostHTML(g.t)}${gap ? '<div class="para-gap"></div>' : ''}<div class="cap seek${g.important ? ' important' : ''}${g.starred ? ' starred' : ''}${g.confused ? ' confused' : ''}${g.gap ? ' gap' : ''}" data-i="${i}">${capHTML(g)}</div>`;
+    }).join('') || '<div class="empty" style="margin:16px">这段录音没有识别到内容</div>'}${lostHTML(Infinity)}</div></div>
+    ${speed.length ? `<details class="card pad rec-tips s-speed noprint" id="s-speed"><summary>这节课的速度</summary>
+      <div class="hint">三个数是中位 / 九成 / 最慢。只有数字，没有课上说的内容。</div>
+      <dl>${speed.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+      <button class="btn small" id="s-speed-copy">复制</button></details>` : ''}
     </section>
     ${s.hasAudio ? `<div class="player noprint" id="player" hidden>
       <button class="btn small ghost" id="p-back" aria-label="后退 5 秒">↺ 5</button>
@@ -4171,6 +4188,7 @@ async function renderSession(id) {
     };
   });
   $('#s-copy').onclick = async () => { try { await navigator.clipboard.writeText(sessionTranscript(s)); toast('已复制'); } catch (e) { toast('复制失败'); } };
+  const sp = $('#s-speed-copy'); if (sp) sp.onclick = async () => { try { await navigator.clipboard.writeText(LivePerf.text(s.perf)); toast('已复制'); } catch (e) { toast('复制失败'); } };
   const au = $('#s-audio'); if (au) au.onclick = async () => { const w = await sessionWav(s.id); if (!w) { toast('没有保存录音'); return; } download(w, s.title.replace(/[\\/:*?"<>|]/g, '_') + '.wav'); };
   /* ----- 补中文翻译：只录英文的课、上课时翻译失败的句子（真正干活的是上面的 SessionTr） ----- */
   const fx = $('#s-fix');
