@@ -237,6 +237,10 @@ const Settings = (() => {
     deepseekKey: '',
     deepseekModel: 'deepseek-flash',
     deepseekThinking: true,
+    textProvider: 'deepseek',   // 文字 AI 用哪家：deepseek | claude。选了 claude 但没填 key 时照旧用 DeepSeek（见 ai.js 的 textAI）
+    claudeKey: '',
+    claudeMain: '', claudeFast: '', claudeDeep: '',   // 三档模型；空着 = 用默认的（prompts-claude.js 的 MODELS），以后换默认不用搬数据
+    claudeBudget: 100, claudeBudgetOff: false,        // 花费上限（美元，这台设备的累计数），到了就不再发新请求
     geminiFastModel: 'gemini-3.1-flash-lite',
     geminiSmartModel: 'gemini-3.8-flash',
     liveModel: 'gemini-3.5-transcribe-live',
@@ -296,8 +300,10 @@ const Settings = (() => {
   // 其他标签页更改课堂费用限制时，当前页不能继续拿缓存里的旧值调用付费服务。
   if (typeof window !== 'undefined') window.addEventListener('storage', e => {
     if (e.key !== KEY || !cache || !e.newValue) return;
-    let next;
-    try { next = JSON.parse(e.newValue)?.blockClassDeepSeek; } catch { return; }
+    let all, next;
+    try { all = JSON.parse(e.newValue); next = all?.blockClassDeepSeek; } catch { return; }
+    // 在另一个标签页换了文字 AI 或模型、删了 Claude key、调低了花费上限：这一页也要马上照做（不跟的话，这一页下次存设置会把旧的写回去）
+    for (const k of ['textProvider', 'claudeKey', 'claudeMain', 'claudeFast', 'claudeDeep', 'claudeBudget', 'claudeBudgetOff']) if (all && k in all) cache[k] = all[k];
     if (typeof next !== 'boolean' || next === cache.blockClassDeepSeek) return;
     cache.blockClassDeepSeek = next;
     window.dispatchEvent(new Event('class-policy-change'));

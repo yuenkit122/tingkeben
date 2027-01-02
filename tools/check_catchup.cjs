@@ -19,7 +19,7 @@ function makeEnv(over = {}) {
   const env = {
     now: 1000000, timers: [], seq: 0,
     settings: Object.assign({ deepseekKey: 'test-key-not-real', liveCatchup: true }, over.settings),
-    online: true, calls: [], patches: [], store: new Map(),
+    online: true, calls: [], asked: [], patches: [], store: new Map(),
     host: null, caps: { _live: { follow: true }, scrollTop: 0, scrollHeight: 500 },
   };
   env.makeHost = () => {
@@ -54,6 +54,9 @@ function makeEnv(over = {}) {
     navigator: { get onLine() { return env.online; } },
     document: { hidden: false, getElementById: id => (id === 'l-catchup' ? env.host : id === 'captions' ? env.caps : null) },
     AI: {
+      // 分流：真的在 ai.js（textAI / write）。这里记下给 Claude 的那份材料，请求照样走下面的假 deepseekStream
+      textAI: (s = env.settings) => (s.textProvider === 'claude' && s.claudeKey ? { id: 'claude', label: 'Claude', ready: true, need: '' } : { id: 'deepseek', label: 'DeepSeek', ready: !!String(s.deepseekKey || '').trim(), need: String(s.deepseekKey || '').trim() ? '' : s.claudeKey ? '先去设置里把「文字 AI 用哪家」换成 Claude' : '先去设置里填 DeepSeek key' }),
+      write(id, params, ds) { env.asked.push({ id, params: typeof params === 'function' ? params() : params }); return this.deepseekStream(ds); },
       deepseekStream: opts => {
         env.calls.push(opts);
         return new Promise((resolve, reject) => {
@@ -111,6 +114,8 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   assert.equal(CatchUp.usable({}, true), 'nokey');
   assert.equal(CatchUp.usable({ deepseekKey: 'k' }, false), 'offline');
   assert.equal(CatchUp.usable(null, true), 'off');
+  assert.equal(CatchUp.usable({ claudeKey: 'k', textProvider: 'claude' }, true), 'ok', '只有 Claude key 也行');
+  assert.equal(CatchUp.usable({ claudeKey: 'k' }, true), 'nokey', '填了 Claude key 但没换过去：不自动用');
   // 「课堂翻译不用 DeepSeek」和这个功能无关
   assert.equal(CatchUp.usable({ deepseekKey: 'k', blockClassDeepSeek: true }, true), 'ok');
 
@@ -194,6 +199,10 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   assert.ok(CatchUp.why({ status: 401 }).includes('key')); assert.ok(CatchUp.why({ status: 402 }).includes('余额'));
   assert.ok(CatchUp.why({ status: 429 }).includes('太忙')); assert.ok(CatchUp.why({ net: true }).includes('连不上'));
   for (const e of [{ status: 401 }, { status: 403 }, { status: 402 }, { status: 429 }, { net: true }, new Error('Load failed'), null]) assert.ok(/[\u4e00-\u9fff]/.test(CatchUp.why(e)) && !/Load failed/.test(CatchUp.why(e)));
+  // 用 Claude 时说的是 Claude，到自己设的上限要说得出来
+  const cl = o => CatchUp.why({ provider: 'claude', ...o });
+  for (const o of [{ status: 401 }, { status: 402 }, { status: 403 }, { status: 429 }, { status: 529 }, { net: true }, { capped: true, status: 0 }]) assert.ok(cl(o).includes('Claude') && !/DeepSeek (不认|账户|这会儿)/.test(cl(o)), cl(o));
+  assert.match(cl({ capped: true }), /上限/); assert.match(cl({ status: 529 }), /太忙/);
   console.log('OK 取最近 90 秒的句子、术语、提示词、收拾回答、要不要新发请求、报错说人话');
 
   /* ====================================================================
@@ -328,6 +337,27 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   assert.equal(env.host.parts['.cu-msg'].textContent, '网络太慢，只写到这里。已经记下位置，下课后可以在回看页用中文重讲。');
   assert.ok(sess.record.confused.every(c => !c.catchup), '没写完的不存');
   console.log('OK 15 秒没结果停下并退回，出字后最多写到 30 秒，没写完的不存');
+
+  // ---- Claude「快的」那一档换成了会先想再写的模型：说了在想，就多等到 30 秒，话也不能怪网络 ----
+  env = makeEnv(); sess = makeSess(); env.CatchUp.mount(sess); tap(env, sess); call = env.calls[0];
+  assert.ok(env.host._html.includes('正在看老师刚才'));
+  await env.advance(3000); call.onThinking(''); call.onThinking('');
+  assert.ok(env.host._html.includes('AI 正在想') && !env.host._html.includes('正在看老师刚才'), env.host._html);
+  await env.advance(26000); assert.equal(env.host.className, 'catchup cu-wait', '在想：过了 15 秒不掐断'); assert.equal(call.signal.aborted, false);
+  await env.advance(1000);
+  assert.equal(call.signal.aborted, true); assert.equal(env.host.className, 'catchup cu-fallback');
+  assert.equal(env.host.parts['.cu-msg'].textContent, 'AI 想了 30 秒还没写出来。想快一点，下课后去「设置」把 Claude「快的」那一档换回 Haiku 5.5。已经记下位置，下课后可以在回看页用中文重讲。');
+  call.onThinking(''); assert.equal(env.timers.length, 0, '停了以后再来的动静不算');
+  // 想完写得出来：照常写完、存下来
+  sess.sec = 140; sess.segments.push({ id: 'q', t: 138, en: 'Another new sentence.' }); tap(env, sess); call = env.calls[1];
+  call.onThinking(''); await env.advance(20000); call.onText('在讲：想好了'); assert.equal(env.host.className, 'catchup cu-write');
+  call.resolve('在讲：想好了再写'); await tick();
+  assert.equal(env.host.className, 'catchup cu-done'); assert.equal(sess.record.confused[1].catchup, '在讲：想好了再写');
+  // 想完写了一半到点：不说网络慢
+  sess.sec = 200; sess.segments.push({ id: 'r', t: 198, en: 'Yet another sentence.' }); tap(env, sess); call = env.calls[2];
+  call.onThinking(''); await env.advance(28000); call.onText('在讲：半截'); await env.advance(2001);
+  assert.equal(env.host.parts['.cu-msg'].textContent, '时间到了，只写到这里。已经记下位置，下课后可以在回看页用中文重讲。');
+  console.log('OK 会先想再写的模型：说「正在想」、多等到 30 秒，超时不怪网络');
 
   // ---- 接口报错 / 中途断了 / 返回空的 ----
   for (const [err, want] of [[{ status: 401 }, 'DeepSeek 不认现在这个 key'], [{ status: 402 }, '余额不足'], [Object.assign(new Error('Load failed'), { net: true }), '连不上 DeepSeek'], [new TypeError('boom'), '这次没能写出中文要点。']]) {

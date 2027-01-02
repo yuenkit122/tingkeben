@@ -351,12 +351,17 @@ const ExportPack = (() => {
     const src = m.files.reduce((n, f) => n + (f.text || '').length, 0) + m.notes.reduce((n, x) => n + (x.markdown || '').length, 0);
     // 材料特别多时先提醒一句：可能超过 AI 一次能读的量（真超了会报错），也更贵、更慢
     try { const all = handoutPrompt(m, opts).length; if (all > 400000) toast(`这次选的材料很多（约 ${Math.round(all / 10000)} 万字），会比较慢、比较贵；如果失败，少选几份分开做。`, 8000); } catch (e) {}
-    job.phase('正在连接 DeepSeek', 0, .04, { expectSec: 3 });
+    job.phase('正在连接 ' + AI.textAI().label, 0, .04, { expectSec: 3 });
     let phase = 0;
     (async () => {
       let text = '', err = null;
       try {
-        text = await AI.deepseekStream({
+        text = await AI.write('handout', () => ({
+          courseName: m.course.name, title: opts.title, lang: opts.lang, extra: opts.extra,
+          files: m.files.map(f => ({ name: f.name, text: f.text })),
+          sessions: m.sessions.map(x => ({ title: x.title, text: transcriptOf(x), marks: marksOf(x), confused: confusedOf(x) })),
+          notes: m.notes.map(n => ({ title: n.title, text: noteBody(n) })),
+        }), {
           system: SYSTEM(opts.lang), user: handoutPrompt(m, opts), signal: ctl.signal, purpose: 'notes',
           onThinking: t => { if (!phase) { phase = 1; job.phase('正在对照课件、录音和笔记', .04, .3, { expectLen: 5000 }); } run.think = t; job.len(t.length).sub(`已思考 ${t.length} 字`); },
           onText: t => { if (phase < 2) { phase = 2; job.phase('正在写讲义', .3, .98, { expectLen: Math.max(5000, Math.min(16000, src * .7)) }); } run.text = t; job.len(t.length).sub(`已写 ${t.length} 字`); run.repaint && run.repaint(); },
@@ -423,7 +428,7 @@ const ExportPack = (() => {
       const pdf = $('#xp-pdf', box); if (pdf) pdf.onclick = () => printMd(r);
       const op = $('#xp-open', box); if (op) op.onclick = () => close();
       const sv = $('#xp-save', box); if (sv) sv.onclick = async () => {
-        const n = { id: DB.uid('n_'), courseId: r.courseId, createdAt: Date.now(), title: r.title, markdown: r.markdown, status: 'done', sourceFileIds: [], aiFiles: [], model: (p => p.label + ' ' + p.model)(AI.notesProvider()), handout: true };
+        const n = { id: DB.uid('n_'), courseId: r.courseId, createdAt: Date.now(), title: r.title, markdown: r.markdown, status: 'done', sourceFileIds: [], aiFiles: [], model: (p => p.label + ' ' + p.name)(AI.writer()), handout: true };
         await DB.put('notes', n); r.savedId = n.id;
         toast('已存进这门课的笔记'); showResult();
       };
@@ -509,7 +514,7 @@ const ExportPack = (() => {
       const titleEl = $('#xp-title', box); let titleEdited = false;
       titleEl.oninput = () => { titleEdited = true; };
       const paint = () => {
-        const k = kind(), p = AI.notesProvider();
+        const k = kind(), p = AI.writer();
         $$('.xp-ai', box).forEach(el => { el.hidden = k !== 'handout'; });
         $('#xp-nf', box).textContent = files.length ? `已选 ${selF.size} / ${files.length}` : '';
         $('#xp-nn', box).textContent = notes.length ? `已选 ${selN.size} / ${notes.length}` + (k === 'handout' ? '' : '') : '';
@@ -520,7 +525,7 @@ const ExportPack = (() => {
           + sessions.filter(s => selS.has(s.id)).reduce((n, s) => n + s.segments.reduce((a, g) => a + (g.en || '').length + (g.zh || '').length, 0), 0)
           + notes.filter(n => selN.has(n.id)).reduce((a, n) => a + (n.markdown || '').length + (n.extraNotes || '').length, 0);
         $('#xp-go', box).innerHTML = k === 'handout' ? `${ICON.spark}生成学习讲义` : k === 'merge' ? '合成笔记合集' : '打包给 AI';
-        $('#xp-est', box).textContent = k === 'handout' ? `用 ${p.label}（${p.model}）整合 · 材料约 ${Math.round(chars / 3.2 / 1000) + 2}k tokens · 写好后可以存 Word / Markdown / PDF`
+        $('#xp-est', box).textContent = k === 'handout' ? `用 ${p.label}（${p.name}）整合 · 材料约 ${Math.round(chars / 3.2 / 1000) + 2}k tokens · 写好后可以存 Word / Markdown / PDF`
           : k === 'merge' ? '只用上面勾选的笔记，课件和录音不会放进去 · 不花钱'
             : `原样打包，不改写不删减，约 ${Math.round(chars / 1000)}k 字 · 不花钱。AI 读 Markdown 最准、最省额度，所以默认存成 .md`;
       };
@@ -545,7 +550,7 @@ const ExportPack = (() => {
         const lang = ($('input[name=xp-lang]:checked', box) || {}).value || 'zh', extra = $('#xp-extra', box).value.trim();
         if (k === 'merge' && !selN.size) { toast('笔记合集至少要勾一份笔记'); return; }
         if (!selF.size && !selN.size && !selS.size) { toast('至少勾一份课件、笔记或录音'); return; }
-        if (k === 'handout' && !Settings.load().deepseekKey) { toast('生成讲义要用 DeepSeek：先去设置里填 key', 5000); return; }
+        if (k === 'handout' && !AI.textAI().ready) { toast('还不能生成讲义：' + AI.textAI().need, 5000); return; }
         Pref.set({ kind: k, lang });
         const m = await gather(course, { fileIds: [...selF], noteIds: [...selN], sessionIds: k === 'merge' ? [] : [...selS] });
         if (k === 'merge') { m.files = []; last = { kind: k, title, markdown: buildMerge(m, title), meta: [course.name, `笔记 ${m.notes.length} 份`, today()].join('　·　'), courseId: course.id }; showResult(); return; }

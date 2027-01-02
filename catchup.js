@@ -1,17 +1,17 @@
 /* 课上没跟上（2.9.0）
-   上课时点「没听懂」：位置照旧先记下（live.js 的 confused()，不靠网络）。然后在旁边问一次 DeepSeek：
+   上课时点「没听懂」：位置照旧先记下（live.js 的 confused()，不靠网络）。然后在旁边问一次文字 AI（DeepSeek 或 Claude，看设置）：
    把老师最近一分半钟说的话用三四行中文讲一遍，出在字幕下面的小卡片里，同时存到这一次「没听懂」的记录上
    （catchup 字段，可有可无；下课后回看页的「没听懂的地方」里直接看得到）。
 
    这是旁路：它慢、失败、超时都只影响这张卡片。不碰录音、转写、翻译和保存的时序，也不往每句话都会走的路径里加东西。
-   没填 DeepSeek key、设置里关掉了、断着网：什么都不做，点「没听懂」和以前完全一样。 */
+   没填 key、设置里关掉了、断着网：什么都不做，点「没听懂」和以前完全一样。 */
 const CatchUp = (() => {
   const WINDOW_SEC = 90;     // 往回看多久
   const MAX_CHARS = 2400;    // 给 AI 的原话最多这么多字（放不下时留最后面的）
   const MAX_DRAFT = 400;     // 还没识别完的那半句最多带这么多字
   const MAX_OUT = 320;       // 卡片里最多留这么多字
   const MAX_LINES = 6;
-  // firstMs：这么久一个字都没回来就不等了；totalMs：已经在出字，最多再写到这时候；minGapMs：两次请求至少隔这么久（连点不重复花钱）
+  // firstMs：这么久一个字都没回来就不等了；totalMs：已经在出字（或者 AI 说了它在想），最多等到这时候；minGapMs：两次请求至少隔这么久（连点不重复花钱）
   const cfg = { firstMs: 15000, totalMs: 30000, minGapMs: 10000, maxTokens: 400 };
   const LATER = '已经记下位置，下课后可以在回看页用中文重讲。';
   const GAP_NOTE = '（这里有一段因为断网没有转写出来）';
@@ -22,11 +22,11 @@ const CatchUp = (() => {
 
   /* ---------- 不碰界面的小函数（tools/check_catchup.cjs 测的就是这几个） ---------- */
 
-  /* 这次能不能用：'ok' 能；'off' 设置里关了；'nokey' 没填 DeepSeek key；'offline' 断着网。
+  /* 这次能不能用：'ok' 能；'off' 设置里关了；'nokey' 现在选的那家没填 key；'offline' 断着网。
      不是 'ok' 的时候什么都不做，点「没听懂」和以前一样 */
   function usable(s, online) {
     if (!s || s.liveCatchup === false) return 'off';
-    if (!flat(s.deepseekKey)) return 'nokey';
+    if (!AI.textAI(s).ready) return 'nokey';
     if (online === false) return 'offline';
     return 'ok';
   }
@@ -130,11 +130,14 @@ const CatchUp = (() => {
 
   /* 报错说人话（卡片地方小，只说一句原因；后面统一接「已经记下位置…」） */
   function why(e) {
-    const st = e && e.status;
-    if (st === 401 || st === 403) return 'DeepSeek 不认现在这个 key，下课后去「设置」检查一下。';
-    if (st === 402) return 'DeepSeek 账户余额不足，充值以后才能用。';
-    if (st === 429) return 'DeepSeek 这会儿太忙，过一会儿再点。';
-    if (e && e.net) return '现在连不上 DeepSeek（网络不稳）。';
+    const st = e && e.status, ai = e && e.provider === 'claude' ? 'Claude' : 'DeepSeek';
+    if (e && e.capped) return 'Claude 快到、或者已经到你设的花费上限了，下课后去「设置」调高，或者换回 DeepSeek。';
+    if (st === 403 && ai === 'Claude') return '现在的网络或账号用不了 Claude，下课后去「设置」看看，或者换回 DeepSeek。';
+    if (st === 401 || st === 403) return ai + ' 不认现在这个 key，下课后去「设置」检查一下。';
+    if (st === 402) return ai + ' 账户余额不足，充值以后才能用。';
+    if (st === 429 || st === 529) return ai + ' 这会儿太忙，过一会儿再点。';
+    if (e && e.net) return '现在连不上 ' + ai + '（网络不稳）。';
+    if (e && e.refusal) return 'Claude 没有回答这一段。';
     return '这次没能写出中文要点。';
   }
 
@@ -182,7 +185,7 @@ const CatchUp = (() => {
       refit();
       return;
     }
-    const sig = c.status + '|' + c.t + '|' + c.startedAt + '|' + when;
+    const sig = c.status + (c.thinking ? '+' : '') + '|' + c.t + '|' + c.startedAt + '|' + when;
     if (box._sig !== sig) {
       box._sig = sig;
       box.className = 'catchup cu-' + c.status;
@@ -191,7 +194,7 @@ const CatchUp = (() => {
       const foot = c.status === 'done' ? 'AI 按刚才的转写写的，可能有错。已经存好，下课后在回看页「没听懂的地方」还能看到。'
         : c.status === 'write' ? 'AI 按刚才的转写写的，可能有错。' : '';
       box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">❓ ${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
-        + `<div class="cu-body">${c.status === 'wait' ? '<div class="cu-wait"><span class="spin"></span><span>正在看老师刚才这一两分钟讲了什么…</span></div>' : ''}<div class="cu-text"></div><div class="cu-msg"></div>${foot ? `<div class="cu-foot">${foot}</div>` : ''}</div>`;
+        + `<div class="cu-body">${c.status === 'wait' ? '<div class="cu-wait"><span class="spin"></span><span>' + (c.thinking ? 'AI 正在想，想好了再写，会慢一些…' : '正在看老师刚才这一两分钟讲了什么…') + '</span></div>' : ''}<div class="cu-text"></div><div class="cu-msg"></div>${foot ? `<div class="cu-foot">${foot}</div>` : ''}</div>`;
       try { const body = box.querySelector('.cu-body'); if (body) body.onscroll = () => moreBelow(box); } catch (e) {}
     }
     // AI 写的字只用 textContent 放进去，不当成网页代码
@@ -264,23 +267,27 @@ const CatchUp = (() => {
       over = true;
       try { ctl && ctl.abort(); } catch (e) {}
       c.status = 'fallback';
-      c.msg = (c.text ? '网络太慢，只写到这里。' : `等了 ${Math.round(cfg.firstMs / 1000)} 秒还没有结果（网络可能有点慢）。`) + LATER;
+      c.msg = (c.thinking ? (c.text ? '时间到了，只写到这里。' : `AI 想了 ${Math.round(cfg.totalMs / 1000)} 秒还没写出来。想快一点，下课后去「设置」把 Claude「快的」那一档换回 Haiku 5.5。`)
+        : c.text ? '网络太慢，只写到这里。' : `等了 ${Math.round(cfg.firstMs / 1000)} 秒还没有结果（网络可能有点慢）。`) + LATER;
       paint();
     };
     timer = setTimeout(giveUp, cfg.firstMs);
-    const { system, user } = prompt({ courseName: sess.course && sess.course.name, lines: pick.lines, draft: pick.draft, at: c.t, glossary: sess.glossary });
+    const toTotal = () => { clearTimeout(timer); timer = setTimeout(giveUp, Math.max(1000, cfg.totalMs - (Date.now() - c.startedAt))); };
+    const mat = { courseName: sess.course && sess.course.name, lines: pick.lines, draft: pick.draft, at: c.t, glossary: sess.glossary };
+    const { system, user } = prompt(mat);
     let job;
-    try { job = Promise.resolve(AI.deepseekStream({
+    try { job = Promise.resolve(AI.write('catchup', mat, {
       system, user, thinking: false, maxTokens: cfg.maxTokens, purpose: 'catchup', signal: ctl ? ctl.signal : undefined,
       onFinish: r => { cut = r === 'length'; },
+      // 「快的」那一档换成了会先想再写的模型：连接有动静、只是还没出字，不能算网络慢，多等到 totalMs（默认的 Haiku 5.5 不想，走不到这里）
+      onThinking: () => { if (over || c.thinking || c.status !== 'wait') return; c.thinking = true; toTotal(); paint(); },
       onText: t => {
         if (over) return;
         const shown = tidy(t);
         if (!shown) return;
         if (c.status === 'wait') {
           c.status = 'write';
-          clearTimeout(timer);
-          timer = setTimeout(giveUp, Math.max(1000, cfg.totalMs - (Date.now() - c.startedAt)));
+          toTotal();
         }
         c.text = shown;
         paintSoon();

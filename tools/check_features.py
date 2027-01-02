@@ -17,7 +17,7 @@ from threading import Thread
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-AI_HOSTS = ('api.deepseek.com', 'googleapis.com', 'api.groq.com', 'api.cerebras.ai', 'api.mistral.ai')
+AI_HOSTS = ('api.deepseek.com', 'api.anthropic.com', 'googleapis.com', 'api.groq.com', 'api.cerebras.ai', 'api.mistral.ai')
 
 
 class Fake:

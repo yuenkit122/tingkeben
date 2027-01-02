@@ -1574,7 +1574,7 @@ const Study = (() => {
     return { made, failed };
   }
   async function generate(note, el, after, parts = ['points', 'quiz']) {
-    if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+    if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
     if (!note.markdown && !(note.sourceFileIds || []).length) { toast('这份笔记还是空的，先生成笔记或选课件'); return; }
     if (State.studyGens.has(note.id)) { toast('正在出了，好了会自动显示'); return; }
     State.studyGens.add(note.id);
@@ -1683,7 +1683,7 @@ const Study = (() => {
   async function background(noteId, parts = ['points', 'quiz']) {
     const names = parts.map(k => PART_NAME[k]).join('、');
     if (State.studyGens.has(noteId)) { toast('已经在出了，好了会自动显示'); return; }
-    if (!Settings.load().deepseekKey) { toast(`${names}没出：先去设置里填 DeepSeek key`, 6000); return; }
+    if (!AI.textAI().ready) { toast(`${names}没出：${AI.textAI().need}`, 6000); return; }
     State.studyGens.add(noteId); refreshTabs(noteId);
     let job = null;
     try {
@@ -1784,7 +1784,7 @@ async function docTab(note, course, el) {
 
   const ai = $('#dp-ai', el);
   ai.onclick = async () => {
-    if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+    if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
     ai.disabled = true; ai.textContent = '正在提取…';
     const job = Jobs.start('kp:' + f.id, '提取每页要点：' + f.name);
     try {
@@ -1800,7 +1800,7 @@ async function docTab(note, course, el) {
   };
 
   // 第一次进来还没提取过：直接开始（省一次点击）
-  if (!kp.size && Settings.load().deepseekKey) setTimeout(() => { if (ai.isConnected) ai.click(); }, 400);
+  if (!kp.size && AI.textAI().ready) setTimeout(() => { if (ai.isConnected) ai.click(); }, 400);
 }
 
 /* ======================================================================
@@ -2708,7 +2708,8 @@ const Chat = (() => {
     };
   }
 
-  /* 返回 { text, used }：used 是「这次真的读了哪些东西」，原样显示在回答下面。
+  /* 返回 { text, used, base, fresh }：text 是拼好的整份材料（DeepSeek 用）；base / fresh 是同一份材料拆成「不常变的」和「每次都变的」两半（Claude 用）。
+     used 是「这次真的读了哪些东西」，原样显示在回答下面。
      以前不管读没读到，一律写「读了笔记和课件」，空白笔记、没关联课件时也这么写，看着像引用了其实没有。
      顺序是有讲究的：不常变的（笔记、课件、录音）放前面，常变的（正在看的页、最近几句）放最后，
      这样上课时连着问几个问题，前面一大段能命中 DeepSeek 的缓存，又快又便宜。
@@ -2736,9 +2737,10 @@ const Chat = (() => {
     const bt = session ? briefOf(session) : '';
     if (bt) { parts.push(`## 这节课的速览（AI 整理的提纲，细节以后面的转写为准）\n${bt}`); used.push('这节课的速览'); }
     if (list.length) { const tr = fitTranscripts(list, Math.max(2000, Math.floor(CTX.rec * scale) - bt.length), { briefs: true }); parts.push(tr.text); used.push(tr.label); }
+    const fixed = parts.length;
     if (pageHint) { parts.push(`## 学生正在看的课件页：${pageHint.name} 第${pageHint.page}页\n${pageHint.text || '（这一页没有读到文字）'}`); used.push(`正在看的第 ${pageHint.page} 页`); }
     if (focus) { parts.push(focus.text); used.push(focus.label); }
-    return { text: parts.join('\n\n'), used };
+    return { text: parts.join('\n\n'), used, base: parts.slice(0, fixed).join('\n\n'), fresh: parts.slice(fixed).join('\n\n') };
   }
 
   // 加在系统提示词最后（放在材料后面，不影响前面一大段命中缓存）；上课时不加，回答越短越好
@@ -2789,6 +2791,7 @@ const Chat = (() => {
           <div class="chat-opt" ${getLive && !session ? '' : 'hidden'} title="上课时用：全部录音照样都读，只是让 AI 重点看老师最近这一小段"><span>重点看最近</span><div class="seg" id="chat-win" role="radiogroup" aria-label="让 AI 重点看老师最近多久讲的内容">${CHAT_WINDOWS.map(([v, l]) => `<button data-w="${v}">${l}</button>`).join('')}</div></div>
           <div class="chat-opt"><span>资料</span><div class="seg" id="chat-src" role="radiogroup" aria-label="要不要读材料"><button data-s2="all" title="读这门课的笔记、课件和录音再回答">📚 读资料</button><button data-s2="none" title="什么都不读，直接聊天（更快、不占上下文）">💬 直接聊</button></div></div>
           <div class="chat-opt"><span>模式</span><div class="seg" id="chat-mode" role="radiogroup" aria-label="回答模式"><button data-m="fast" title="不思考，直接简短回答，一两秒出字">⚡ 快速</button><button data-m="deep" title="先认真想再回答，慢一些、更准、更详细">🧠 详细思考</button></div></div>
+          <div class="chat-opt chat-deeper" id="chat-deeper-row" hidden><label><input type="checkbox" id="chat-deeper"><b>深入回答</b></label><span id="chat-deeper-why"></span></div>
         </div>
         <div class="chat-in">
           <textarea id="chat-text" rows="2" placeholder="问任何问题…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -2842,13 +2845,17 @@ const Chat = (() => {
       try { if (typeof SessionJump !== 'undefined' && SessionJump.set) SessionJump.set(ids[0], t); } catch (e) {}
       location.hash = 'session-' + ids[0];
     };
-    const noKey = () => { try { return Settings.load().deepseekKey ? '' : '<br>问 AI 要用 DeepSeek，<a href="#settings~ai">先去设置填 key</a>。'; } catch (e) { return ''; } };
+    const noKey = () => { try { const t = AI.textAI(); return t.ready ? '' : `<br>还不能问 AI：<a href="#settings~ai">${esc(t.need)}</a>。`; } catch (e) { return ''; } };
     const paint = () => {
+      syncDeeper();
+      // 哪条是哪个模型答的：只有 Claude 的回答带着名字（m.by）。这段对话里两家都有时，没带名字的就是 DeepSeek；从头到尾只用 DeepSeek 的对话不标
+      const mixed = store.chat.some(m => m.by);
       const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;   // 你往上翻着看的时候，新出来的字不把你拽回底部
       const sb = $('#chat-send', host); if (sb) { sb.textContent = busy ? '停止' : '发送'; sb.classList.toggle('primary', !busy); }
       const last = store.chat.length - 1, live = inClass();
       log.innerHTML = store.chat.length ? store.chat.map((m, i) => {
-        const hint = m.note ? `<div class="hint">${esc(m.note)}</div>` : '';
+        const by = mixed && m.role === 'assistant' && !m.err ? m.by || 'DeepSeek' : '';
+        const hint = (m.note || by ? `<div class="hint">${esc([m.note, by].filter(Boolean).join(' · '))}</div>` : '') + (m.detail ? `<details class="msg-why"><summary>详情（给开发者看）</summary>${esc(m.detail)}</details>` : '');
         if (m.role !== 'assistant') return `<div class="msg ${m.role}">${esc(m.content)}${hint}</div>`;
         // 小操作：复制；最后一条回答（出错 / 停掉的也算）多一个「重新回答」。追问建议只跟在最后一条回答下面
         const tail = !busy && i === last;
@@ -2865,7 +2872,7 @@ const Chat = (() => {
       if (stick || !busy) log.scrollTop = log.scrollHeight;
     };
     // 正在写的那一条：追问标签（哪怕只冒出半个）先藏住，不让学生看到尖括号
-    const busyHTML = () => { const shown = busy.text ? hideNext(busy.text) : ''; return shown ? md(shown) : busy.think && !busy.text ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : '<span class="spin"></span>'; };
+    const busyHTML = () => { const shown = busy.text ? hideNext(busy.text) : ''; return shown ? md(shown) : busy.think && !busy.text ? `<div class="hint"><span class="spin"></span> 正在思考…（${busy.think.length} 字）</div>` : busy.thinking ? '<div class="hint"><span class="spin"></span> 正在思考…</div>' : '<span class="spin"></span>'; };
     // 聊天记录里的点击统一在这里接（时间、追问、复制、重新回答），整段重画以后不用重新绑
     log.addEventListener('click', e => {
       const el = e.target && e.target.closest ? e.target : null; if (!el) return;
@@ -2909,6 +2916,7 @@ const Chat = (() => {
 
     // 选项：重点看最近多久 + 读不读资料 + 快速/详细思考，记在本机
     const opt = ChatOpt.get();
+    opt.deeper = false;   // 「深入回答」不记住：每次打开聊天框都从关着开始，免得忘了关、一直按贵的算
     // 「重点看最近 N」只在上课（正在录音）时有意义，没在录就回到「不限」
     if (!(getLive && getLive())) opt.win = 0;
     const syncOpts = () => {
@@ -2917,7 +2925,18 @@ const Chat = (() => {
       $$('#chat-src [data-s2]', host).forEach(b => b.classList.toggle('on', b.dataset.s2 === opt.src));
       const winWrap = $('#chat-win', host);
       if (winWrap) winWrap.closest('.chat-opt').style.opacity = opt.src === 'none' ? '.45' : '';
+      syncDeeper();
     };
+    // 「深入回答」只有选了 Claude 才出现。打开时「快速 / 详细思考」不起作用，变淡
+    function syncDeeper() {
+      const on = AI.textAI().id === 'claude', row = $('#chat-deeper-row', host);
+      row.hidden = !on;
+      // 两档的说明：DeepSeek 是真的开关思考；Claude 一直会想，差别在想多细、写多长
+      for (const [m, ds, cl] of [['fast', '不思考，直接简短回答，一两秒出字', '想得少、答得短，出字快一些'], ['deep', '先认真想再回答，慢一些、更准、更详细', '想得更细、写得更长，慢一些，也贵一点']]) $(`#chat-mode [data-m="${m}"]`, host).title = on ? cl : ds;
+      if (on) $('#chat-deeper-why', host).textContent = `用 ${Claude.nameOf(Claude.modelOf('deep'))} 想透了再答，更慢，也更贵`;
+      $('#chat-mode', host).closest('.chat-opt').style.opacity = on && opt.deeper ? '.45' : '';
+    }
+    $('#chat-deeper', host).onchange = e => { opt.deeper = e.target.checked; syncDeeper(); };
     $$('#chat-win [data-w]', host).forEach(b => b.onclick = () => { opt.win = Number(b.dataset.w); ChatOpt.set({ win: opt.win }); syncOpts(); });
     $$('#chat-mode [data-m]', host).forEach(b => b.onclick = () => { opt.mode = b.dataset.m; ChatOpt.set({ mode: opt.mode }); syncOpts(); });
     $$('#chat-src [data-s2]', host).forEach(b => b.onclick = () => { opt.src = b.dataset.s2; ChatOpt.set({ src: opt.src }); syncOpts(); });
@@ -2934,8 +2953,12 @@ const Chat = (() => {
     async function send(text, { recentOnly, label, read, redo } = {}) {
       if (busy || mine) return false;
       if (elsewhere()) { toast('上一个问题还在回答，等它写完再问。'); return false; }
-      if (!Settings.load().deepseekKey) { toast('问 AI 要用 DeepSeek，先去设置里填 key。刚才打的字还在输入框里。', 5000); return false; }
+      if (!AI.textAI().ready) { toast(`还不能问 AI：${AI.textAI().need}。刚才打的字还在输入框里。`, 5000); return false; }
       const wantRead = !!(read || recentOnly || opt.src !== 'none');
+      // 用 Claude 时：deeper = 这次用不用「深入回答」那一档（「老师刚才问了什么」图快，不用）；by = 记在回答上的模型名
+      const claude = AI.textAI().id === 'claude', deeper = claude && opt.deeper && !recentOnly;
+      const by = claude ? 'Claude ' + Claude.nameOf(Claude.modelOf(deeper ? 'deep' : 'main')) : '';
+      const kind = !wantRead ? 'free' : session ? 'session' : recall ? 'course' : 'note';   // Claude 那边四种问法各有一份规则
       // 用库里最新的这份笔记：聊天框打开以后新录的音、新加的课件、改过的正文，手上这份旧的里都没有
       let cur = note;
       if (note) { try { cur = await DB.get('notes', note.id) || note; } catch (e) {} }
@@ -2974,21 +2997,23 @@ const Chat = (() => {
         return { recent, draft, human: secs < 60 ? secs + ' 秒' : Math.round(secs / 60) + ' 分钟', empty: !recent.length && !draft };
       };
       const pg = wantRead && getPage ? await getPage() : null;   // 老师多半在讲你正在看的这一页，带上它回答才对得上
-      /* compose(scale) → { context, noteLine }；scale 是材料上限的倍数，模型嫌太长时用 1/3 再来一次 */
+      /* compose(scale) → { context, base, fresh, noteLine }；scale 是材料上限的倍数，模型嫌太长时用 1/3 再来一次。
+         context 是整份材料（DeepSeek）；base 是其中不常变的、fresh 是每次提问都变的（Claude 分开放：base 一字不变，连着问才读得到缓存） */
       let compose, canShrink = false, cite = null;
       // 翻原话要按「这次的问题」去搜（重新回答、追问都是新的一次）；prev 是上一个问题，这次的问题里没有能搜的词时用
       const asked = store.chat.filter(m => m.role === 'user').map(m => m.q || m.content);
       const prevQ = asked[asked.length - (redo ? 2 : 1)] || '';
       const prevs = (redo ? asked.slice(0, -1) : asked).slice(-3).reverse();   // 前面的几个问题，最近的在前（上一个问题也搜不到时再往回找）
       if (!wantRead) {
-        compose = async () => ({ context: '', noteLine: '直接聊 · 没读资料' });
+        compose = async () => ({ context: '', base: '', fresh: '', noteLine: '直接聊 · 没读资料' });
       } else if (recentOnly) {
         const r = recentOf(opt.win || 60);
         if (r.empty) { toast(live ? `最近 ${r.human}还没有转写内容` : '这份笔记还没有录音转写，没法知道老师刚才说了什么。', 6000); return false; }
-        compose = async () => ({
-          context: `## 老师最近 ${r.human}说的话（语音识别，可能有错字）\n${segText(r.recent)}${r.draft}`
+        const context = `## 老师最近 ${r.human}说的话（语音识别，可能有错字）\n${segText(r.recent)}${r.draft}`
             + (pg && pg.text ? `\n\n## 学生正在看的课件页：${pg.name} 第${pg.page}页\n${pg.text}` : '')
-            + (cur && cur.markdown ? `\n\n## 这节课的笔记（参考）\n${cur.markdown.slice(0, 12000)}` : ''),
+            + (cur && cur.markdown ? `\n\n## 这节课的笔记（参考）\n${cur.markdown.slice(0, 12000)}` : '');
+        compose = async () => ({
+          context, base: '', fresh: context,
           noteLine: `只用了老师最近 ${r.human}讲的（${r.recent.length} 句${live ? '，正在录的这段' : sessions.length > 1 ? '，最近一段录音' : ''}）${pg && pg.text ? ` + 正在看的第 ${pg.page} 页` : ''}${cur && cur.markdown ? ' + 笔记开头' : ''}`,
         });
       } else {
@@ -3001,17 +3026,19 @@ const Chat = (() => {
         compose = async scale => {
           const built = await buildContext({ note: cur, fileIds, sessions, pageHint: pg, focus, scale, session: curS });
           const used = built.used.slice();
-          let context = built.text;
+          let context = built.text, { base, fresh } = built;
           if (getExtra) {
             const ex = await getExtra({ question: quote && !redo ? quote + '\n' + text : text, prev: prevQ, prevs, scale }), exObj = ex && typeof ex === 'object' ? ex : null;
             // tail（按这次的问题搜到的原话）每次都不一样，排在最后：前面不变的大段材料才能命中 DeepSeek 的缓存
-            context = [context, exObj ? exObj.text : ex, exObj && exObj.tail].filter(Boolean).join('\n\n'); used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
+            context = [context, exObj ? exObj.text : ex, exObj && exObj.tail].filter(Boolean).join('\n\n');
+            base = [base, exObj ? exObj.text : ex].filter(Boolean).join('\n\n'); fresh = [fresh, exObj && exObj.tail].filter(Boolean).join('\n\n');
+            used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
             cite = (exObj && exObj.cite) || null;
           }
-          return { context, noteLine: used.length ? '读了：' + used.join('、') : session ? '没有可读的资料（这段录音还没有转写内容），按常识答的' : '没有可读的资料（笔记是空的，也没关联课件和录音），按常识答的' };
+          return { context, base, fresh, noteLine: used.length ? '读了：' + used.join('、') : session ? '没有可读的资料（这段录音还没有转写内容），按常识答的' : '没有可读的资料（笔记是空的，也没关联课件和录音），按常识答的' };
         };
       }
-      let { context, noteLine } = await compose(1);
+      let { context, base, fresh, noteLine } = await compose(1);
       if (busy || elsewhere()) return false;   // 准备材料的这一小会儿里，另一个问题已经发出去了（连点了两下）
       let q, old = null;
       if (redo) {
@@ -3039,16 +3066,16 @@ const Chat = (() => {
       const alive = () => { clearTimeout(stallTm); stallTm = setTimeout(() => { stalled = true; try { b0.ctl.abort(); } catch (e) {} }, STALL_MS); };
       taken();   // 问题已经进了聊天记录：现在才清输入框（前面任何一步走不下去，打的字都还在）
       paint();
-      // 上文：最近 8 条。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
+      // 上文：DeepSeek 带最近 8 条；Claude 全交过去，由 prompts-claude.js 的 recentTurns 成批地砍（每问一次就往后滑一格的话，缓存永远读不到）。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
       // 旧回答里的（录音3 12:30）：编号换成这次材料里的编号（中间新录过课、删过录音，编号会变）；对不上任何录音的编号换成不带编号的说法
-      const past = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8);
+      const past = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(claude ? 0 : -8);
       let nowOf = {}, history = [];
       const said = m => { const t = peelNext(m.content).text; try { return cite ? Recall.relabel(t, m.cites || {}, nowOf) : t; } catch (e) { return t; } };
       // 每次备好材料（compose）之后都要做一遍：材料太长、缩减后重问时 compose 会换一份新的 cite，只做一次的话重问那次就漏了
       const withPast = () => {
         nowOf = {};
         if (cite && cite.labels) for (const n of Object.keys(cite.labels)) nowOf[String(cite.labels[n])] = Number(n);
-        history = past.map(m => ({ role: m.role, content: m.role === 'assistant' ? said(m) : m.content }));
+        history = past.map(m => ({ role: m.role, content: m.role === 'assistant' ? said(m) : (claude && m.q) || m.content }));
         // 上文里以前的回答带着的出处（当时核对过的）AI 也看得到：它在这次回答里复述时，同样算「材料里给过的」，照样变成能点的按钮
         if (cite && cite.given) { try { cite.given = Recall.givenWith(cite.given, past, nowOf); } catch (e) {} }
       };
@@ -3064,12 +3091,14 @@ const Chat = (() => {
         } catch (e) {}
         return m;
       };
-      const ask = () => { alive(); return AI.deepseekStream({
+      const ask = () => { alive(); return AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({
+        kind, courseName: course && course.name, context: base, tail: fresh, history, q, mode: opt.mode, cite: !!cite, wantNext,
+      }), {
         onAlive: alive,
         system: AI.chatSystem({ courseName: course && course.name, context, free: !wantRead }) + (opt.mode === 'deep' ? '\n\n【详细思考模式】把道理讲透：先给结论，再分步骤解释，必要时举例、指出容易混淆的地方。' : '\n\n【快速模式】回答要短：先一句话给结论，最多再补 3 个要点，不要铺垫。') + (session && wantRead ? CITE_TIME : '') + (cite ? Recall.RULE : '') + (wantNext ? NEXT_ASK : ''),
         messages: [...history, { role: 'user', content: q }],
         thinking: opt.mode === 'deep', maxTokens: opt.mode === 'deep' ? 8000 : 1500, signal: busy.ctl.signal, purpose: 'chat',
-        onThinking: opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
+        onThinking: claude ? t => { busy.think = t; busy.thinking = true; paintBusy(); } : opt.mode === 'deep' ? t => { busy.think = t; paintBusy(); } : undefined,
         onText: t => { busy.text = t; paintBusy(); },
       }); };
       try {
@@ -3078,15 +3107,17 @@ const Chat = (() => {
         catch (e) {
           // 模型说材料太长放不下：缩到三分之一再问一次，并在回答下面明说
           if (!(e.tooLong && canShrink) || busy.ctl.signal.aborted) throw e;
-          ({ context, noteLine } = await compose(1 / 3));
+          ({ context, base, fresh, noteLine } = await compose(1 / 3));
           withPast();
+          if (claude) history = history.slice(-4);
           noteLine += '（材料太多，模型一次放不下，已自动缩减）';
           ans = await ask();
         }
         // 追问标签从正文里摘掉，问题另存在 next 里（停掉 / 出错的回答不带）
         const pe = peelNext(ans);
         if (!pe.text) throw new Error('AI 这次没有写出回答，再问一次试试');
-        const am = { role: 'assistant', content: pe.text, t: Date.now(), note: [noteLine, opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') };
+        const am = { role: 'assistant', content: pe.text, t: Date.now(), note: [noteLine, deeper ? '深入回答' : opt.mode === 'deep' ? '详细思考' : '快速'].filter(Boolean).join(' · ') };
+        if (by) am.by = by;
         if (wantNext && pe.next.length) am.next = pe.next;
         add(keepCites(am));
       } catch (e) {
@@ -3095,14 +3126,23 @@ const Chat = (() => {
         if (busy.ctl.signal.aborted) {
           // 点了「停止」、或者太久没动静自己停下的：已经写出来的留着，标一下没写完（写到一半的追问标签不留）
           const part = hideNext(busy.text);
-          if (part) add(keepCites({ role: 'assistant', content: part, t: Date.now(), note: [noteLine, stalled ? '等了很久没有新内容，自动停下了，没写完' : '已停止，没写完'].filter(Boolean).join(' · ') }));
+          if (part) add(keepCites({ role: 'assistant', content: part, t: Date.now(), ...(by && { by }), note: [noteLine, stalled ? '等了很久没有新内容，自动停下了，没写完' : '已停止，没写完'].filter(Boolean).join(' · ') }));
           else if (back) { add(back); if (stalled && !wiped()) toast('重新回答没成功：等了一分半 AI 没有回应。原来的回答还在，过一会儿再点一次「重新回答」。', 8000); }
           else if (stalled) add({ role: 'assistant', content: '（出错了：等了一分半 AI 一直没有回应，已经停下。可能是网络不好，也可能是 AI 服务正忙，过一会儿再问一次）', t: Date.now(), err: true });
           else add({ role: 'assistant', content: '（已停止）', t: Date.now(), err: true });
-        } else if (back) { add(back); if (!wiped()) toast('重新回答没成功：' + e.message + '。原来的回答还在，可以再点一次「重新回答」。', 8000); }
-        else add({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true });
+        } else if (back) { add(back); if (!wiped()) toast('重新回答没成功：' + String(e.message).replace(/。$/, '') + '。原来的回答还在，可以再点一次「重新回答」。', 8000); }
+        else {
+          // Claude 写到一半才出错的：已经写出来的留着，下面写明原因。被安全检查拦下的那条标成出错，不带进后面的上文（带着会接着被拦）
+          // 聊天记录会跟着云同步和备份走：对方回的英文原文里可能有账号编号，这里只留错误类型和请求编号（全文在设置的「最近一次出错」，不存盘）
+          const why = e.provider === 'claude' && e.status ? [e.type, e.request].filter(Boolean).join(' · ') : e.detail;
+          const part = claude && e.partial ? hideNext(e.partial) : '', more = why ? { detail: why } : {};
+          if (part) add(keepCites({ role: 'assistant', content: part, t: Date.now(), by, note: [noteLine, e.message].filter(Boolean).join(' · '), ...more, ...(e.refusal && { err: true }) }));
+          else add({ role: 'assistant', content: '（出错了：' + e.message + '）', t: Date.now(), err: true, ...more });
+        }
       } finally { clearTimeout(stallTm); }
-      if (store.chat.length > 80) store.chat = store.chat.slice(-80);
+      // 最多存 80 条。用 Claude 时一次删 8 条，不是每问一次删 2 条：开头老在变的话，聊天记录那一段就读不到缓存
+      const extra = store.chat.length - 80;
+      if (extra > 0) store.chat = store.chat.slice(claude ? Math.ceil(extra / 8) * 8 : extra);
       busy = null; paint();
       // 先存库，再放开「正在回答」：别的聊天框（抽屉关了又开）要等库里有了这一问一答才去读。
       // 期间被清空过就不存了：清空那边已经把空的聊天记录存进库，这里再存会把这次的问题写回去
@@ -3371,10 +3411,10 @@ const Recap = (() => {
     const hw = await handwriting(note, t => { job.sub(t); onStatus && onStatus(t); });
     if (!hw.trim()) throw new Error('没有识别出手写内容');
     let out = hw;
-    if (Settings.load().deepseekKey) {
+    if (AI.textAI().ready) {
       onStatus && onStatus('正在整理…');
       job.phase('正在整理手写笔记', .55, .97, { expectLen: 1500 });
-      out = await AI.deepseekStream({ onText: t => job.len(t.length), system: '你在帮英语不好的中国留学生整理他自己上课时的手写笔记。保留他写的内容和意思，只把顺序理清、错字改正、补上缺的英文术语。中文解释，术语写成 中文（English）。不要编他没写的东西。输出 Markdown 要点，不要标题。', user: `课程：${course ? course.name : ''}\n笔记：${note.title}\n\n<课件笔记（参考，用来对上术语）>\n${(note.markdown || '').split(HS)[0].slice(0, 20000)}\n</课件笔记>\n\n<手写识别结果>\n${hw}\n</手写识别结果>`, thinking: false, maxTokens: 4000, purpose: 'recap' });
+      out = await AI.write('my_notes', { courseName: course ? course.name : '', title: note.title, markdown: (note.markdown || '').split(HS)[0], hw }, { onText: t => job.len(t.length), system: '你在帮英语不好的中国留学生整理他自己上课时的手写笔记。保留他写的内容和意思，只把顺序理清、错字改正、补上缺的英文术语。中文解释，术语写成 中文（English）。不要编他没写的东西。输出 Markdown 要点，不要标题。', user: `课程：${course ? course.name : ''}\n笔记：${note.title}\n\n<课件笔记（参考，用来对上术语）>\n${(note.markdown || '').split(HS)[0].slice(0, 20000)}\n</课件笔记>\n\n<手写识别结果>\n${hw}\n</手写识别结果>`, thinking: false, maxTokens: 4000, purpose: 'recap' });
     }
     // 识别 + 整理要好几分钟，这期间画板可能又存过、后台可能写了重点/测验、别的设备可能同步来了改动：
     // 先把画板上没存的改动存掉，再拿库里最新的那条，只换掉正文里「手写整理」那一段，别的字段不碰
@@ -3436,7 +3476,7 @@ const DocTr = (() => {
       };
       for (let i = start; i < chunks.length; i++) {
         job.phase(`正在翻译 第 ${i + 1} / ${chunks.length} 段`, i / chunks.length, (i + 1) / chunks.length, { expectLen: chunks[i].length * .8 });
-        const piece = await AI.deepseekStream({ system: AI.DOC_TR_SYSTEM, user: AI.docTranslatePrompt(chunks[i]), thinking: false, maxTokens: 8000, purpose: 'doctr', onText: t => { job.len(t.length); onProgress && onProgress(done + t, i + 1, chunks.length); } });
+        const piece = await AI.write('doc_translate', { text: chunks[i], before: done }, { system: AI.DOC_TR_SYSTEM, user: AI.docTranslatePrompt(chunks[i]), thinking: false, maxTokens: 8000, purpose: 'doctr', onText: t => { job.len(t.length); onProgress && onProgress(done + t, i + 1, chunks.length); } });
         done += piece.trim() + '\n\n';
         await save(false);
       }
@@ -3466,7 +3506,7 @@ const DocEx = (() => {
       let done = String(f.explain || '').trim();
       for (let i = 0; i < chunks.length; i++) {
         job.phase(`正在解析 第 ${i + 1} / ${chunks.length} 段`, i / chunks.length, (i + 1) / chunks.length, { expectLen: chunks[i].length * .9 });
-        const piece = await AI.deepseekStream({ system: AI.DOC_EX_SYSTEM, user: AI.docExplainPrompt(chunks[i], course && course.name), thinking: false, maxTokens: 8000, purpose: 'docex',
+        const piece = await AI.write('doc_explain', { text: chunks[i], courseName: course && course.name }, { system: AI.DOC_EX_SYSTEM, user: AI.docExplainPrompt(chunks[i], course && course.name), thinking: false, maxTokens: 8000, purpose: 'docex',
           onText: t => { job.len(t.length); onProgress && onProgress((done ? done + '\n\n' : '') + t); } });
         done = (done ? done + '\n\n' : '') + piece.trim();
         const full = await DB.get('files', f.id) || f; full.explain = done; await DB.put('files', full); f.explain = done;
@@ -3479,7 +3519,9 @@ const DocEx = (() => {
     try { return await p; } finally { running.delete(f.id); }
   }
   const estimate = f => { const chars = (f.text || '').length; return Math.max(0.01, (chars / 3.5 * 2 + chars * 1.2 * 8) / 1e6); };
-  return { explain, estimate, running };
+  // 整份解析一遍大概多少钱（写给人看的）
+  const price = f => { const chars = (f.text || '').length; return AI.textAI().id === 'claude' ? '$' + Math.max(0.01, Claude.cost(Claude.modelOf('main'), { in: chars / 3.5, read: 0, write: 0, out: chars * 1.2 })).toFixed(2) : '¥' + (estimate(f) * 7.2).toFixed(2); };
+  return { explain, estimate, price, running };
 })();
 
 /* PDF 一页：画布 + 透明文字层（可以选中文字复制 / 翻译） */
@@ -3708,7 +3750,7 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
       const exHas = Object.keys(ex).length;
       const head = busy ? Jobs.slot('ex:' + f.id)
         : !String(f.text || '').trim() ? `<div class="banner"><div class="grow">这份课件读不出文字（可能是扫描件），先在课程页用 Gemini 识别文字，才能逐页解析。</div></div>`
-        : !f.explainDone ? `<div class="banner"><div class="grow">${exHas ? `已经解析了 ${exHas} 页，还有没解析完的。` : '每页课件下面会跟一段中文讲解，像老师边翻 PPT 边讲。'}<span class="hint"> 约 ¥${(DocEx.estimate(f) * 7.2).toFixed(2)}（不确定）</span></div><button class="btn small primary" id="dv-ex">${exHas ? '接着解析' : '逐页解析这份课件'}</button></div>` : '';
+        : !f.explainDone ? `<div class="banner"><div class="grow">${exHas ? `已经解析了 ${exHas} 页，还有没解析完的。` : '每页课件下面会跟一段中文讲解，像老师边翻 PPT 边讲。'}<span class="hint"> 约 ${DocEx.price(f)}（不确定）</span></div><button class="btn small primary" id="dv-ex">${exHas ? '接着解析' : '逐页解析这份课件'}</button></div>` : '';
       body.innerHTML = head + Array.from({ length: n }, (_, i) => i + 1).map(p => `<div class="pair pair-v" data-p="${p}">${pageBox(p)}<div class="pair-ex">${ex[p] ? `<div class="pair-ex-h">第 ${p} 页 · 解析</div><div class="md">${md(tidyEx(ex[p]))}</div>` : busy ? '<div class="hint">解析中…</div>' : f.explainDone ? '<div class="hint">（这页没有内容）</div>' : ''}${refs[p] ? `<details class="pair-note"><summary class="hint">笔记里讲到这一页（${refs[p].length}）</summary>${refs[p].map(t => `<div class="md">${md(t)}</div>`).join('')}</details>` : ''}</div></div>`).join('');
       const eb = $('#dv-ex', body); if (eb) eb.onclick = () => runEx();
       if (busy) DocEx.running.get(f.id).then(() => { if (host.isConnected && mode === 'pair') paint(); }, () => { if (host.isConnected && mode === 'pair') paint(); });
@@ -3769,7 +3811,7 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
     }
   };
   const runEx = async () => {
-    if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+    if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
     if (await blockIfUnread([f.id])) return;
     const pr = DocEx.explain(f, course);
     paint();
@@ -3777,7 +3819,7 @@ function mountDocViewer(host, f, { onPage, note, course } = {}) {
     if (host.isConnected && mode === 'pair') paint();
   };
   const run = async () => {
-    if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+    if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
     if (await blockIfUnread([f.id])) return;
     // 每来一个字就把全文重新渲染一遍的话，课件越长越卡：最多每 0.3 秒画一次，翻完后 paint() 会画最终版
     let lastPaint = 0;
@@ -3822,7 +3864,7 @@ const Prep = (() => {
       if (running.has(f.id)) { el.innerHTML = Jobs.slot('prep:' + f.id); running.get(f.id).then(() => el.isConnected && mount(el, f, course)).catch(() => el.isConnected && mount(el, f, course)); return; }
       el.innerHTML = `<div class="empty"><strong>还没有课前包</strong>上课前 5 分钟看一眼：这节讲什么、3 个关键概念、可能听不懂的地方，再加一份中英术语表（带例句和发音）。<div class="row" style="justify-content:center;margin-top:12px"><button class="btn primary" id="pp-go">${ICON.spark}生成课前包</button></div></div>`;
       $('#pp-go', el).onclick = async () => {
-        if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+        if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
         const pr = make(f, course);
         el.innerHTML = Jobs.slot('prep:' + f.id);
         try { await pr; } catch (e) { toast(e.message, 6000); }
@@ -3906,9 +3948,9 @@ const SelPop = (() => {
     out.hidden = false; out.innerHTML = '<span class="spin"></span> 正在查意思…';
     let w = { en, from: '自己加的' };
     try {
-      if (Settings.load().deepseekKey) {
+      if (AI.textAI().ready) {
         const ctx = (() => { try { const r = window.getSelection().getRangeAt(0); return (r.startContainer.parentElement || {}).textContent || ''; } catch (e) { return ''; } })().slice(0, 400);
-        const raw = await AI.deepseekStream({ thinking: false, json: true, maxTokens: 400, purpose: 'chat',
+        const raw = await AI.write('word', { en, ctx }, { thinking: false, json: true, maxTokens: 400, purpose: 'chat',
           system: '你是英汉词典，给英语不好的中国商科留学生解释单词。只输出 JSON。',
           user: `词：${en}\n上下文：${ctx}\n输出 JSON：{"zh":"简短中文意思（按上下文）","explain":"一句中文解释","example":"一个简单英文例句","example_zh":"例句中文"}` });
         const j = AI.parseJSON(raw);
@@ -4453,7 +4495,7 @@ function deskLive(note, course, el) {
     <div class="dk-live-top">
       <button class="recbtn on small" id="dk-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div class="clock" id="l-clock">0:00</div><span class="pill" id="l-status">实时转写中</span><div class="level"><i id="l-level"></i></div>
-      <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek key），课后还能用中文重讲">❓ 没听懂</button>
+      <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek 或 Claude key），课后还能用中文重讲">❓ 没听懂</button>
     </div>
     ${interpretationBar(sess)}
     <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
@@ -4875,7 +4917,7 @@ const Learn = (() => {
   }
   /* 没有课前包术语时：从这份课件里直接挑重点词 */
   async function extractTerms(courseId, file) {
-    const out = await AI.deepseekStream({
+    const out = await AI.write('pick_words', { name: file.name, text: file.text || '' }, {
       thinking: false, json: true, maxTokens: 4000, purpose: 'prep',
       system: '你帮英语不好的中国留学生从英文课件里挑重点词汇。只输出 JSON。',
       user: `从下面的课件里挑 15–30 个学生必须掌握的专业词 / 学术词（按课件出现顺序，不收 the/and 这类常用词）。只输出 JSON：{"terms":[{"en":"opportunity cost","zh":"机会成本","explain":"一句中文大白话解释","example":"课件里或简单的英文例句","example_zh":"例句中文"}]}\n\n<课件>\n${String(file.text || '').slice(0, 40000)}\n</课件>`,
@@ -4914,7 +4956,7 @@ const Learn = (() => {
             <a class="btn ghost" href="#vocab~${esc(cid)}">打开生词本</a>
           </div></div>`;
         const ex = $('#dw-extract', el); if (ex) ex.onclick = async () => {
-          if (!Settings.load().deepseekKey) { toast('先在设置里填 DeepSeek key'); return; }
+          if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
           if (await blockIfUnread(files)) return;
           ex.disabled = true; ex.textContent = '正在挑词…';
           try { let n = 0; for (const f of left) n += await extractTerms(cid, f); toast(`挑出 ${n} 个重点词`); round = null; tally = { know: 0, mid: 0, no: 0 }; paint(); }
@@ -5028,12 +5070,12 @@ const Learn = (() => {
 
   /* ==================== 2. 课件难度预判 ==================== */
   async function diffFile(file, courseName) {
-    if (!Settings.load().deepseekKey) throw new Error('难度预判要用 DeepSeek，先去设置填 key');
+    if (!AI.textAI().ready) throw new Error('还不能预判难度：' + AI.textAI().need);
     if (!(file.text || '').trim()) throw new Error('这份课件还没读出文字，先识别/同步一次');
     const job = Jobs.start('diff:' + file.id, '预判难度：' + file.name);
     job.phase('正在读这份课件', .05, .9, { expectSec: 12 });
     try {
-      const out = await AI.deepseekStream({
+      const out = await AI.write('hardest', { courseName, name: file.name, text: file.text }, {
         thinking: false, json: true, maxTokens: 1400, purpose: 'prep',
         onText: t => job.len(t.length),
         system: '你是商科课程助教，帮英语不好的中国留学生找出「最该先啃」的几页。只输出 JSON。',
@@ -5050,10 +5092,10 @@ const Learn = (() => {
     } finally { job.done(); }
   }
   /* 整份课件的难度：简单 / 中等 / 困难。导入（或识图读出文字）时自动判断，不用点。
-     只看前 1.2 万字、输出几十个 token，一份不到 1 分钱 */
+     只看前 1.2 万字、输出几十个 token，DeepSeek 一份不到 1 分钱，Claude 一份约 1 美分 */
   const LEVELS = { easy: '简单', medium: '中等', hard: '困难' };
   async function levelFile(file, courseName) {
-    const out = await AI.deepseekStream({
+    const out = await AI.write('level', { courseName, name: file.name, text: file.text }, {
       thinking: false, json: true, maxTokens: 200, purpose: 'prep',
       system: '你是大学课程助教，给英语不好的中国留学生判断课件难度。只输出 JSON。',
       user: `课程：${courseName || ''}\n课件：${file.name}\n\n这份课件对一个大一、英语一般的中国留学生来说整体难度是？只能选 easy / medium / hard 之一。只输出 JSON：{"level":"medium","why":"一句中文理由（15 字以内）"}\n\n<课件>\n${String(file.text).slice(0, 12000)}\n</课件>`,
@@ -5067,26 +5109,28 @@ const Learn = (() => {
     return level;
   }
   let diffChain = Promise.resolve();
-  const levelQueued = new Set();
+  const levelQueued = new Set(), levelFailed = new Map();   // levelFailed：这次打开期间没判断成的（课件 id → 原因）。不自动重试，免得到了花费上限、断网时一遍遍地发
   /* 导入完自动排队判断难度（一次一份，后台跑）。files 里已经判断过的、没文字的会跳过 */
   function diffAuto(files, courseName) {
     const s = Settings.load();
-    if (s.autoDiff === false || !s.deepseekKey) return 0;
+    if (s.autoDiff === false || !AI.textAI(s).ready) return 0;
     const list = files.filter(f => f && !f.level && !f.url && f.status === 'ready' && (f.text || '').trim().length > 200 && !levelQueued.has(f.id));
     for (const f of list) {
       levelQueued.add(f.id);
       const cname = courseName || ((State.courses || []).find(c => c.id === f.courseId) || {}).name || '';
-      diffChain = diffChain.then(() => levelFile(f, cname)).then(() => typeof refreshIfOn === 'function' && refreshIfOn(f.courseId)).catch(() => {});
+      diffChain = diffChain.then(() => levelFile(f, cname)).catch(e => { levelFailed.set(f.id, String((e && e.message) || e)); }).then(() => typeof refreshIfOn === 'function' && refreshIfOn(f.courseId)).catch(() => {});
     }
     return list.length;
   }
+  // 课件上那个「难度没判断成」的小标签被点了：再来一次
+  function levelRetry(file, courseName) { levelFailed.delete(file.id); levelQueued.delete(file.id); return diffAuto([file], courseName); }
 
   /* ==================== 3. 没听懂 → 复习清单 ==================== */
   const TODO = note => (note.todo = note.todo || []);
   async function confusedList(note, session, course) {
     const cf = (session.confused || []);
     if (!cf.length) throw new Error('这节课还没有点过「没听懂」');
-    if (!Settings.load().deepseekKey) throw new Error('要用 DeepSeek，先去设置填 key');
+    if (!AI.textAI().ready) throw new Error(AI.textAI().need);
     const job = Jobs.start('cf:' + session.id, '整理没听懂的地方');
     try {
       job.phase('正在整理你没听懂的地方', .06, .95, { expectSec: 14 });
@@ -5094,7 +5138,7 @@ const Learn = (() => {
         const near = (session.segments || []).filter(g => Math.abs(g.t - c.t) < 90).map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n');
         return `【没听懂 ${fmtTime(c.t)}】\n${near || c.near || ''}`;
       }).join('\n\n');
-      const out = await AI.deepseekStream({
+      const out = await AI.write('confused_list', { courseName: course ? course.name : '', title: session.title, count: cf.length, around }, {
         thinking: false, json: true, maxTokens: 3000, purpose: 'chat',
         onText: t => job.len(t.length),
         system: '你是耐心的商科助教，学生英语不好。把学生课上没听懂的地方整理成能照着复盘的清单。只输出 JSON。',
@@ -5136,12 +5180,12 @@ const Learn = (() => {
     const sessions = await DB.byIndex('sessions', 'courseId', course.id);
     const raw = gatherMarks(sessions);
     if (!raw.length) throw new Error('这门课还没有标记或自动高亮的内容');
-    if (!Settings.load().deepseekKey) throw new Error('要用 DeepSeek，先去设置填 key');
+    if (!AI.textAI().ready) throw new Error(AI.textAI().need);
     const job = Jobs.start('marks:' + course.id, '整理考前重点：' + course.name);
     try {
       job.phase('正在把老师划过的地方合成一张纸', .06, .95, { expectSec: 16 });
       const lines = raw.slice(0, 120).map((x, i) => `${i + 1}. [${x.title} ${fmtTime(x.t)}] ${String(x.text).slice(0, 260)}`).join('\n');
-      const out = await AI.deepseekStream({
+      const out = await AI.write('exam_marks', { courseName: course.name, lines }, {
         thinking: false, json: true, maxTokens: 4000, purpose: 'recap',
         onText: t => job.len(t.length),
         system: '你是帮学生备考的助教。老师课上反复强调、明确说了考试/作业相关的内容，整理成考前只看这一页的清单。只输出 JSON。',
@@ -5160,7 +5204,7 @@ const Learn = (() => {
   /* ==================== 5. 录音按话题分段 ==================== */
   async function buildTopics(session, course) {
     if ((session.segments || []).length < 12) throw new Error('这段录音太短，不用分段');
-    if (!Settings.load().deepseekKey) throw new Error('要用 DeepSeek，先去设置填 key');
+    if (!AI.textAI().ready) throw new Error(AI.textAI().need);
     const job = Jobs.start('topic:' + session.id, '按话题分段');
     try {
       job.phase('正在听这节课讲了几个话题', .06, .95, { expectSec: 18 });
@@ -5171,7 +5215,7 @@ const Learn = (() => {
       if (lines.length > 240000) { const k = Math.ceil(lines.length / 240000); lines = segs.filter((g, i) => i % k === 0).map(g => `[${fmtTime(g.t)}] ${g.en.slice(0, 120)}`).join('\n'); }
       const lastT = segs.length ? segs[segs.length - 1].t : 0;
       const maxN = Math.min(30, Math.max(12, Math.ceil(lastT / 300)));
-      const out = await AI.deepseekStream({
+      const out = await AI.write('topics', { courseName: course ? course.name : '', lines, maxN }, {
         thinking: false, json: true, maxTokens: 3000, purpose: 'recap',
         onText: t => job.len(t.length),
         system: '你是课堂录音的编辑，负责按老师换话题的位置切段落。只输出 JSON。',
@@ -5422,7 +5466,7 @@ const Learn = (() => {
 
   return {
     vocab, vocabPage, gradeWord, rateWord, deskWords, dueItems, vstats, addWord, screenWord,
-    diffFile, diffAuto,
+    diffFile, diffAuto, levelRetry, levelWhy: id => levelFailed.get(id) || '',
     confusedList, todoToggle, TODO,
     gatherMarks, buildMarks,
     buildTopics,

@@ -29,10 +29,29 @@ const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1
 const fmtDate = t => new Date(t).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const courseCode = name => (name.match(/\b[A-Z]{3,4}\s?\d{4}\b/) || [''])[0].replace(/\s/, '');
 
+/* AI 写的字是照着课件来的，课件里万一藏着网页代码，AI 可能原样抄进回答里。脚本 DOMPurify 本来就会去掉，这里再拦两类：
+     · 能改页面样子、能骗人填东西的：样式、表单（一句 <style> 就能把整页变空白，而且回答会存下来，每次打开都这样）
+     · 会自己去外面取东西的：图片地址里可以夹带笔记内容。外部图片换成一条链接，点了才打开；本站的、存在本机的照常显示 */
+const MD_SAFE = { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'svg', 'math', 'video', 'audio', 'picture', 'source'], FORBID_ATTR: ['style', 'srcset', 'background', 'poster'] };
+function plainImages(html) {
+  if (!/<(img|input)/i.test(html)) return html;
+  const t = document.createElement('template'); t.innerHTML = html;   // 放在 template 里的图片不会真的去加载
+  $$('input:not([type=checkbox])', t.content).forEach(x => x.remove());   // 勾选清单的小方框留着
+  $$('img', t.content).forEach(x => {
+    const src = x.getAttribute('src') || '';
+    let here = /^(data|blob):/i.test(src);
+    try { here = here || new URL(src, location.href).origin === location.origin; } catch (e) {}
+    if (here) return;
+    const a = document.createElement('a');
+    a.href = src; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = '图片：' + (x.getAttribute('alt') || src);
+    x.replaceWith(a);
+  });
+  return t.innerHTML;
+}
 function md(text) {
   // 断网首次打开时第三方库可能未缓存。按纯文本安全显示，避免整页报错。
   if (!window.marked || !window.DOMPurify) return '<div style="white-space:pre-wrap">' + esc(text) + '</div>';
-  const html = DOMPurify.sanitize(marked.parse(text || '', { gfm: true, breaks: false }));
+  const html = plainImages(DOMPurify.sanitize(marked.parse(text || '', { gfm: true, breaks: false }), MD_SAFE));
   return html.replace(/<table>/g, '<div class="tbl"><table>').replace(/<\/table>/g, '</table></div>');
 }
 
@@ -98,7 +117,8 @@ function download(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(a.href), 120000);
 }
 
-function keysReady() { const s = Settings.load(); return { gemini: !!s.geminiKey, notes: !!s.deepseekKey }; }
+/* notes：写字的功能（笔记、问 AI、重点……）现在能不能用，DeepSeek 和 Claude 有一个就行，看 AI.textAI() */
+function keysReady() { const s = Settings.load(); return { gemini: !!s.geminiKey, notes: AI.textAI(s).ready }; }
 
 /* ---------- 导航 ---------- */
 async function loadCourses() {
@@ -270,7 +290,7 @@ function homeHint(k) {
   try { done = JSON.parse(localStorage.getItem('tingkeben.hints') || '{}'); } catch (e) {}
   const items = [];
   if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
-  if (!k.notes || !k.gemini) items.push({ id: 'key', t: 'AI 服务设置', s: `${!k.notes ? '生成笔记要 DeepSeek' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
+  if (!k.notes || !k.gemini) items.push({ id: 'key', t: 'AI 服务设置', s: `${!k.notes ? '生成笔记要 DeepSeek 或 Claude（有一个就行）' : ''}${!k.notes && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
   if (!Sync.ready()) items.push({ id: 'sync', t: '云同步没开', s: '登录之后 Mac 和 iPad 的课程、笔记、录音会自动对上（没登录也能正常用）。', cta: '登录', act: 'login' });
   const pick = items.find(x => !done?.[x.id]);
   if (!pick) return '';
@@ -286,10 +306,12 @@ const SITE_HELP = 'https://yuenkit122.github.io/tingkeben/download/';
 function setupGuide(step) {
   const mem = () => { try { return JSON.parse(localStorage.getItem('tingkeben.guide') || '{}'); } catch (e) { return {}; } };
   const remember = patch => { try { localStorage.setItem('tingkeben.guide', JSON.stringify(Object.assign(mem(), patch))); } catch (e) {} };
-  const done = () => { const s = Settings.load(), m = mem(); return [!!s.deepseekKey, !!s.geminiKey || !!m.skip2, Sync.ready() || !!m.skip3 || !!m.built, Sync.ready() || !!m.skip3]; };
+  const done = () => { const s = Settings.load(), m = mem(); return [AI.textAI(s).ready, !!s.geminiKey || !!m.skip2, Sync.ready() || !!m.skip3 || !!m.built, Sync.ready() || !!m.skip3]; };
   const close = modal('', () => {});
   const box = $('#modal-box');
-  const NAMES = ['申请 DeepSeek key', 'Gemini key（可选）', '建自己的云（可选）', '登录云同步'];
+  // 第一步：DeepSeek 和 Claude 二选一。已经在用哪家就先显示哪家
+  let via = (s => (s.textProvider === 'claude' || (s.claudeKey && !s.deepseekKey) ? 'claude' : 'deepseek'))(Settings.load());
+  const NAMES = ['文字 AI 的 key（二选一）', 'Gemini key（可选）', '建自己的云（可选）', '登录云同步'];
   const paint = (i) => {
     const d = done();
     if (i == null) { i = mem().at != null && !d[mem().at] ? mem().at : d.findIndex(x => !x); if (i < 0) i = 4; }
@@ -299,13 +321,18 @@ function setupGuide(step) {
     const foot = (extra = '') => `<div class="hint" id="sg-msg"></div><div class="row" style="justify-content:space-between"><button class="btn ghost" id="sg-x">先到这，下次接着做</button><span>${extra}</span></div>`;
     const keyStep = (id, val, ph) => `<div class="field"><label for="${id}">粘贴到这里</label><input id="${id}" type="password" autocomplete="off" spellcheck="false" value="${esc(val || '')}" placeholder="${ph}"></div>`;
     const body = [
-      () => `<p style="margin:0">整理笔记、问 AI、复习出题、翻译课件都靠它。按用量付费，钱直接付给 DeepSeek，十块钱能用很久。</p>
-        <ol class="steps">
+      () => `<p style="margin:0">整理笔记、问 AI、复习出题、翻译课件都靠它。<b>DeepSeek 和 Claude 有一个就行</b>，按用量付费，钱直接付给那一家。</p>
+        <div class="seg" role="group" aria-label="选一家" style="margin-top:10px;flex:none">${[['deepseek', 'DeepSeek · 便宜'], ['claude', 'Claude · 更贵，付美元']].map(([v, t]) => `<button type="button" data-via="${v}" class="${v === via ? 'on' : ''}" aria-pressed="${v === via}">${t}</button>`).join('')}</div>
+        ${via === 'claude' ? `<ol class="steps">
+          <li>打开 <a href="https://platform.claude.com" target="_blank" rel="noopener">platform.claude.com</a>，注册、登录。有些国家和地区用不了，打不开就换 DeepSeek。</li>
+          <li>在 Billing 里充值。它和 claude.ai 的会员分开计费，开了会员这里也要另外付钱。</li>
+          <li>新建一个 API key，马上复制，粘贴到下面。</li>
+        </ol>${keyStep('sg-cl', s.claudeKey, 'Claude 的 API key')}<p class="hint" style="margin:6px 0 0">测试会真的发一次最小的请求，花不到一分钱。通过以后，写字的功能就用 Claude，在「设置 → AI 和 API key」随时能换回 DeepSeek，也能设花到多少就停。</p>${foot('<button class="btn primary" id="sg-ok">测试并保存</button>')}` : `<ol class="steps">
           <li>打开 <a href="https://platform.deepseek.com" target="_blank" rel="noopener">platform.deepseek.com</a>，用手机号或邮箱注册、登录。</li>
-          <li>左边「充值」，充一点钱（可能要先实名认证，付款方式以页面为准）。</li>
+          <li>左边「充值」，充一点钱，十块钱能用很久（可能要先实名认证，付款方式以页面为准）。</li>
           <li>左边「API keys」→「创建 API key」→ 起个名字 → 创建。</li>
           <li>弹出的 key（<code>sk-</code> 开头）<b>只显示一次</b>，马上复制，粘贴到下面。</li>
-        </ol>${keyStep('sg-ds', s.deepseekKey, 'sk-…')}${foot('<button class="btn primary" id="sg-ok">测试并保存</button>')}`,
+        </ol>${keyStep('sg-ds', s.deepseekKey, 'sk-…')}${foot('<button class="btn primary" id="sg-ok">测试并保存</button>')}`}`,
       () => `<p style="margin:0">上课录音的实时转写要用它，有免费额度。不录音可以跳过，以后在「设置」里再填。Google 的服务在中国大陆的网络直接连不上。</p>
         <ol class="steps">
           <li>打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>，用 Google 账号登录。</li>
@@ -326,19 +353,22 @@ function setupGuide(step) {
     box.innerHTML = head + `<h3 style="margin:14px 0 6px">${i < 4 ? `第 ${i + 1} 步 · ${NAMES[i]}` : '完成'}</h3>` + body;
     const msg = (t, bad) => { const m = $('#sg-msg', box); if (m) { m.textContent = t; m.style.color = bad ? 'var(--danger)' : ''; } };
     $$('[data-go]', box).forEach(b => b.onclick = () => paint(Number(b.dataset.go)));
+    $$('[data-via]', box).forEach(b => b.onclick = () => { via = b.dataset.via; paint(0); });
     const x = $('#sg-x', box); if (x) x.onclick = () => { close(); route(); };
     const sk = $('#sg-skip', box); if (sk) sk.onclick = () => { remember(i === 1 ? { skip2: 1 } : { skip3: 1 }); paint(i === 1 ? 2 : 4); };
     const ok = $('#sg-ok', box); if (!ok) return;
     ok.onclick = async () => {
       if (i === 0 || i === 1) {
-        const v = $(i ? '#sg-gm' : '#sg-ds', box).value.trim();
+        const cl = !i && via === 'claude', v = $(i ? '#sg-gm' : cl ? '#sg-cl' : '#sg-ds', box).value.trim();
         if (!v) { msg('先把 key 粘贴进来', true); return; }
-        Settings.save({ [i ? 'geminiKey' : 'deepseekKey']: v });
+        Settings.save({ [i ? 'geminiKey' : cl ? 'claudeKey' : 'deepseekKey']: v });
         ok.disabled = true; msg('测试中…');
         try {
           if (i) await AI.testGemini();
+          else if (cl) { await Claude.test(); Settings.save({ textProvider: 'claude' }); }   // 在这里选了 Claude、又测通了，就是要用它
           else {
             const r = await AI.testDeepseek();
+            if (Settings.load().textProvider === 'claude') Settings.save({ textProvider: 'deepseek' });   // 同理：在这里改选 DeepSeek、又测通了，就换回来
             if (r.balance && Number(r.balance.total_balance) <= 0) { msg('key 是对的，但余额是 0，先去 DeepSeek 平台充值，不然用不了。key 已保存。', true); ok.disabled = false; ok.textContent = '下一步'; ok.onclick = () => paint(1); return; }
           }
           paint(i + 1);
@@ -637,7 +667,7 @@ async function renderFilesTab(course, body, initial) {
         <input type="checkbox" aria-label="选择 ${esc(f.name)}" ${State.selected.includes(f.id) ? 'checked' : ''} ${f.status !== 'ready' ? 'disabled' : ''}>
         ${f.status === 'link' ? linkIcon(f) : fileIcon(f.name)}
         <div style="min-width:0"><div class="name">${esc(f.name)}</div>
-          <div class="sub">${phaseOf(f) ? `<button class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}" data-act="phase" title="点一下改标签">${phaseOf(f)}</button>` : '<button class="tag none" data-act="phase" title="打标签">＋标签</button>'}${f.kind && f.kind.label ? `<span class="tag kind-${esc(f.kind.id)}" title="导入时按文件名和内容判断的">${esc(f.kind.label)}</span>` : ''}${fileStatus(f)}<span>${fmtSize(f.size)}</span>${f.moodleTitle && f.moodleTitle !== f.name.replace(/\.[^.]+$/, '') ? `<span>Moodle：${esc(f.moodleTitle)}</span>` : ''}${f.level ? `<span class="tag lv-${esc(f.level.level)}" title="${esc(f.level.why || '导入时 AI 判断的整体难度')}">${esc(f.level.label)}</span>` : f.status === 'ready' && !f.url && Settings.load().deepseekKey ? '<span class="tag lv-wait" title="后台正在判断难度">难度判断中…</span>' : ''}</div></div>
+          <div class="sub">${phaseOf(f) ? `<button class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}" data-act="phase" title="点一下改标签">${phaseOf(f)}</button>` : '<button class="tag none" data-act="phase" title="打标签">＋标签</button>'}${f.kind && f.kind.label ? `<span class="tag kind-${esc(f.kind.id)}" title="导入时按文件名和内容判断的">${esc(f.kind.label)}</span>` : ''}${fileStatus(f)}<span>${fmtSize(f.size)}</span>${f.moodleTitle && f.moodleTitle !== f.name.replace(/\.[^.]+$/, '') ? `<span>Moodle：${esc(f.moodleTitle)}</span>` : ''}${f.level ? `<span class="tag lv-${esc(f.level.level)}" title="${esc(f.level.why || '导入时 AI 判断的整体难度')}">${esc(f.level.label)}</span>` : f.status === 'ready' && !f.url && AI.textAI().ready ? (Learn.levelWhy(f.id) ? `<button class="tag lv-wait" data-act="level" title="${esc(Learn.levelWhy(f.id))}">难度没判断成，点这里再试</button>` : '<span class="tag lv-wait" title="后台正在判断难度">难度判断中…</span>') : ''}</div></div>
         <div class="acts">
           ${f.status === 'scanned' || f.status === 'error' ? '<button class="btn small" data-act="ocr">AI 识图读文字</button>' : ''}
           ${f.status === 'link' || (f.url && f.status === 'ready') ? '<button class="btn small primary" data-act="openlink">打开网页</button>' : ''}
@@ -710,6 +740,7 @@ async function renderFilesTab(course, body, initial) {
     const cl = $('[data-act=class]', row); if (cl) cl.onclick = () => startClass(course, [f.id], f.name.replace(/\.[^.]+$/, ''));
     const o = $('[data-act=ocr]', row); if (o) o.onclick = () => ocrFile(course, f);
     const pr = $('[data-act=pdfretry]', row); if (pr) pr.onclick = e => { e.preventDefault(); autoPdf(f, true); };
+    const lv = $('[data-act=level]', row); if (lv) lv.onclick = e => { e.preventDefault(); toast('上次没成的原因：' + Learn.levelWhy(f.id), 6000); Learn.levelRetry(f, course.name); renderFilesTab(course, body); };
     const ph = $('[data-act=phase]', row); if (ph) ph.onclick = async e => {
       e.preventDefault();
       const order = ['预习', '正课', '课后', '作业考试', ''];
@@ -1241,7 +1272,7 @@ let ocrQ = Promise.resolve();
 function autoOcr(f) {
   if (!f || f.status !== 'scanned' || ocrTried.has(f.id)) return;
   const s = Settings.load();
-  if (!s.deepseekKey && !s.geminiKey) return;
+  if (!AI.textAI(s).ready && !s.geminiKey) return;
   ocrTried.add(f.id);
   ocrQ = ocrQ.then(async () => {
     const cur = await DB.get('files', f.id).catch(() => null);
@@ -1268,7 +1299,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
   }
   const firstSel = files.find(f => preselect.includes(f.id));
   const defTitle = presetTitle || (sessionId ? (sessions.find(s => s.id === sessionId)?.title || '课堂笔记') : firstSel ? firstSel.name.replace(/\.[^.]+$/, '') : '');
-  const p = AI.notesProvider();
+  const p = AI.writer();
   const outs = GenPref.get();
   modal(`
     <h2>生成</h2>
@@ -1297,7 +1328,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const sids = $$('#g-sess input:checked', box).map(i => i.value);
       const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
       const wan = (chars + sChars) / 10000;
-      $('#g-est', box).textContent = `用 ${p.label}（${p.model}）· 材料约 ${wan >= 1 ? wan.toFixed(1) + ' 万字' : Math.round(chars + sChars) + ' 字'}` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
+      $('#g-est', box).textContent = `用 ${p.label}（${p.name}）· 材料约 ${wan >= 1 ? wan.toFixed(1) + ' 万字' : Math.round(chars + sChars) + ' 字'}` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
     $$('input,select', box).forEach(i => i.addEventListener('change', est)); est();
     $('#g-go', box).onclick = async () => {
@@ -1310,6 +1341,9 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const sid = sids[sids.length - 1] || null;
       if (!ids.length && !sid) { toast('至少选一个课件或一段录音'); return; }
       if (!o.includes('note') && !ids.length) { toast('只出重点 / 卡片 / 测验时要选课件（录音要先生成笔记）'); return; }
+      // 填了 Claude key 没切换、选了 Claude 没填 key：窗口留着，直接说差哪一步，别先建一份出错的笔记。两家都没碰过的照旧
+      const ai = AI.textAI(), st = Settings.load();
+      if (!ai.ready && (st.claudeKey || st.textProvider === 'claude')) { toast(`还不能生成：${ai.need}。弄好以后再点一次「开始生成」。`, 7000); return; }
       const title = $('#g-title', box).value.trim() || (sid ? '课堂笔记' : files.find(f => f.id === ids[0]).name.replace(/\.[^.]+$/, ''));
       const style = $('input[name=g-style]:checked', box).value;
       const extra = $('#g-extra', box).value.trim(); // 关窗之前先读，关了就读不到了
@@ -1376,7 +1410,7 @@ async function noteFilesModal(note, course, after) {
       const v = keep ? keep.value : 'link';
       modeEl.innerHTML = `<div class="field" style="margin-top:12px"><label>新加的 ${added.length} 份课件</label>
         <label class="radio"><input type="radio" name="nf-m" value="link" ${v === 'link' ? 'checked' : ''}> 只加进来：左边能看、能在课件上写，笔记文字不变</label>
-        <label class="radio"><input type="radio" name="nf-m" value="append" ${v === 'append' ? 'checked' : ''}> 把新课件的内容整理好，接在笔记后面（DeepSeek，原来的笔记和手写都不动）</label></div>`;
+        <label class="radio"><input type="radio" name="nf-m" value="append" ${v === 'append' ? 'checked' : ''}> 把新课件的内容整理好，接在笔记后面（${AI.textAI().label}，原来的笔记和手写都不动）</label></div>`;
     };
     $('#nf-q', box).oninput = e => { q = e.target.value.trim().toLowerCase(); paint(); };
     $('#nf-up', box).onchange = async e => {
@@ -1410,7 +1444,7 @@ async function noteFilesModal(note, course, after) {
 
 /* 把新课件整理成笔记，接在原来的笔记后面。只新增板块，原来板块的编号不变，手写就不会跑位。 */
 async function appendFromFiles(note, course, fileIds, after) {
-  if (!keysReady().notes) { toast('先在设置里填 DeepSeek 的 key 才能整理笔记', 4000); return; }
+  if (!keysReady().notes) { toast(AI.textAI().need + '，才能整理笔记', 4000); return; }
   const job = Jobs.start('note-add:' + note.id, '补进笔记：' + note.title);
   try {
     // 刚上传的课件可能还在读文字，等一下（最多 90 秒）
@@ -1425,9 +1459,11 @@ async function appendFromFiles(note, course, fileIds, after) {
     if (!src.length) { job.done(); toast('新课件还读不出文字（扫描件正在后台 AI 识图，好了再生成），这次只加进来了', 5000); return; }
     job.phase('正在读课件、理清思路', .05, .35, { expectLen: 4000 });
     const extra = [note.extra || '', '这是同一份笔记的续写：学生已经有前面的笔记，现在只需要把下面这几份新课件整理成笔记，接在后面。不要重复写课程介绍，第一行用二级标题写这份课件讲的主题（标题里带上课件名），其余格式和前面保持一致。'].filter(Boolean).join('\n');
-    const user = AI.notesPrompt({ courseName: course.name, title: note.title, sources: src.map(f => ({ name: f.name, text: (f.text || '').slice(0, 600000) })), transcript: '', highlights: [], style: note.style || 'detailed', extra });
+    const mat = { courseName: course.name, title: note.title, sources: src.map(f => ({ name: f.name, text: (f.text || '').slice(0, 600000) })), transcript: '', highlights: [], style: note.style || 'detailed', extra };
+    const user = AI.notesPrompt(mat);
     let writing = false;
-    const text = await AI.deepseekStream({
+    // 「这是续写」Claude 那边用 append 说，extra 里只留学生自己写的要求
+    const text = await AI.write('notes', { ...mat, extra: note.extra || '', append: true }, {
       system: AI.NOTES_SYSTEM, user, purpose: 'notes',
       onThinking: t => { job.len(t.length).sub(`已思考 ${t.length} 字`); },
       onText: t => { if (!writing) { writing = true; job.phase('正在写笔记', .35, .98, { expectLen: 8000 }); } job.len(t.length).sub(`已写 ${t.length} 字`); },
@@ -1435,7 +1471,7 @@ async function appendFromFiles(note, course, fileIds, after) {
     let add = String(text || '').trim().replace(/^#\s[^\n]*\n+/, '');   // 去掉续写里多出来的一级大标题
     // 记上这段属于哪份课件，笔记页左边选这份课件时右边才只显示它
     if (src.length === 1 && !/^##\s*📄/m.test(add)) add = `## 📄 课件：${src[0].name}\n\n` + add;
-    if (!add) throw new Error('DeepSeek 没有返回内容');
+    if (!add) throw new Error(AI.textAI().label + ' 没有返回内容');
     const saved = await DB.patch('notes', note.id, n => {
       n.aiFiles = [...new Set([...aiFilesOf(n), ...src.map(f => f.id)])];
       Board.appendMd(n, add);
@@ -1455,14 +1491,14 @@ function markLocalGen(id, on) {
   try { const s = new Set(localGens()); if (on) s.add(id); else s.delete(id); if (s.size) localStorage.setItem(LOCAL_GENS, JSON.stringify([...s])); else localStorage.removeItem(LOCAL_GENS); } catch (e) { /* 存不了就算了，最多开机时不帮它改状态 */ }
 }
 
-/* sessionIds：用这几段录音（不传就只用 sessionId 那一段）；addendum：这次额外交给 AI 的材料（手写、补充笔记），不存进 note.extra */
-async function startGeneration({ course, fileIds, sessionId, sessionIds, title, style, extra, addendum = '', noteId, thenParts = [], keepSources = false }) {
+/* sessionIds：用这几段录音（不传就只用 sessionId 那一段）；hw / extraNotes：这次额外交给 AI 的材料（画板上认出来的手写、补充笔记），不存进 note.extra */
+async function startGeneration({ course, fileIds, sessionId, sessionIds, title, style, extra, hw = '', extraNotes = '', noteId, thenParts = [], keepSources = false }) {
   // 同一份笔记同时跑两次生成会互相覆盖，本机记录也会乱（工作台的「重新生成」按钮没挡这个）
   if (noteId && State.gens.has(noteId)) { toast('这份笔记正在生成，等它写完'); return null; }
   if (await blockIfUnread(fileIds)) return null;
   const files = await Promise.all(fileIds.map(id => DB.get('files', id)));
   const sessions = (await Promise.all((sessionIds || (sessionId ? [sessionId] : [])).map(id => DB.get('sessions', id)))).filter(x => x && (x.segments || []).length);
-  const p = AI.notesProvider();
+  const p = AI.writer();
   const note = noteId ? await DB.get('notes', noteId) : { id: DB.uid('n_'), courseId: course.id, createdAt: Date.now() };
   if (!note) { toast('这份笔记已经被删掉了'); return null; }
   // 原来的笔记文字：生成过程中一直留在库里，失败 / 中途停止时还能保住（以前一开始就清空，断网、余额不足就整份没了，还会同步到别的设备）
@@ -1471,7 +1507,7 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   // 老笔记没记过 aiFiles 时是按 sourceFileIds 推算的；下面要改 sourceFileIds，先按原样记死，失败保留原文时它才对得上原文
   if (had) pinAiFiles(note);
   // model、aiFiles 描述的是「正文是谁、用哪些课件写的」，等新正文真的写进去时再一起改（见下面收尾）
-  const mine = { model: p.label + ' ' + p.model, aiFiles: fileIds.slice() };
+  const mine = { model: p.label + ' ' + p.name, aiFiles: fileIds.slice() };
   // keepSources：只拿其中一份课件生成时，别把笔记里其他已经加进来的课件丢掉
   Object.assign(note, { title, sourceFileIds: keepSources ? [...new Set([...(note.sourceFileIds || []), ...fileIds])] : fileIds, sessionId: sessionId || note.sessionId, style, extra, markdown: prevMd, status: 'generating', error: '' });
   markLocalGen(note.id, true);   // 先记下来再写库：万一写完就崩，开机也知道这条是本机发起的
@@ -1493,19 +1529,22 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
     else if (phase === 1) job.len(gen.think.length).sub(`已思考 ${gen.think.length} 字`);
     gen.listeners.forEach(fn => fn());
   };
-  job.phase('正在连接 DeepSeek', 0, .05, { expectSec: 3 });
-  const user = AI.notesPrompt({
+  job.phase('正在连接 ' + p.label, 0, .05, { expectSec: 3 });
+  const mat = {
     courseName: course.name, title,
     sources: files.filter(Boolean).map(f => ({ name: f.name, text: (f.text || '').slice(0, 600000) })),
     transcript: sessions.map((x, i) => (sessions.length > 1 ? `### 第 ${i + 1} 段 · ${x.title}（${fmtDate(x.startedAt)}）\n` : '') + sessionTranscript(x)).join('\n\n'),
     highlights: sessions.flatMap(x => (x.highlights || []).map(h => `[${sessions.length > 1 ? x.title + ' ' : ''}${fmtTime(h.t)}] ${h.near}`)),
-    style, extra: [extra, addendum].filter(Boolean).join('\n\n'),
-  });
+    style, extra,
+  };
+  // DeepSeek 的提示词没有单独放手写和补充笔记的地方，跟在「额外要求」后面；Claude 那边分开给
+  const addendum = [hw ? '学生的课堂手写笔记如下，请整合进对应的地方（保留他的意思，标「✍️ 我的手写」）：\n' + hw : '', extraNotes ? '学生课后补充的笔记如下，请整合进对应的地方：\n' + extraNotes : ''].filter(Boolean).join('\n\n');
+  const user = AI.notesPrompt({ ...mat, extra: [extra, addendum].filter(Boolean).join('\n\n') });
   let autoStudy = false;
   (async () => {
     let res, msg = '', ms = 0;   // res：收尾时要写回的字段（只写这次生成负责的）；msg：写完后提示的话
     try {
-      const text = await AI.deepseekStream({
+      const text = await AI.write('notes', { ...mat, hw, extraNotes }, {
         system: AI.NOTES_SYSTEM, user, signal: gen.ctl.signal, purpose: 'notes',
         onThinking: t => { gen.think = t; ping(); },
         onText: t => { gen.text = t; ping(); },
@@ -1681,7 +1720,7 @@ function parseInserts(out, list) {
 }
 
 async function insertFromClass(note, course, sel, after) {
-  if (!keysReady().notes) { toast('先在设置里填 DeepSeek 的 key 才能整理笔记', 4000); return; }
+  if (!keysReady().notes) { toast(AI.textAI().need + '，才能整理笔记', 4000); return; }
   const job = Jobs.start('recap:' + note.id, '优化笔记：' + note.title);
   const flush = async () => { if (Board.current && Board.current.note && Board.current.note.id === note.id) await Board.current.flush(); };
   try {
@@ -1714,7 +1753,7 @@ async function insertFromClass(note, course, sel, after) {
     const transcript = sessions.length ? Chat.fitTranscripts(sessions, 300000).text : '';
     const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
     let started = false;
-    const out = await AI.deepseekStream({ system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
+    const out = await AI.write('insert', { courseName: course ? course.name : '', title: base.title, noteTxt, lastNo: list[list.length - 1].i, marks, cfs, hw, extra: sel.extra, transcript, refTxt }, { system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
     const ins = parseInserts(out, list);
     if (!ins.length) { toast('对照下来，笔记里都已经有了，没有要补的', 4000); return; }
     await flush();
@@ -1743,7 +1782,7 @@ async function regenNote(note, course, after) {
       const sel = r.read(box);
       if (!sel.files.length && !sel.sessions.length && !sel.ink && !sel.extra) { toast('至少勾一份课件、一段录音，或者写几句补充笔记'); return; }
       if (State.gens.has(note.id)) { toast('这份笔记正在生成，等它写完'); return; }
-      if (!keysReady().notes) { toast('先在设置里填 DeepSeek 的 key 才能整理笔记', 4000); return; }
+      if (!keysReady().notes) { toast(AI.textAI().need + '，才能整理笔记', 4000); return; }
       await saveExtra(note, sel.extra);
       close();
       let hw = '';
@@ -1754,8 +1793,7 @@ async function regenNote(note, course, after) {
         catch (e) { toast('手写识别没成功（' + String(e.message).slice(0, 70) + '），这次先不用手写', 6000); }
         finally { job.done(); }
       }
-      const addendum = [hw ? '学生的课堂手写笔记如下，请整合进对应的地方（保留他的意思，标「✍️ 我的手写」）：\n' + hw : '', sel.extra ? '学生课后补充的笔记如下，请整合进对应的地方：\n' + sel.extra : ''].filter(Boolean).join('\n\n');
-      const id = await startGeneration({ course, fileIds: sel.files, sessionId: sel.sessions[sel.sessions.length - 1] || note.sessionId, sessionIds: sel.sessions, title: note.title, style: note.style || 'detailed', extra: note.extra, addendum, noteId: note.id, keepSources: true });
+      const id = await startGeneration({ course, fileIds: sel.files, sessionId: sel.sessions[sel.sessions.length - 1] || note.sessionId, sessionIds: sel.sessions, title: note.title, style: note.style || 'detailed', extra: note.extra, hw, extraNotes: sel.extra, noteId: note.id, keepSources: true });
       if (!id) return;
       toast('开始生成 AI 笔记，左下角能看进度');
       const g = State.gens.get(id);
@@ -1991,16 +2029,20 @@ const RECAP_SYSTEM = `你是耐心的商科助教，帮一个英语不好的中�
   ## 自测 5 题（问答题，每题答案直接写在题目下面）
 - 只用材料里有的内容，不要编造课上没讲的东西；材料没说清的地方写「（课件没说清，建议问老师）」。
 - 直接从第一个标题开始，不要开场白。`;
-function recapInput(note, course, session) {
+function recapMaterial(note, session) {
   const todo = (note.todo || []).filter(x => !x.done).map(x => `- ${x.t}${x.detail ? '：' + x.detail : ''}`).join('\n');
   const quiz = (note.study && note.study.quiz) || [];
   const wrong = (note.wrong || []).map(w => quiz[w.qi]).filter(Boolean).map(q => `- ${q.q}${q.explain ? '（解析：' + String(q.explain).slice(0, 200) + '）' : ''}`).join('\n');
   // 好几段录音的都带上（以前只看第一段）
   const list = (Array.isArray(session) ? session : session ? [session] : []).filter(x => x && (x.segments || []).length);
   const tr = list.length ? Chat.fitTranscripts(list, 200000).text : '';
+  // 笔记里已经写了「课堂上老师提到的」，就不再附整份转写
+  return { todo, wrong, transcript: /课堂上老师提到/.test(note.markdown || '') ? '' : tr };
+}
+function recapInput(note, course, { todo, wrong, transcript: tr }) {
   return `课程：${course ? course.name : ''}\n这节课：${note.title}\n\n【笔记】\n${String(note.markdown || '').slice(0, 120000)}\n\n` +
     (todo ? `【没听懂 / 待搞懂】\n${todo}\n\n` : '') + (wrong ? `【做错的题】\n${wrong}\n\n` : '') +
-    (tr && !/课堂上老师提到/.test(note.markdown || '') ? `【课堂录音转写（语音识别可能有错，只用来补充）】\n${tr}\n\n` : '') +
+    (tr ? `【课堂录音转写（语音识别可能有错，只用来补充）】\n${tr}\n\n` : '') +
     '请写复盘讲义。';
 }
 const recapRunning = new Map();
@@ -2027,14 +2069,15 @@ async function renderRecap(note, course, pane, id, rerender) {
   $('#rc-enhance', pane).onclick = () => enhanceNote(note, course, async () => { Object.assign(note, await DB.get('notes', id)); again(); });
   const start = () => {
     if (!String(note.markdown || '').trim()) { toast('这份笔记还没有文字：先生成笔记，或者点「课后优化笔记」把录音、手写和补充笔记整理进来'); return; }
-    if (!keysReady().notes) { toast('先在设置里填 DeepSeek 的 key'); return; }
+    if (!keysReady().notes) { toast(AI.textAI().need); return; }
     const job = Jobs.start('recap:' + id, '复盘：' + note.title);
     const run = (async () => {
       const session = await noteSessions(note).catch(() => []);
       let txt = '';
       job.phase('正在理清这节课的逻辑', .02, .3, { expectLen: 3000 });
-      const out = await AI.deepseekStream({
-        system: RECAP_SYSTEM, user: recapInput(note, course, session), purpose: 'notes',
+      const mat = recapMaterial(note, session);
+      const out = await AI.write('recap', { courseName: course ? course.name : '', title: note.title, markdown: String(note.markdown || ''), ...mat }, {
+        system: RECAP_SYSTEM, user: recapInput(note, course, mat), purpose: 'notes',
         onThinking: t => job.len(t.length).sub(`已思考 ${t.length} 字`),
         onText: t => { if (!txt) job.phase('正在写复盘', .3, .98, { expectLen: 7000 }); txt = t; job.len(t.length).sub(`已写 ${t.length} 字`); const el = pane.isConnected && $('#rc-body', pane); if (el) el.innerHTML = md(t); },
       });
@@ -2742,7 +2785,7 @@ function renderLiveRunning() {
       <button class="btn small" id="l-focus" aria-pressed="false" title="隐藏导航，按 Esc 退出">专注字幕</button>
       <div class="grow live-course" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.mode === 'VERBATIM' && sess.vocab.length ? ` · ${Math.min(sess.vocab.length, 100)} 个关键词` : ''}</div></div>
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
-      <button class="btn" id="l-confused" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek key），课后还能用中文重讲">❓ 没听懂</button>
+      <button class="btn" id="l-confused" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek 或 Claude key），课后还能用中文重讲">❓ 没听懂</button>
       <div class="row" style="gap:4px"><button class="btn small" id="l-minus" aria-label="字小一点">A−</button><button class="btn small" id="l-plus" aria-label="字大一点">A＋</button></div>
     </div>
     ${interpretationBar(sess)}
@@ -3781,17 +3824,21 @@ async function renderSession(id) {
     if (recordingNow) $('[data-cf-ex]', row).disabled = true;
     $('[data-cf-ex]', row).onclick = async () => {
       if (recNow()) { toast(REC_WAIT, 6000); return; }
-      if (!Settings.load().deepseekKey) { askForKey('「用中文重讲」要用 DeepSeek', '还没填 DeepSeek 的 API key。填好以后回到这一页再点一次。'); return; }
+      if (!AI.textAI().ready) { askForKey('「用中文重讲」要先填 key', AI.textAI().need + '。弄好以后回到这一页再点一次。'); return; }
       const ex = $('.cf-ex', row); ex.hidden = false; ex.className = 'md cf-ex'; ex.innerHTML = '<span class="spin"></span>';
       const around = s.segments.filter(g => g.t >= c.t - 60 && g.t <= c.t + 20).map(g => `[${fmtTime(g.t)}] ${g.en}`).join('\n') || c.near;
+      let wrote = false;
       try {
-        c.explain = await AI.deepseekStream({ system: '你是耐心的商科助教，学生是英语不好的中国留学生。', user: AI.confusedPrompt({ courseName: course && course.name, around }), thinking: false, maxTokens: 1500, purpose: 'chat', onText: t => { ex.innerHTML = md(t); } });
+        c.explain = await AI.write('confused', { courseName: course && course.name, around, near: c.near, at: c.t }, { system: '你是耐心的商科助教，学生是英语不好的中国留学生。', user: AI.confusedPrompt({ courseName: course && course.name, around }), thinking: false, maxTokens: 1500, purpose: 'chat', onText: t => { wrote = true; ex.innerHTML = md(t); } });
         await DB.patch('sessions', id, cur => {
           const item = cur.confused?.[Number(row.dataset.cf)];
           if (!item || item.t !== c.t || item.near !== c.near) return false;
           item.explain = c.explain;
         });
-      } catch (e) { ex.textContent = e.message; }
+      } catch (e) {
+        // 写到一半才出错：写出来的留着看（没写完，不存），原因放在下面
+        if (wrote) ex.insertAdjacentHTML('beforeend', `<div class="msg-why">${esc(e.message)}</div>`); else ex.textContent = e.message;
+      }
     };
   });
   // 显示方式
@@ -4317,6 +4364,13 @@ async function renderSession(id) {
 }
 
 /* ---------- 设置 ---------- */
+/* Claude 的一档模型（主力 / 快的 / 深入回答）。存空字符串 = 用默认的，以后默认换新模型时跟着换 */
+function claudeTier(tier, label, hint) {
+  const now = Claude.modelOf(tier), def = ClaudePrompts.MODELS[tier], list = Object.keys(Claude.MODELS);
+  if (!list.includes(now)) list.push(now);   // 别处带过来的、表里没有的模型：照样显示出来，别悄悄换掉
+  const text = m => { const p = Claude.MODELS[m]; return p ? `${p.name}（输入 $${p.price.in} / 输出 $${p.price.out}）${m === def ? ' · 默认' : ''}` : m; };
+  return `<div class="field"><label for="cl-${tier}">${label}</label><select id="cl-${tier}">${list.map(m => `<option value="${m === def ? '' : esc(m)}" ${m === now ? 'selected' : ''}>${esc(text(m))}</option>`).join('')}</select><span class="hint">${hint}</span></div>`;
+}
 function renderSettings(cat = '') {
   const s = Settings.load();
   const keyField = (id, label, val, hint) => `
@@ -4374,8 +4428,8 @@ function renderSettings(cat = '') {
         <div class="field" style="margin-top:8px"><label for="s-mic">麦克风</label><div class="row"><select id="s-mic" class="grow"><option value="">系统默认麦克风</option>${s.micId ? `<option value="${esc(s.micId)}" selected>上次选的麦克风</option>` : ''}</select><button class="btn small" id="s-mic-scan">列出麦克风</button></div><span class="hint">Mac 外接了麦克风或者用 AirPods 时可以在这里选</span></div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（用 DeepSeek，一节课约几分钱；关掉后可以在录音页手动点）</label>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（<span id="s-autobrief-ai"></span>；关掉后可以在录音页手动点）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（<span id="s-catchup-ai"></span>）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
@@ -4399,6 +4453,12 @@ function renderSettings(cat = '') {
           <option value="pause" ${s.poolFallback === 'pause' ? 'selected' : ''}>暂停翻译，只保留原文</option>
         </select></div>
       </section>
+      <section class="card pad" id="text-ai">
+        <h2>文字 AI 用哪家</h2>
+        <p>管整理笔记、问 AI、重点和测验、课后速览、课上没跟上、课件翻译这些写字的功能。导入扫描件时的识图、导入后自动判断难度也用这一家，会自动花一点钱。上课的实时转写和中文翻译、用录音补转、识别手写不归这里管，照旧。</p>
+        <div class="field"><label for="t-text">现在用</label><select id="t-text"><option value="deepseek">DeepSeek</option><option value="claude">Claude</option></select></div>
+        <div class="row" style="margin-top:10px"><span class="hint grow" id="t-text-st" role="status"></span><button class="btn small primary" id="t-text-go" hidden>换成 Claude</button></div>
+      </section>
       <section class="card pad">
         <h2>DeepSeek（生成笔记）</h2>
         <p>用 V4.1-Flash 读整份课件，生成中英对照笔记。</p>
@@ -4407,6 +4467,22 @@ function renderSettings(cat = '') {
           <div class="field"><label for="m-ds">模型</label><input id="m-ds" type="text" list="dl-ds" value="${esc(s.deepseekModel)}"><span class="hint">deepseek-flash = V4.1-Flash-1017</span></div>
           <label class="switch" style="align-self:end;padding-bottom:10px"><input type="checkbox" id="ds-think" ${s.deepseekThinking ? 'checked' : ''}>先思考再写（更准，慢一点）</label>
         </div>
+      </section>
+      <section class="card pad" id="claude-set">
+        <h2>Claude</h2>
+        <p>到 <a href="https://platform.claude.com" target="_blank" rel="noopener">platform.claude.com</a> 注册、充值，再建一个 API key 贴到下面。它和 claude.ai 的会员是两个账户、分开计费：开了会员，这里照样要另外付钱。</p>
+        ${keyField('k-claude', 'Claude API key', s.claudeKey, '默认只存在这台设备里。点「测试」会真的发一次最小的请求，花不到一分钱人民币。')}
+        <p class="hint" style="margin:14px 0 0">下面的价格是每一百万 token 多少美元。整理一份笔记通常只用几千到几万。</p>
+        <div class="two" style="margin-top:8px">
+          ${claudeTier('main', '主力', '整理笔记、问 AI、重点和测验、速览')}
+          ${claudeTier('fast', '快的', '课上没跟上、查单词，要马上出字。换成 Sonnet 或 Opus 会先想再写，课上可能等不及')}
+          ${claudeTier('deep', '深入回答', '只在问 AI 里打开「深入回答」时用。Opus 5.6 要求账号开着 30 天数据保留，没开会报错；Opus 5.5 没有这个要求')}
+          <div class="field"><label for="cl-cap">花到多少就停（美元）</label><input id="cl-cap" type="number" inputmode="decimal" min="1" step="1" value="${Claude.budget(s).cap}" ${s.claudeBudgetOff ? 'disabled' : ''}>
+            <label class="switch" style="font-size:13px"><input type="checkbox" id="cl-cap-on" ${s.claudeBudgetOff ? '' : 'checked'}>到上限就不再发新请求</label>
+            <span class="hint">从第一次用算起的累计数，到 80% 提醒一次。这台设备自己记的估算，Mac 和 iPad 各算各的：两台都用，就把钱分开设，比如各 50。又充了钱，把上限往上加就行。刚发出去、Claude 还没开始回就停掉的，不知道收没收钱，也按材料长度估一笔算进来。</span></div>
+        </div>
+        <div class="hint" id="cl-spent" style="margin-top:10px"></div>
+        <div class="hint" id="cl-last" style="margin-top:6px"></div>
       </section>
       <section class="card pad" id="cloud">
         <div class="row" style="justify-content:space-between"><h2>云服务（跨设备同步）</h2><span class="pill ${Sync.mode() === 'cloud' ? 'ok' : 'mute'}" id="cl-st">${Sync.mode() === 'cloud' ? '已登录' : '未登录'}</span></div>
@@ -4467,6 +4543,40 @@ function renderSettings(cat = '') {
 
   const bind = (sel, key, fn = v => v) => { const el = $(sel); el.addEventListener('change', () => { Settings.save({ [key]: fn(el.type === 'checkbox' ? el.checked : el.value) }); toast('已保存'); }); };
   bind('#k-gemini', 'geminiKey', v => v.trim()); bind('#k-deepseek', 'deepseekKey', v => v.trim());
+  bind('#k-claude', 'claudeKey', v => v.trim());
+  for (const [tier, field] of Object.entries(Claude.TIERS)) bind('#cl-' + tier, field);
+  bind('#cl-cap-on', 'claudeBudgetOff', on => !on);
+  // 上限：空着算默认的 100；填了但不到 1 的按 1 存，并且说一声（填 0 的人是想少花，不能悄悄变成 100）
+  $('#cl-cap').addEventListener('change', e => {
+    const t = e.target.value.trim(), n = Number(t), low = t !== '' && n < 1;
+    Settings.save({ claudeBudget: low ? 1 : n || 100 });
+    if (low) toast('最低 1 美元，已经按 1 存了。一点都不想花，就把上面「文字 AI 用哪家」换回 DeepSeek。', 7000); else toast('已保存');
+  });
+  // 文字 AI 现在用哪家：填了 Claude key 只提示可以换，不自动换
+  const paintText = () => {
+    const st = Settings.load(), now = AI.textAI(st), has = !!st.claudeKey, want = st.textProvider === 'claude', b = Claude.budget(st);
+    $('#t-text').value = want ? 'claude' : 'deepseek';
+    $('#t-text-go').hidden = want || !has;
+    $('#t-text-st').textContent = now.id === 'claude' ? '现在写字的功能都用 Claude。'
+      : want ? '选了 Claude，但还没填 Claude 的 key，所以现在用的还是 DeepSeek。在下面 Claude 那一栏填好就生效。'
+      : has ? 'Claude 的 key 已经填好了，不过现在用的还是 DeepSeek。想换就点右边，随时能换回来。'
+      : '想换成 Claude，先在下面 Claude 那一栏填 key。';
+    // 上面「讲课录音」那一栏里两个开关的说明：换了一家，价钱也跟着变
+    $('#s-autobrief-ai').textContent = now.id === 'claude' ? '用 Claude，一节课约 0.1 美元' : '用 DeepSeek，一节课约几分钱';
+    $('#s-catchup-ai').textContent = now.id === 'claude' ? '用 Claude 里「快的」那一档，每点一次不到 1 美分。没填 key 或关掉以后，点「没听懂」只记位置' : '用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置';
+    $('#cl-cap').value = b.cap; $('#cl-cap').disabled = !b.on;
+    $('#cl-spent').textContent = b.spent ? `这台设备上，Claude 已经花了${Claude.about(b.spent)}${b.on ? `，上限 $${b.cap}` : ''}。明细在「设置 → 用量和费用」。` : '';
+    const bad = Claude.lastError();
+    $('#cl-last').innerHTML = bad ? `<details><summary>最近一次出错（${esc(new Date(bad.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }))}）</summary>${esc(bad.message)}${bad.detail ? `<br>详情（给开发者看）：${esc(bad.detail)}` : ''}</details>` : '';
+  };
+  const useText = id => {
+    if (id === 'claude' && !Settings.load().claudeKey) { toast('先在下面 Claude 那一栏填 key，再来换', 4000); paintText(); return; }
+    Settings.save({ textProvider: id }); paintText(); toast(id === 'claude' ? '已换成 Claude，从下一次生成开始用' : '已换回 DeepSeek');
+  };
+  $('#t-text').onchange = e => useText(e.target.value);
+  $('#t-text-go').onclick = () => useText('claude');
+  for (const id of ['#k-claude', '#cl-cap', '#cl-cap-on']) $(id).addEventListener('change', paintText);
+  paintText();
   bind('#m-live', 'liveModel', v => v.trim()); bind('#m-smart', 'geminiSmartModel', v => v.trim());
   const setSched = $('#set-sched'); if (setSched) setSched.onclick = () => scheduleModal();
   const setRemind = $('#set-remind'); if (setRemind) setRemind.onchange = async e => {
@@ -4522,7 +4632,7 @@ function renderSettings(cat = '') {
     const id = b.dataset.test, r = $('#' + id + '-r');
     // 先保存输入框里的值
     const v = $('#' + id).value.trim();
-    Settings.save({ [{ 'k-gemini': 'geminiKey', 'k-deepseek': 'deepseekKey' }[id]]: v });
+    Settings.save({ [{ 'k-gemini': 'geminiKey', 'k-deepseek': 'deepseekKey', 'k-claude': 'claudeKey' }[id]]: v });
     r.className = 'result'; r.textContent = '测试中…'; b.disabled = true;
     try {
       if (id === 'k-gemini') {
@@ -4531,11 +4641,19 @@ function renderSettings(cat = '') {
         const missing = want.filter(m => !names.includes(m));
         r.className = 'result ' + (missing.length ? 'bad' : 'ok');
         r.textContent = missing.length ? `key 可用，但这些模型你的账号用不了：${missing.join('、')}。可用的有：${names.filter(n => /flash|live|transcribe/.test(n)).slice(0, 12).join('、')}` : `可用 ✓（找到 ${names.length} 个模型，包括设置里的 3 个）`;
+      } else if (id === 'k-claude') {
+        paintText();
+        const t = await Claude.test();
+        r.className = 'result ok'; r.textContent = `可用 ✓ ${t.name} 有回应，这次花了${Claude.about(t.usd)}。${AI.textAI().id === 'claude' ? '' : '要用它，到上面「文字 AI 用哪家」点「换成 Claude」。'}`;
+        paintText();
       } else {
         const { names, balance } = await AI.testDeepseek();
         r.className = 'result ok'; r.textContent = `可用 ✓ 模型：${names.join('、')}${balance ? ` · 余额 ${balance.total_balance} ${balance.currency}` : ''}`;
       }
-    } catch (e) { r.className = 'result bad'; r.textContent = e.message; }
+    } catch (e) {
+      r.className = 'result bad'; r.textContent = e.message;
+      if (e.detail) r.insertAdjacentHTML('beforeend', `<details><summary class="hint">详情（给开发者看）</summary><div class="hint">${esc(e.detail)}</div></details>`);
+    }
     b.disabled = false;
   });
   $('#t-live').onclick = () => {
@@ -4743,6 +4861,26 @@ function bindR2() {
 
 /* 用量与费用看板 */
 const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', catchup: '课上没跟上', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
+/* Claude 单独一栏。没填过 key、也没用过的人看不到这一栏 */
+function claudeCosts(row) {
+  const s = Settings.load(), b = Claude.budget(s), c = row.claude || {};
+  if (!s.claudeKey && !b.spent) return '';
+  const tk = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(Math.round(n || 0));
+  const label = { ...PURPOSE, ocr: '识别扫描件', docex: '课件讲解', test: '测试 key', cut: '刚发出去就停了（估算）' };
+  const bars = Object.keys(row).filter(k => k.startsWith('cl_')).map(k => ({ t: label[k.slice(3)] || label.other, r: row[k] })).sort((x, y) => y.r.usd - x.r.usd);
+  const top = Math.max(1e-6, ...bars.map(x => x.r.usd));
+  return `<div id="cl-costs" style="margin-top:22px;padding-top:16px;border-top:1px solid var(--line)">
+    <h2>Claude</h2>
+    <div class="cost-tiles">
+      <div class="tile"><div class="tk">累计（所有月份）</div><div class="tv">${Claude.money(b.spent)}</div>
+        ${b.on ? `<div class="bar-track" role="img" aria-label="用了上限的 ${b.pct}%"><i style="width:${Math.min(100, b.pct)}%${b.pct >= 80 ? ';background:var(--danger)' : ''}"></i></div>` : ''}
+        <div class="hint">${!b.on ? '没有设上限' : b.spent >= b.cap ? `已经到上限 $${b.cap}，不再发新请求` : `上限 $${b.cap}，用了 ${b.pct}%`} · <a href="#settings~ai">去调整</a></div></div>
+      <div class="tile"><div class="tk">这个月估算费用</div><div class="tv">${Claude.money(c.usd)}</div><div class="hint">${c.calls || 0} 次 · 输入 ${tk(c.in)} · 缓存读 ${tk(c.read)} · 缓存写 ${tk(c.write)} · 输出 ${tk(c.out)}</div></div>
+    </div>
+    ${bars.length ? `<div class="hint" style="margin:10px 0 4px">这个月花在哪</div><div class="bars">${bars.map(x => `<div class="bar-row"><span>${x.t}</span><div class="bar-track"><i style="width:${Math.max(2, x.r.usd / top * 100)}%"></i></div><b>${x.r.usd < .01 ? '&lt;$0.01' : Claude.money(x.r.usd)}</b><span class="hint">${x.r.calls} 次</span></div>`).join('')}</div>` : '<p class="hint">这个月还没有用过 Claude</p>'}
+    <p class="hint">这是估算：按接口每次报回来的用量和官网标价算，以 Claude Console（platform.claude.com）的账单为准。写到一半停掉的，接口没报思考用了多少，会算少一点；刚发出去、对方还没开始回就停掉的，不知道收没收钱，按材料长度估一笔，可能算多。只算这台设备，别的设备另外记。</p>
+  </div>`;
+}
 function renderCosts() {
   const box = $('#costs'); if (!box) return;
   const all = AI.Costs.all(); const months = Object.keys(all).sort().reverse();
@@ -4769,7 +4907,8 @@ function renderCosts() {
     <details style="margin-top:10px"><summary class="hint">DeepSeek 价格（元 / 百万 tokens，官网调价了就改这里）</summary>
       <div class="row" style="margin-top:8px"><label class="field grow"><span class="hint">输入（没命中缓存）</span><input type="number" step="0.1" id="cs-in" value="${p.miss}"></label><label class="field grow"><span class="hint">输入（命中缓存）</span><input type="number" step="0.01" id="cs-hit" value="${p.hit}"></label><label class="field grow"><span class="hint">输出</span><input type="number" step="0.1" id="cs-out" value="${p.out}"></label></div>
       <p class="hint">可按你的模型和使用时段调整估算单价。</p>
-    </details>`;
+    </details>
+    ${claudeCosts(row)}`;
   $('#cs-m', box).onchange = e => { box.dataset.m = e.target.value; renderCosts(); };
   [['#cs-in', 'dsPriceIn'], ['#cs-hit', 'dsPriceHit'], ['#cs-out', 'dsPriceOut']].forEach(([id, k]) => $(id, box).onchange = e => { Settings.save({ [k]: Number(e.target.value) }); renderCosts(); });
 }
@@ -4860,17 +4999,18 @@ async function importBackup(file) {
 
 
 
+const CLAUDE_IDLE = 'Claude 已填，还没切换';   // 设置首页和开屏检查共用：key 有了，但「文字 AI 用哪家」还是 DeepSeek
 /* 设置分类：首页只放分类卡片，点进去才看到具体设置 */
 const SET_CATS = [
   ['device', '外观和设备', '浅色 / 深色 · Mac 版 / iPad 版'],
   ['schedule', '课表与提醒', '每周上课时间、开课前提醒'],
-  ['ai', 'AI 和 API key', 'Gemini、DeepSeek、生成笔记'],
+  ['ai', 'AI 和 API key', 'Gemini、DeepSeek、Claude、生成笔记'],
   ['translate', '课堂翻译', '模型池、付费回退限制'],
   ['sync', '云同步', 'Mac 和 iPad 之间同步'],
   ['usage', '用量和费用', '这个月花了多少'],
   ['data', '数据和备份', '导出、导入备份'],
 ];
-const SET_ORDER = ['device', 'schedule', 'ai', 'translate', 'ai', 'sync', 'sync', 'usage', 'data']; // 设置页里每个区块属于哪一类（按出现顺序）
+const SET_ORDER = ['device', 'schedule', 'ai', 'translate', 'ai', 'ai', 'ai', 'sync', 'sync', 'usage', 'data']; // 设置页里每个区块属于哪一类（按出现顺序）
 function settingsCategories(cat) {
   const wrap = $('.settings'); if (!wrap) return;
   const secs = $$(':scope > section', wrap);
@@ -4878,16 +5018,16 @@ function settingsCategories(cat) {
   const head = $('.head', view);
   if (!cat || !SET_CATS.some(c => c[0] === cat)) {
     secs.forEach(sec => { sec.hidden = true; });
-    const s = Settings.load(), st = Sync.status();
+    const s = Settings.load(), st = Sync.status(), text = AI.textAI(s), miss = [!s.geminiKey && 'Gemini', text.lack].filter(Boolean);
     const status = {
       device: ({ auto: '跟随系统', light: '浅色', dark: '深色' }[s.theme || 'auto']) + ' · ' + { ipad: 'iPad 版', desktop: 'Mac 版', phone: '手机版' }[Device.kind],
       schedule: Schedule.load().length ? `${Schedule.load().length} 节课${Schedule.remindOn() ? ' · 会提醒' : ''}` : '还没填',
-      ai: s.geminiKey && s.deepseekKey ? '✓ 两个 key 都填了' : `还没填：${[!s.geminiKey && 'Gemini', !s.deepseekKey && 'DeepSeek'].filter(Boolean).join('、')}`,
+      ai: s.geminiKey && text.ready ? '✓ 两个 key 都填了' : [miss.length && '还没填：' + miss.join('、'), !text.ready && !text.lack && CLAUDE_IDLE].filter(Boolean).join(' · '),
       translate: s.blockClassDeepSeek ? '已限制 DeepSeek' : { pool: '模型池', deepseek: 'DeepSeek', gemini: 'Gemini' }[s.translateProvider] || s.translateProvider || '',
       sync: !st.ready ? '还没登录' : st.counts && (st.counts.up + st.counts.down + st.counts.del) ? `${st.counts.up + st.counts.down + st.counts.del} 个没同步` : '✓ 已登录',
       usage: '', data: '',
     };
-    const warn = { ai: !(s.geminiKey && s.deepseekKey), sync: !st.ready };
+    const warn = { ai: !(s.geminiKey && text.ready), sync: !st.ready };
     wrap.insertAdjacentHTML('afterbegin', `<div class="set-cats">${SET_CATS.map(([k, t, d]) => `<a class="set-cat" href="#settings~${k}"><b>${t}</b><small>${d}</small>${status[k] ? `<span class="pill ${warn[k] ? 'warn' : 'mute'}">${esc(status[k])}</span>` : ''}<span class="set-go">›</span></a>`).join('')}</div>`);
     return;
   }
@@ -5035,7 +5175,7 @@ function vocabListHTML(el, terms, files) {
   };
   const ipa = $('#vb-ipa', el);
   if (ipa) ipa.onclick = async () => {
-    if (!Settings.load().deepseekKey) { toast('先去设置里填 DeepSeek key'); return; }
+    if (!AI.textAI().ready) { toast(AI.textAI().need); return; }
     ipa.disabled = true; ipa.textContent = '正在标…';
     try {
       const need = terms.filter(t => !t.ipa).slice(0, 60);
@@ -5355,8 +5495,9 @@ async function splashChecks() {
     return { ok: true, text: '全部读好了' };
   }]);
   steps.push(['AI 服务', async () => {
-    const miss = [!s.deepseekKey && 'DeepSeek', !s.geminiKey && 'Gemini'].filter(Boolean);
-    return miss.length ? { ok: false, text: '还没填 ' + miss.join(' / ') + ' 的 key' } : { ok: true, text: 'DeepSeek · Gemini 都已配置' };
+    const t = AI.textAI(s), miss = [t.lack, !s.geminiKey && 'Gemini'].filter(Boolean);
+    const gaps = [miss.length && '还没填 ' + miss.join(' / ') + ' 的 key', !t.ready && !t.lack && CLAUDE_IDLE].filter(Boolean);
+    return gaps.length ? { ok: false, text: gaps.join(' · ') } : { ok: true, text: t.label + ' · Gemini 都已配置' };
   }]);
   steps.push(['云同步', async () => {
     if (!Sync.ready()) return { ok: false, text: '没登录（登录后 Mac 和 iPad 才同步）' };

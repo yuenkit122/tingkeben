@@ -3149,6 +3149,18 @@ html.is-touch .chat-quick button { min-height: 38px; padding: 6px 13px; font-siz
 #drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick::-webkit-scrollbar { display: none; }
 #drawer .chat-log:not(:has(.chat-empty)) ~ .chat-quick button { flex: none; white-space: nowrap; }
 @media (min-width: 561px) { #drawer .chat-opt { flex: 0 1 auto; } }
+/* 问 AI 的「深入回答」开关（选了 Claude 才有）：自己占一行，说明放不下就换行 */
+#drawer .chat-deeper, .chat-deeper { flex: 1 1 100%; gap: 4px 10px; }
+.chat-deeper label { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 30px; font-size: 13px; cursor: pointer; }
+.chat-deeper b { font-weight: 600; }
+.chat-opt.chat-deeper > span { white-space: normal; min-width: 0; line-height: 1.4; }
+html.is-touch .chat-deeper label { min-height: 38px; font-size: 13.5px; }
+/* 手机上的工作台很矮：多了这一行以后「发送」会被挤出去半截，从聊天记录那块让出来 */
+@media (max-width: 760px) { .chat.compact:has(.chat-deeper:not([hidden])) .chat-log { min-height: 64px; } }
+/* 出错时的原因和详情（错误类型、请求编号） */
+.msg-why { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.msg-why summary { cursor: pointer; }
+html.is-touch .msg-why summary { padding: 8px 0; }
 
 /* ---------- 断网空档：空档句、提示条、「用录音补上这段」 ---------- */
 .cap.gap {

@@ -98,7 +98,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
     <div class="card"><h3>复习和测验</h3><p>按课程出复习题，记录做题进度；主页会列出快到期的作业和测验。</p></div>
     <div class="card"><h3>多设备同步</h3><p>Mac、Windows、iPad 之间自动同步课程、课件、笔记和手写。用你自己建的云，数据只在你手里。可选，不弄也能用。</p></div>
   </div>
-  <div class="note"><b>用之前要知道：</b>听课本本身不收费，但 AI 功能要用你自己申请的 API key：<b>DeepSeek</b>（整理笔记、问 AI、复习，按用量付费，很便宜）是必须的，<b>Gemini</b>（上课实时转写，有免费额度）录音时才需要。怎么申请见下面 <a href="#apikey">申请 API key</a>。网页版 2.5 起默认关闭密钥云同步。旧版登录云服务后可能自动上传密钥，请只使用信任的服务。</div>
+  <div class="note"><b>用之前要知道：</b>听课本本身不收费，但 AI 功能要用你自己申请的 API key：<b>DeepSeek</b>（整理笔记、问 AI、复习，按用量付费，很便宜）和 <b>Claude</b>（管的事一样，更贵，付美元）有一个就行，<b>Gemini</b>（上课实时转写，有免费额度）录音时才需要。怎么申请见下面 <a href="#apikey">申请 API key</a>。网页版 2.5 起默认关闭密钥云同步。旧版登录云服务后可能自动上传密钥，请只使用信任的服务。</div>
 </section>
 
 <section id="download">
@@ -177,7 +177,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
     <summary>装好之后第一次用</summary>
     <div class="body">
       <ol>
-        <li><b>填 API key</b>：设置 → AI 和 API key，填 DeepSeek 的 key，点「测试」看到绿色「可用 ✓」。申请方法见 <a href="#apikey">申请 API key</a>。</li>
+        <li><b>填 API key</b>：设置 → AI 和 API key，填 DeepSeek（或 Claude）的 key，点「测试」看到绿色「可用 ✓」。申请方法见 <a href="#apikey">申请 API key</a>。</li>
         <li><b>拉课件</b>：主页右上角「从 Moodle 同步」，登录学校账号，勾选课程。不是 Monash 的同学：点「新建课程」，把 PDF / PPT 拖进去。</li>
         <li><b>确认麦克风</b>：设置 → 讲课录音 →「扫描麦克风」，能看到设备名就行。</li>
         <li><b>（可选）开云同步</b>：有两台以上设备才需要，见 <a href="#cloud">云同步</a>。</li>
@@ -191,7 +191,7 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
   <p class="sub">API key 是一串密码，听课本用它替你调用 AI。每个人申请自己的，费用也是各付各的。</p>
 
   <details open>
-    <summary>DeepSeek（必须，约 5 分钟）</summary>
+    <summary>DeepSeek（和 Claude 二选一，这个便宜，约 5 分钟）</summary>
     <div class="body">
       <p>整理笔记、问 AI、复习出题、翻译课件都用它。按用量付费，钱直接付给 DeepSeek，平时上课一个月花不了多少。</p>
       <ol>
@@ -206,6 +206,24 @@ footer{margin-top:64px;padding:26px 0 40px;border-top:1px solid var(--line);colo
         <li>测试不通过：先看是不是没充值（余额为 0 调不通），再看 key 有没有复制完整。</li>
         <li>key 等于你的钱包。不要发给别人，不要截图发群；怀疑泄露了就删掉重建。</li>
         <li>花了多少：听课本「设置 → 用量和费用」有估算，准确数字以 DeepSeek 平台的「用量信息」为准。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>Claude（和 DeepSeek 二选一，更贵，付美元）</summary>
+    <div class="body">
+      <p>管的事和 DeepSeek 一样。中国大陆、香港、澳门不在 Claude 的支持地区里，在那边请用 DeepSeek。</p>
+      <ol>
+        <li>打开 <a href="https://platform.claude.com" target="_blank" rel="noopener">platform.claude.com</a>，注册、登录。</li>
+        <li>在 <b>Billing</b> 里充值。它和 claude.ai 的会员是两个账户、分开计费：开了会员，这里也要另外付钱。</li>
+        <li>新建一个 API key（让你选工作区 workspace 的话，选定一个，不要选整个组织），马上复制。</li>
+        <li>回到听课本：设置 → AI 和 API key → 粘贴到「Claude API key」→ 点 <b>测试</b>。测试会真的发一次最小的请求，花不到一分钱。</li>
+        <li><b>还要换过去才会用</b>：在同一页的「文字 AI 用哪家」选 Claude，随时能换回 DeepSeek。</li>
+      </ol>
+      <ul>
+        <li>同一页可以设「花到多少就停」，默认 100 美元，到了就不再发新请求。</li>
+        <li>key 等于你的钱包。不要发给别人，不要截图发群；怀疑泄露了就删掉重建。</li>
       </ul>
     </div>
   </details>

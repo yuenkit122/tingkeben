@@ -18,7 +18,7 @@ function makeEnv(over = {}) {
   const env = {
     settings: { deepseekKey: 'test-key-not-real', autoBrief: true },
     store: { sessions: new Map(), courses: new Map() },
-    calls: [], patches: [], events: [], jobs: [],
+    calls: [], asked: [], patches: [], events: [], jobs: [],
     reply: () => '{}',
   };
   const sandbox = {
@@ -45,6 +45,9 @@ function makeEnv(over = {}) {
         if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch (e) {} }
         throw new Error('AI 返回的格式不对，再点一次重新生成。');
       },
+      // 分流：真的在 ai.js（textAI / write）。这里记下给 Claude 的那份材料，请求照样走下面的假 deepseekStream
+      textAI: (s = env.settings) => (s.textProvider === 'claude' && s.claudeKey ? { id: 'claude', label: 'Claude', ready: true, need: '' } : { id: 'deepseek', label: 'DeepSeek', ready: !!String(s.deepseekKey || '').trim(), need: String(s.deepseekKey || '').trim() ? '' : s.claudeKey ? '先去设置里把「文字 AI 用哪家」换成 Claude' : '先去设置里填 DeepSeek key' }),
+      write(id, params, ds) { env.asked.push({ id, params: typeof params === 'function' ? params() : params }); return this.deepseekStream(ds); },
       deepseekStream: async opts => {
         env.calls.push(opts);
         const out = await env.reply(opts, env.calls.length);
@@ -359,6 +362,9 @@ const goodRaw = () => ({
   const nokey = makeEnv(); nokey.settings.deepseekKey = '';
   h = nokey.Brief.html(makeSession(40));
   assert.match(h, /<a class="btn" href="#settings~ai">先去设置填 DeepSeek key<\/a>/); assert.ok(!/bf-go/.test(h));
+  // Claude 的 key 填好了但没换过去：说清楚要去换；换过去以后能用，花费写美元
+  nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40)), /去设置里选好 AI/);
+  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.1 美元/);
   // 出错（还没有速览）
   h = Brief.html(makeSession(40), { error: '连不上 <DeepSeek> & "网络"' });
   assert.match(h, /brief-empty/); assert.match(h, /id="bf-go"/);
@@ -700,6 +706,16 @@ const goodRaw = () => ({
   assert.notEqual(p4, p1, '跑完以后再点是新的一次');
   await p4; assert.equal(env.calls.length, 3);
   console.log('OK generate 并发：同一段录音同时只跑一个');
+
+  /* ---------- 给 Claude 的材料：和提示词里拼的是同一份，只是分好类 ---------- */
+  {
+    const e = makeEnv(); e.store.sessions.set('ses1', makeSession(40)); e.reply = () => JSON.stringify(goodRaw());
+    await e.Brief.generate(makeSession(40), { id: 'c1', name: 'Financial Accounting' });
+    const { id, params: p } = e.asked[0], user = e.calls[0].user;
+    assert.equal(id, 'brief'); assert.equal(p.courseName, 'Financial Accounting'); assert.equal(p.compact, false); assert.equal(p.sampled, false); assert.equal(p.n, 40);
+    assert.ok(p.text && user.includes('转写：\n' + p.text + '\n'), '转写一字不差'); for (const k of ['day', 'marks']) if (p[k]) assert.ok(user.includes(p[k]), k);
+    console.log('OK 换成 Claude 时交过去的材料和原来一样');
+  }
 
   /* ---------- 真的 ai.js 的 deepseekStream：心跳和思考内容会触发 onAlive，被掐断会经 onFinish 告诉调用方 ---------- */
   {
