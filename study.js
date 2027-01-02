@@ -3953,9 +3953,11 @@ const Chat = (() => {
       // 最多存 80 条。用 Claude 时一次删 8 条，不是每问一次删 2 条：开头老在变的话，聊天记录那一段就读不到缓存
       const extra = store.chat.length - 80;
       if (extra > 0) store.chat = store.chat.slice(claude ? Math.ceil(extra / 8) * 8 : extra);
+      const stay = follow;   // 他一直跟着最新的字走：写完冒出来的「复制 / 重新回答 / 追问」也跟到底，不用再自己往下滑
       busy = null; follow = false;
       if (wiped()) store.chat = [];   // 在别的聊天框里清空的：手上这份也要空，不然以后整条写回去又回来了
       if (extra > 0 || wiped() || restored || !log.isConnected) paint(); else settle();   // 旧回答放回来时，问题下面写的范围也要跟着换回去，所以整段重画
+      if (stay && !restored) { jump(1e7); down(); }
       sayNow(ending);
       // 先存库，再放开「正在回答」：别的聊天框（抽屉关了又开）要等库里有了这一问一答才去读。
       // 期间被清空过就不存了：清空那边已经把空的聊天记录存进库，这里再存会把这次的问题写回去

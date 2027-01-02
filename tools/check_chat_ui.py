@@ -343,7 +343,16 @@ def check_scroll(browser, base):
     p.wait_for_timeout(350)
     q = run("(() => { const q = [...document.querySelectorAll('#chat-log .msg.user')].pop().getBoundingClientRect(); return q.top - document.querySelector('#chat-log').getBoundingClientRect().top; })()")
     assert 0 <= q <= 40 and gap() > 300, f'重新打开要停在最后一问的开头，现在离顶 {q}'
-    w.close('滚动：新问题钉在顶上、默认不跟、点「↓」才跟；3 / 6 / 25 / 40px 往上滚都不被拽回；写完不跳；重新打开停在最后一问')
+    # 一直跟着走到写完：下面冒出来的「复制 / 重新回答」也要露出来，不用自己再往下滑
+    Say.play(('text', FILL + '\n\n' + FILL + '\n\n第三问写到一半'), ('wait', 'z'), ('text', '。写完了。' + NEXT))
+    w.ask('第三问', 0)
+    grown('第三问写到一半')
+    p.click('.chat-down')
+    Say.go('z')
+    p.wait_for_function(DONE, arg=6)
+    p.wait_for_timeout(150)
+    assert gap() <= 2, f'跟着走的时候写完了，下面的按钮要露出来，现在离底 {gap()}'
+    w.close('滚动：新问题钉在顶上、默认不跟、点「↓」才跟；3 / 6 / 25 / 40px 往上滚都不被拽回；写完不跳，跟着走的跟到底；重新打开停在最后一问')
 
 
 # ======================================================================
