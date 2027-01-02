@@ -258,11 +258,11 @@ const slowGroq = (rest = {}) => id => (id === 'groq' ? { hang: true } : rest[id]
   // 10. 均衡节奏：额度宽裕时不等第二句
   {
     const go = async (used, opt) => { const w = world(id => say(200, id), { ...opt, settings: { translatePace: 'balanced', poolOff: off('groq', 'gemini2'), ...opt?.settings } }); if (used) w.used(used); const s = w.begin(); s.onFinalText('Assets equal liabilities plus equity.'); await w.advance(100); const n = w.calls.length; await w.advance(1600); s.closed = true; return [n, w.calls.length]; };
-    assert.deepEqual(await go(), [1, 1], '宽裕：一句马上翻'); assert.deepEqual(await go({ groq: 955 }), [1, 1], '还剩 500 次');
-    assert.deepEqual(await go({ groq: 956 }), [0, 1], '只剩 499 次：照旧等第二句，停顿 1.5 秒才发'); assert.deepEqual(await go(null, { settings: { poolOff: off('groq') } }), [0, 1], '只有一家免费的能用');
+    assert.deepEqual(await go(), [1, 1], '宽裕：一句马上翻'); assert.deepEqual(await go({ groq: 455 }), [1, 1], '还剩 1000 次');
+    assert.deepEqual(await go({ groq: 456 }), [0, 1], '只剩 999 次：照旧等第二句，停顿 1.5 秒才发'); assert.deepEqual(await go(null, { settings: { poolOff: off('groq') } }), [0, 1], '只有一家免费的能用');
     assert.deepEqual(await go(null, { settings: { translateProvider: 'deepseek', deepseekKey: 'k' } }), [0, 1], '只用 DeepSeek 不算宽裕'); assert.deepEqual(await go(null, { settings: { translatePace: 'saver' } }), [0, 0], '省额度档不变'); assert.deepEqual(await go(null, { flags: { easyPace: 0 } }), [0, 1], '开关关掉就是老节奏');
   }
-  console.log('OK 均衡节奏：免费额度还剩 500 次以上、有两家能用时一句一翻，否则照旧两句一起翻');
+  console.log('OK 均衡节奏：免费额度还剩 1000 次以上、有两家能用时一句一翻，否则照旧两句一起翻');
 
   // 11. 和录音、听写那一组对得上：开关在同一张表里；翻译记的数进得了「这节课的速度」，名字、单位都对
   {

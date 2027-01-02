@@ -191,5 +191,18 @@ const Timeline = (() => {
     return count;
   }
 
-  return { parse, fmt, indexAt, snap, chapterAt, split, linkify };
+  /* 一段录音的每一行，给「复制全文」、资料包和 AI 用：句子，加上收不到声音的那几段（record.micLost，按时间插进去，写法和「没有听出字」一样）。
+     不写的话，看的人和 AI 都会以为那几十秒没讲东西。没有这种时段就是原来的 segments */
+  function rows(s) {
+    const segs = (s && s.segments) || [], lost = (s && Array.isArray(s.micLost) ? s.micLost : []).filter(m => m && Number(m.secs) > 0);
+    if (!lost.length) return segs;
+    const add = lost.map(m => {
+      const n = Number(m.secs), zh = n < 90 ? Math.round(n) + ' 秒' : Math.round(n / 60) + ' 分钟', en = n < 90 ? Math.round(n) + ' seconds' : Math.round(n / 60) + ' minutes';
+      return { t: Number(m.t) || 0, gap: true, lost: true, status: 'done', en: `[No sound was received for about ${en} here, so nothing was recorded.]`, zh: `（这里约 ${zh}没收到声音，没有录到）` };
+    }).sort((a, b) => a.t - b.t), out = [];
+    for (const g of segs) { while (add.length && add[0].t <= (Number(g.t) || 0)) out.push(add.shift()); out.push(g); }
+    return out.concat(add);
+  }
+
+  return { parse, fmt, indexAt, snap, chapterAt, split, linkify, rows };
 })();

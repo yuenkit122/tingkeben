@@ -16,6 +16,7 @@ const CatchUp = (() => {
   const LATER = '已经记下位置，下课后可以在回看页用中文重讲。';
   const GAP_NOTE = '（这里有一段因为断网没有转写出来）';
 
+  const help = () => (typeof ICON !== 'undefined' ? ICON.help : '');
   const escHTML = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clock = s => { s = Math.max(0, Math.round(Number(s) || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
   const flat = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -177,7 +178,7 @@ const CatchUp = (() => {
         box._sig = sig;
         box.className = 'catchup cu-min';
         const label = c.status === 'wait' ? '正在看老师刚才讲了什么…' : c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : '中文要点';
-        box.innerHTML = `<div class="cu-bar"><button type="button" class="cu-head" data-cu-open aria-expanded="false" aria-label="展开刚才的中文要点"><span class="cu-title">❓ ${escHTML(when)} ${label}</span><span class="cu-x">展开</span></button>`
+        box.innerHTML = `<div class="cu-bar"><button type="button" class="cu-head" data-cu-open aria-expanded="false" aria-label="展开刚才的中文要点"><span class="cu-title">${help()}${escHTML(when)} ${label}</span><span class="cu-x">展开</span></button>`
           + `<button type="button" class="cu-gone" data-cu-gone aria-label="关掉这一条（下课后在回看页还能看到）" title="关掉这一条">×</button></div>`;
       }
       box.hidden = false;
@@ -193,7 +194,7 @@ const CatchUp = (() => {
       const title = c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : (many ? '都记下了' : '记下了') + ' · 老师刚才在讲';
       const foot = c.status === 'done' ? 'AI 按刚才的转写写的，可能有错。已经存好，下课后在回看页「没听懂的地方」还能看到。'
         : c.status === 'write' ? 'AI 按刚才的转写写的，可能有错。' : '';
-      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">❓ ${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
+      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">${help()}${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
         + `<div class="cu-body">${c.status === 'wait' ? '<div class="cu-wait"><span class="spin"></span><span>' + (c.thinking ? 'AI 正在想，想好了再写，会慢一些…' : '正在看老师刚才这一两分钟讲了什么…') + '</span></div>' : ''}<div class="cu-text"></div><div class="cu-msg"></div>${foot ? `<div class="cu-foot">${foot}</div>` : ''}</div>`;
       try { const body = box.querySelector('.cu-body'); if (body) body.onscroll = () => moreBelow(box); } catch (e) {}
     }

@@ -18,6 +18,7 @@ const Brief = (() => {
   const html0 = x => String(x == null ? '' : x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const E = x => (typeof esc === 'function' ? esc(x) : html0(x));
   const fmt = t => Timeline.fmt(t);
+  const spark = () => (typeof ICON !== 'undefined' ? ICON.spark : '');
   const one = x => (typeof x === 'string' || typeof x === 'number' ? String(x) : '').replace(/\s+/g, ' ').trim();
   const clip = (x, n) => { const s = one(x); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
   const list = x => (Array.isArray(x) ? x : []);
@@ -40,10 +41,10 @@ const Brief = (() => {
   function transcript(s, budget = 240000) {
     budget = Math.max(200, Number(budget) || 240000);
     const rows = [];   // { head, body, keep }  keep = 带标记的句子 / 空档，抽样时全留
-    for (const g of list(s && s.segments)) {
+    for (const g of typeof Timeline !== 'undefined' && Timeline.rows ? Timeline.rows(s) : list(s && s.segments)) {
       if (!g) continue;
       const head = `[${fmt(g.t)}]`;
-      if (g.gap) { rows.push({ head, body: g.unsure ? '（这里有一段没有听出字，可能没人讲话）' : '（这里有一段因为断网没有转写）', keep: true }); continue; }
+      if (g.gap) { rows.push({ head, body: g.lost ? '（这里有一段没收到声音，没有录到）' : g.unsure ? '（这里有一段没有听出字，可能没人讲话）' : '（这里有一段因为断网没有转写）', keep: true }); continue; }
       const en = one(g.en);
       if (!en) continue;
       const tags = (g.important ? '【老师强调】' : '') + (g.starred ? '【学生标记重点】' : '') + (g.confused ? '【学生没听懂】' : '');
@@ -386,7 +387,7 @@ const Brief = (() => {
     if (!b) {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
       const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${/Claude/.test(who().need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
-      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">✨ 课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${who().id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
+      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">${spark()}课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${who().id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';
@@ -401,7 +402,7 @@ const Brief = (() => {
         <ul class="brief-points">${points.map(p => `<li>${tref(p.t)}<span>${E(p.text)}</span></li>`).join('')}</ul>` : ''}${todoBlock}</div>` : '';
     return `<section class="card pad brief${folded ? ' folded' : ''}" id="s-brief">
   <div class="brief-head">
-    <b class="brief-title">✨ 课后速览</b><span class="hint brief-meta">AI 整理 · 以转写原文为准</span><span class="grow"></span>
+    <b class="brief-title">${spark()}课后速览</b><span class="hint brief-meta">AI 整理 · 以转写原文为准</span><span class="grow"></span>
     <button class="btn small ghost" id="bf-redo"${off}>${busy ? '正在整理…' : '重新整理'}</button>
     <button class="btn small ghost" id="bf-fold" aria-expanded="${folded ? 'false' : 'true'}">${folded ? '展开' : '收起'}</button>
   </div>${stale(s) && !busy ? `

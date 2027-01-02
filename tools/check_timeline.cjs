@@ -246,4 +246,17 @@ root = el('div', '', '（录音 12:30）'); root.ownerDocument = null;
 assert.equal(Timeline.linkify(root, {}), 0, '没有 document 时不报错');
 console.log('OK linkify：换成 .tref 按钮、跳过 code / pre / a / button / .tref、不重复换');
 
+/* rows：收不到声音的时段（micLost）按时间插一行；没有就原样返回 */
+{
+  const segs = [{ t: 0, en: 'a' }, { t: 100, en: 'b' }, { t: 160, en: 'c' }], lost = Object.freeze([{ t: 400, secs: 150 }, { t: 120, secs: 35.4 }, null, { t: 5 }]);
+  assert.equal(Timeline.rows({ segments: segs }), segs); assert.equal(Timeline.rows({ segments: segs, micLost: [] }), segs); same(Timeline.rows(null), []); same(Timeline.rows({ micLost: '坏的' }), []);
+  const out = Timeline.rows({ segments: segs, micLost: lost });
+  same(out.map(g => [g.t, g.zh || g.en]), [[0, 'a'], [100, 'b'], [120, '（这里约 35 秒没收到声音，没有录到）'], [160, 'c'], [400, '（这里约 3 分钟没收到声音，没有录到）']]);
+  assert.ok(out[2].gap && out[2].lost); assert.equal(segs.length, 3, '原来的转写不动');
+  console.log('OK rows：没收到声音的时段按时间占一行');
+}
+// 复制全文、AI 资料包、速览、问 AI 都要走 rows，不然看的人以为那一段没讲东西
+for (const [f, re] of [['app.js', /function sessionTranscript\(s\) \{\s*return Timeline\.rows\(s\)/], ['export.js', /return Timeline\.rows\(s\)\.map/], ['brief.js', /Timeline\.rows\(s\)/], ['study.js', /Timeline\.rows\(s\)/]])
+  assert.match(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), re, f);
+
 console.log('全部通过：check_timeline');

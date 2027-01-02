@@ -220,10 +220,12 @@ const checks = {
   },
 
   async 缺口不被冲掉_停止后还能再存() {
-    // 还在用旧版的设备改了标题传上来：云端那份没有这几栏，本机的要留着；缺口永远以本机为准
-    const body = /const keep = \{\};[\s\S]*?Object\.assign\(cur, r, keep\);/.exec(read('sync.js'))[0], apply = (cur, r) => { new Function('o', 'r', 'cur', body)({ store: 'sessions' }, r, cur); return cur; };
+    // 还在用旧版的设备改了标题传上来：云端那份没有这几栏，本机的要留着；声音在本机的，缺口只信本机
+    const body = /const keep = \{\}, holes = [\s\S]*?Object\.assign\(cur, r, keep\);\n.*holes;? ?\}?.*/.exec(read('sync.js'))[0], apply = (cur, r, sound = true) => { new Function('o', 'r', 'cur', 'sound', body)({ store: 'sessions' }, r, cur, sound); return cur; };
     const here = { id: 's', title: '旧', audioHoles: [{ idx: 1, secs: 20, t: 20 }], micLost: [{ t: 5, secs: 9 }], perf: { v: 1 } };
     assert.deepEqual(apply({ ...here }, { id: 's', title: '新' }), { ...here, title: '新' }); assert.deepEqual(apply({ ...here }, { id: 's', audioHoles: [], perf: { v: 2 } }), { id: 's', audioHoles: here.audioHoles, micLost: here.micLost, perf: { v: 2 } });
+    // 本机补存好了（缺口已经划掉）：别处的旧记录不能把它带回来。声音不在这台设备上：照云端的来，云端没有就不留旧的
+    assert.deepEqual(apply({ id: 's' }, { id: 's', audioHoles: here.audioHoles }), { id: 's' }); assert.deepEqual(apply({ id: 's', audioHoles: here.audioHoles }, { id: 's' }, false), { id: 's' }); assert.deepEqual(apply({ id: 's' }, { id: 's', audioHoles: here.audioHoles }, false), { id: 's', audioHoles: here.audioHoles });
     // 停止时存储还满着：不吭声就丢的话，用户以为还能补。声音留在内存里，清出空间以后能再存，缺口跟着划掉
     let full = true; const W = await world({ minutes: 2, settings: { saveAudio: true }, failPut: (t, o) => t === 'audio' && o.idx > 0 && full }); await W.to(50); const p = W.s.stop(); await W.to(60); await p;
     const id = W.s.record.id; assert.equal(W.s.unsavedAudio(), 30); assert.equal(W.store.sessions.get(id).audioHoles.length, 2); assert.equal(await W.s.saveLeftAudio(), 30, '还满着：一秒都没少'); assert.equal(W.store.sessions.get(id).audioHoles.length, 2);
@@ -367,6 +369,23 @@ const checks = {
       const out = got.miss.filter(w => !got.gaps.some(g => w.from / 1000 >= g.t - 3 && w.to / 1000 <= g.t + g.gapSecs + 3)).reduce((a, w) => a + (w.to - w.from) / 1000, 0); assert.ok(got.secs > 5 && got.gaps.length === 1 && out < got.secs / 2, `连上 ${up} 秒又断：丢 ${got.secs.toFixed(0)} 秒，记号外 ${out.toFixed(0)} 秒 ${JSON.stringify(got.gaps.map(g => [g.t, g.gapSecs]))}`);
     }
     console.log(`OK 「连接断开」记号：丢 3 秒以上才留，${n} 次假死长短都对得上，课后能补转；没人讲话时改说「没有听出字」；旧连接只补上一部分时记号留着`);
+  },
+
+  async 断网时的标记() {
+    // 断网 50 秒，中间点「重点」「没听懂」：补听出来以后，标记挪到点的那一刻说的那句，不留在断网前的最后一句上
+    for (const seed of [1, 2, 3]) {
+      const W = await world({ seed, minutes: 4 }); let before, a, b; W.at(100, () => W.cut(true)); W.at(128, () => { before = W.s.segments.at(-1); a = W.s.mark(); assert.ok(before.starred); }); W.at(136, () => { b = W.s.confused(); }); W.at(150, () => W.cut(false));
+      await W.to(225); const at = t => W.s.segments.filter(g => g.t <= t).at(-1), star = W.s.segments.filter(g => g.starred), conf = W.s.segments.filter(g => g.confused);
+      assert.equal(star.length, 1); assert.equal(conf.length, 1); assert.ok(!star[0].gap && star[0] !== before && !before.starred && !before.confused, '不留在断网前那句上');
+      assert.equal(star[0], at(a)); assert.equal(conf[0], at(b)); assert.ok(a - star[0].t < 15, `点在 ${a}，标在 ${star[0].t}`);
+      assert.equal(W.s.record.highlights[0].near, star[0].en); assert.ok(W.s.record.confused[0].near.includes(conf[0].en)); assert.equal(W.s.lateFlags.length, 0);
+      // 平时：还是标在最后一句上，当场就定，不等
+      const last = W.s.segments.at(-1); W.s.mark(); assert.ok(last.starred); assert.equal(W.s.lateFlags.length, 0);
+    }
+    // 断着网就停止了：能挪就挪，挪不了留在原处，不报错也不丢
+    const W = await world({ seed: 4, minutes: 3 }); W.at(100, () => W.cut(true)); W.at(125, () => W.s.mark()); await W.to(130); const p = W.s.stop(); await W.to(175); await p;
+    const rec = W.store.sessions.get(W.s.record.id); assert.equal(rec.highlights.length, 1); assert.equal(rec.segments.filter(g => g.starred).length, 1);
+    console.log('OK 断网时点的「重点」「没听懂」：补听以后挪到点的那一刻的那句；平时不变；断着网停止也不丢');
   },
 
   async 这节课的速度() {

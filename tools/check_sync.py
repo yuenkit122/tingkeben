@@ -590,11 +590,44 @@ def run_pair(browser):
     print('OK 第一次动待办、另一台只改标题：两台和云端一致，日期完整留在冲突副本里')
 
 
+def run_holes(browser):
+    """录音有一块没存进本机（audioHoles）→ 补存成功 → 同步 → 另一台改名 → 再同步：缺口不能复活。页面上提示不提示见 check_ui.py。"""
+    w = Pair(browser)
+    w.A.ev("""async () => {
+      for (const i of [0, 1, 3]) await DB.put('audio', { id: 's1_000' + i, sessionId: 's1', idx: i, blob: new Blob([new Int16Array(16000 * 20)]) });
+      await DB.patch('sessions', 's1', x => { x.hasAudio = true; x.duration = 80; x.audioHoles = [{ idx: 2, secs: 20, t: 40 }]; });
+    }""")
+    w.step()
+    w.quiet('有缺口')
+    assert w.A.get()['audioHoles'] == w.B.get()['audioHoles'] == [{'idx': 2, 'secs': 20, 't': 40}]
+    # 补存好了：那一块进了本机，缺口划掉（live.js 的 saveLeftAudio 就是这么做的）
+    w.A.ev("""async () => {
+      await DB.put('audio', { id: 's1_0002', sessionId: 's1', idx: 2, blob: new Blob([new Int16Array(16000 * 20)]) });
+      await DB.patch('sessions', 's1', x => { delete x.audioHoles; });
+    }""")
+    w.step()
+    w.quiet('补存以后')
+    assert 'audioHoles' not in w.B.get(), '没有声音的那台还留着旧缺口，改个名就会把它传回去'
+    w.B.rename('第 5 周（B 改名）')
+    w.step()
+    w.quiet('改名以后')
+    a = w.A.get()
+    assert a['title'] == '第 5 周（B 改名）' and 'audioHoles' not in a, ('缺口复活了', a.get('audioHoles'))
+    # 就算云端真来了一份带旧缺口的（别的旧版设备传的）：声音在本机，只信本机；那块声音其实在的也不提示
+    w.B.ev("() => DB.patch('sessions', 's1', x => { x.audioHoles = [{ idx: 2, secs: 20, t: 40 }]; })")
+    w.step()
+    w.run('BABA')
+    assert 'audioHoles' not in w.A.get(), '别处的旧缺口不能盖到有声音的这台上'
+    w.close()
+    print('OK 录音缺口：补存成功后来回同步、另一台改名、别处传来旧缺口，都不复活')
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         chromium = pw.chromium.launch(headless=True)
         try:
             run(chromium)
             run_pair(chromium)
+            run_holes(chromium)
         finally:
             chromium.close()

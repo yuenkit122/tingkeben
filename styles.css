@@ -120,7 +120,7 @@ main {
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field label { font-size: 13px; font-weight: 600; color: var(--muted); }
 .field .hint { font-size: 12px; color: var(--faint); }
-input[type=text], input[type=search], input[type=password], input[type=date], input[type=number], select, textarea {
+input[type=text], input[type=search], input[type=password], input[type=date], input[type=datetime-local], input[type=number], select, textarea {
   width: 100%; min-height: 42px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--paper);
 }
 select { padding-right: 30px; text-overflow: ellipsis; overflow: hidden; } /* Safari：选项文字太长时，超出框的那截会把整页撑宽，能左右拖 */
@@ -219,7 +219,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .thinking { color: var(--muted); font-size: 14px; display: flex; gap: 10px; align-items: center; padding: 10px 0; }
 .thinking details { font-size: 13px; }
 .thinking pre { white-space: pre-wrap; max-height: 180px; overflow: auto; font-family: var(--font); color: var(--faint); }
-.spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 1s linear infinite; flex: none; }
+.spin { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 1s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- 实时转写 ---------- */
@@ -422,14 +422,14 @@ html.is-touch .cap .failed::after { content: ""; position: absolute; inset: -11p
 .ask-head { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .ask-head h1 { flex: none; white-space: nowrap; }
 .ask-head select { width: auto; max-width: 340px; min-width: 0; text-overflow: ellipsis; }
-.ask-page { --chat-bg: var(--paper); height: calc(100vh - 100px); height: calc(100dvh - 100px); min-height: 420px; margin: -8px 0 -48px; }
+.ask-page { --chat-bg: var(--paper); height: calc(100vh - 100px - var(--rec, 0px)); height: calc(100dvh - 100px - var(--rec, 0px)); min-height: 420px; margin: -8px 0 -48px; }
 @media (max-width: 760px) {
   .ask-head { gap: 6px; }
   .ask-head h1 { font-size: 20px; }
   .ask-head .grow { display: none; }
   .ask-head select { flex: 1 1 0; }
   .ask-head .chat-tool span { display: none; }
-  .ask-page { height: calc(100vh - 150px - env(safe-area-inset-bottom)); height: calc(100dvh - 150px - env(safe-area-inset-bottom)); margin: -10px -14px -20px; }
+  .ask-page { height: calc(100vh - 150px - env(safe-area-inset-bottom) - var(--rec, 0px)); height: calc(100dvh - 150px - env(safe-area-inset-bottom) - var(--rec, 0px)); margin: -10px -14px -20px; }
 }
 .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 100vw); z-index: 30; background: var(--sheet); border-left: 1px solid var(--line); box-shadow: -8px 0 30px rgba(0,0,0,.08); display: flex; flex-direction: column; transform: translateX(100%); transition: transform .2s ease; padding-top: env(safe-area-inset-top); }
 .drawer.open { transform: none; }
@@ -439,7 +439,7 @@ html.is-touch .cap .failed::after { content: ""; position: absolute; inset: -11p
 /* ---------- 课件查看 ---------- */
 .doc-tools { display: flex; gap: 8px; align-items: center; padding: 6px 0 8px; }
 .doc-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
-.doc-body > *, .board-pages > *, .dbody > *, .points > *, .exam > * { flex-shrink: 0; }
+.doc-body > *, .board-pages > *, .dbody > *, .dk-pane > *, .points > *, .exam > * { flex-shrink: 0; }
 .pdfpage { background: #fff; border-radius: 4px; box-shadow: var(--shadow); min-height: 200px; aspect-ratio: 4 / 3; display: grid; place-items: center; }
 .pdfpage:has(canvas) { aspect-ratio: auto; min-height: 0; }
 .pdfpage canvas { width: 100%; display: block; border-radius: 4px; }
@@ -478,6 +478,8 @@ body.desk-mode .wrap { max-width: none; gap: 0; }
 #dk-doc { padding: 6px 10px; }
 #dk-doc .doc-body { padding-bottom: 20px; }
 #dk-right { padding: 10px; }
+.dk-pane { display: contents; }   /* 右栏的「问 AI」和「录音」各占一个，只露一个；排版上当它不存在 */
+.dk-live-acts { display: flex; gap: 8px; margin-left: auto; }
 .dk-rec { display: flex; gap: 14px; align-items: center; padding: 10px 4px; }
 .dk-live-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
 .recbtn.small { width: 38px; height: 38px; } .recbtn.small svg { width: 18px; height: 18px; }
@@ -2878,20 +2880,21 @@ h1 .ren-x:hover { opacity: 1; }
   .speech-controls { grid-template-columns:minmax(0,1fr); padding:10px; }
 }
 .mic-signal { padding:8px 12px; color:var(--warn); background:var(--sheet); border:1px solid var(--line); border-radius:10px; }
-/* 录音时，字幕和灰色草稿始终在底部导航上方。长课只滚动字幕区域。 */
+/* 录音时，字幕和灰色草稿始终在底部导航上方。长课只滚动字幕区域。
+   live-on / live-focus 由 app.js 的 liveLayout 加在 .app 上。别改回 :has()：那样每改一次计时、每来一句字幕，整节课的字幕都要重算一遍样式 */
 @media screen {
-  main:has(#view > .live-top) { padding-bottom:12px; }
-  #view:has(> .live-top) { height:calc(100dvh - max(24px,env(safe-area-inset-top)) - 16px); gap:12px; }
-  #view:has(> .live-top) > :not(.live-sheet) { flex-shrink:0; }
+  .app.live-on main { padding-bottom:12px; }
+  .app.live-on #view { height:calc(100dvh - max(24px,env(safe-area-inset-top)) - 16px - var(--tray,0px)); gap:12px; }   /* --tray：左下角有进度卡时让出的高度，见 study.js 的 trayPlace */
+  .app.live-on #view > :not(.live-sheet) { flex-shrink:0; }
   #view > .live-sheet { flex:1 1 0; min-height:180px; overflow:hidden; }
   .live-sheet #captions { flex:1; min-height:90px; max-height:none; }
   .live-sheet #interim { flex:none; max-height:30%; overflow-y:auto; overflow-wrap:anywhere; }
-  .live-sheet #interim:has(> [hidden] + [hidden]) { display:none; }
+  .live-sheet #interim.blank { display:none; }
   .live-sheet .only-en ~ #interim .d-en { font-size:var(--cap,20px); }
 }
 @media screen and (max-width:760px) {
-  main:has(#view > .live-top) { padding-bottom:calc(76px + env(safe-area-inset-bottom)); }
-  #view:has(> .live-top) { height:calc(100dvh - max(24px,env(safe-area-inset-top)) - 80px - env(safe-area-inset-bottom)); gap:9px; }
+  .app.live-on main { padding-bottom:calc(76px + env(safe-area-inset-bottom)); }
+  .app.live-on #view { height:calc(100dvh - max(24px,env(safe-area-inset-top)) - 80px - env(safe-area-inset-bottom) - var(--tray,0px)); gap:9px; }
   .live-sheet #interim { padding:6px 14px 10px; }
   .live-sheet .cap { padding:8px 12px; gap:7px; grid-template-columns:minmax(40px,max-content) minmax(0,1fr); }
 }
@@ -2901,7 +2904,7 @@ h1 .ren-x:hover { opacity: 1; }
 .interpret-setup .hint { flex-basis:100%; line-height:1.55; }
 .interpret-modes { display:flex; padding:3px; background:var(--paper-2); border:1px solid var(--line); border-radius:12px; }
 .interpret-modes .btn { flex:auto; border:0; background:transparent; box-shadow:none; color:var(--muted); min-height:36px; padding:4px 17px; }
-.interpret-modes .btn[aria-pressed="true"],.interpret-bar .btn[aria-pressed="true"] { background:var(--accent); color:var(--accent-ink); }
+.interpret-modes .btn[aria-pressed="true"],.interpret-bar .btn[aria-pressed="true"] { background:var(--accent-fill); color:var(--accent-ink); }
 .interpret-setup select,.interpret-bar select { width:auto; min-height:38px; max-width:100%; padding-block:5px; font-size:14px; }
 .interpret-bar { padding:0 4px; font-size:14px; flex-shrink:0; }
 .interpret-bar .btn { min-height:38px; }
@@ -2942,24 +2945,24 @@ h1 .ren-x:hover { opacity: 1; }
 #dk-right .guard-row .hint { flex-basis:100%; }
 /* 只在录音页面生效。切换路由、停止录音后自然恢复导航，无需改全局设置。 */
 @media screen {
-  .app:has(#l-focus[aria-pressed="true"]) { grid-template-columns:minmax(0,1fr) !important; }
-  .app:has(#l-focus[aria-pressed="true"]) :is(#side,#tabbar,#syncdot,#gnav,.live-course) { display:none !important; }
-  .app main:has(#l-focus[aria-pressed="true"]) {
+  .app.live-focus { grid-template-columns:minmax(0,1fr) !important; }
+  .app.live-focus :is(#side,#tabbar,#syncdot,#gnav,.live-course) { display:none !important; }
+  .app.live-focus main {
     padding-block:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-bottom));
     padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right));
   }
-  #view:has(#l-focus[aria-pressed="true"]) {
-    height:calc(100dvh - max(10px,env(safe-area-inset-top)) - max(10px,env(safe-area-inset-bottom)));
+  .app.live-focus #view {
+    height:calc(100dvh - max(10px,env(safe-area-inset-top)) - max(10px,env(safe-area-inset-bottom)) - var(--tray,0px));
     gap:9px; max-width:1180px;
   }
-  #view:has(#l-focus[aria-pressed="true"]) .live-top { box-shadow:none; }
-  #view:has(#l-focus[aria-pressed="true"]) .live-sheet { min-height:135px; box-shadow:none; }
-  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .cap { padding-block:13px; }
+  .app.live-focus #view .live-top { box-shadow:none; }
+  .app.live-focus #view .live-sheet { min-height:135px; box-shadow:none; }
+  .app.live-focus #view .live-sheet .cap { padding-block:13px; }
 }
 @media screen and (min-width:761px) {
-  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .zh { font-size:calc(var(--cap) * 1.2); }
-  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .en { font-size:calc(var(--cap) * .9); }
-  #view:has(#l-focus[aria-pressed="true"]) .live-sheet .only-en .en { font-size:calc(var(--cap) * 1.2); }
+  .app.live-focus #view .live-sheet .zh { font-size:calc(var(--cap) * 1.2); }
+  .app.live-focus #view .live-sheet .en { font-size:calc(var(--cap) * .9); }
+  .app.live-focus #view .live-sheet .only-en .en { font-size:calc(var(--cap) * 1.2); }
 }
 
 /* ===== 2.8.0 课后速览 / 问这段录音 / 补转 ===== */
@@ -3487,12 +3490,12 @@ html.is-touch .note-read .md .pref::after { content: ""; position: absolute; ins
 .live-top .btn { padding: 0 12px; white-space: nowrap; }
 #l-focus { color: var(--accent); }
 .live-aa > summary.btn { min-width: 46px; justify-content: center; font-weight: 650; }
-.live-aa.voicing > summary.btn { background: var(--accent); color: var(--accent-ink); }
+.live-aa.voicing > summary.btn { background: var(--accent-fill); color: var(--accent-ink); }
 .aa-menu { width: 268px; padding: 8px !important; background: var(--material-solid); }   /* 底下就是字幕，半透明会透出字来 */
 .aa-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 3px 6px; font-size: 14px; }
 .aa-row .btn { width: auto; flex: none; }
 .aa-row select { width: auto; min-width: 104px; }
-.aa-row .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+.aa-row .btn[aria-pressed="true"] { background: var(--accent-fill); color: var(--accent-ink); }
 .live-sheet #interim { border-top: 1px solid var(--line-soft); padding-top: 10px; }
 .live-sheet #interim:empty { display: none; }
 @media (max-width: 920px) {
@@ -3507,10 +3510,10 @@ html.is-touch .note-read .md .pref::after { content: ""; position: absolute; ins
   .live-course strong { font-size: 14px; }
   .live-acts { order: 1; flex: 1 0 100%; }
   .live-acts .btn { flex: 1 1 auto; padding: 0 8px; font-size: 14px; }
-  .app:has(#l-focus[aria-pressed="true"]) .live-aa { margin-left: auto; }
+  .app.live-focus .live-aa { margin-left: auto; }
 }
 @media screen and (min-width: 761px) {
-  .app:has(#l-focus[aria-pressed="true"]) .live-acts { margin-left: auto; }
+  .app.live-focus .live-acts { margin-left: auto; }
 }
 
 /* ---------- 开录页 ---------- */
@@ -3849,3 +3852,21 @@ html.is-touch .pop-time input { min-height: 44px; }
 /* 下拉框统一自己画箭头：Safari 自带的样子不认高度和内边距，Mac 上只剩 20 来点高，和旁边的输入框不齐 */
 select { -webkit-appearance: none; appearance: none; padding-right: 30px; background-repeat: no-repeat; background-position: right 10px center; background-size: 12px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%237b88a0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E"); }
+
+/* ---------- 2.11.0 收尾 ---------- */
+/* 文字旁边的线条图标：和字一样大，别放大到占满整行 */
+.ic svg, .modal h2 svg, .brief-title svg, .cu-title svg { width: 1.1em; height: 1.1em; margin-right: 6px; vertical-align: -.2em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.modal h2 svg, .brief-title svg { color: var(--accent); }
+a.chip.on span { color: inherit; }
+/* 正在录音、人在别的页面：页面最上面一条能点回去的。跟着页面走、不粘住：很多页面顶上已经有粘住的标签条和画板工具栏，别盖住它们。
+   滚下去以后，底栏 / 收窄的侧栏上「课程主页」那个红点还在 */
+#rec-back { display: flex; align-items: center; gap: 9px; min-height: 44px; margin: 0 auto 14px; padding: 0 14px; border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); border-radius: 12px; background: var(--sheet); background: color-mix(in srgb, var(--accent-soft) 70%, var(--sheet)); color: var(--ink); font-size: 14.5px; text-decoration: none; }
+#rec-back i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--danger); }
+.tabbar a.rec, html.dev-ipad.side-mini .nav a.rec { position: relative; }
+.tabbar a.rec::after, html.dev-ipad.side-mini .nav a.rec::after { content: ""; position: absolute; top: 3px; left: calc(50% + 9px); width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+html.dev-ipad.side-mini .nav a.rec::after { top: 9px; }
+#rec-back span { margin-left: auto; color: var(--accent); font-weight: 600; }
+#rec-back + #view .ask-page { --rec: 60px; }   /* 问 AI 整页正好一屏高：让出横条的高度 */
+.l-retryall { align-self: center; flex: none; }
+html.is-touch .btn.l-retryall { min-height: 44px; }
+@media (max-width: 1100px) { .recap-bar > .grow { flex: 1 0 100%; } }   /* 按钮多，标题自己占一行，不然手机上挤成一个字一行 */

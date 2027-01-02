@@ -186,6 +186,7 @@ const goodRaw = () => ({
   const marked = [7, 101, 333, 598];
   s.segments[7].important = true; s.segments[101].starred = true; s.segments[333].confused = true; s.segments[598].important = true;
   s.segments[250] = { t: 250 * 30, gap: true, en: '[gap]' };
+  s.micLost = [{ t: 400 * 30 + 5, secs: 35 }];
   tr = Brief.transcript(s, 20000);
   assert.equal(tr.sampled, true);
   assert.ok(tr.text.length <= 20000, '抽样后不超预算：' + tr.text.length);
@@ -193,6 +194,7 @@ const goodRaw = () => ({
   assert.ok(lines.length < 600 && lines.length > 60, '抽样后还剩 ' + lines.length + ' 行');
   for (const i of marked) assert.ok(lines.some(l => l.startsWith(`[${base.Timeline.fmt(i * 30)}]【`)), '带标记的第 ' + i + ' 句被抽掉了');
   assert.ok(lines.some(l => l === `[${base.Timeline.fmt(250 * 30)}]（这里有一段因为断网没有转写）`), '空档句要留着');
+  assert.ok(lines.some(l => l === `[${base.Timeline.fmt(400 * 30 + 5)}]（这里有一段没收到声音，没有录到）`), '没收到声音的时段也写进去');
   assert.ok(lines[0].startsWith('[0:00]'), '从头开始');
   assert.ok(lines[lines.length - 1].startsWith(`[${base.Timeline.fmt(599 * 30)}]`), '时间轴要覆盖到最后一句');
   const ts = lines.map(l => base.Timeline.parse(l.slice(0, l.indexOf(']') + 1)));
@@ -379,7 +381,7 @@ const goodRaw = () => ({
   // 有速览
   s = makeSession(40); s.brief = Brief.normalize(goodRaw(), s);
   h = Brief.html(s);
-  assert.match(h, /<b class="brief-title">✨ 课后速览<\/b><span class="hint brief-meta">AI 整理 · 以转写原文为准<\/span><span class="grow"><\/span>/);
+  assert.match(h, /<b class="brief-title">课后速览<\/b><span class="hint brief-meta">AI 整理 · 以转写原文为准<\/span><span class="grow"><\/span>/);
   assert.match(h, /<button class="btn small ghost" id="bf-redo">重新整理<\/button>/);
   assert.match(h, /<button class="btn small ghost" id="bf-fold" aria-expanded="true">收起<\/button>/);
   assert.ok(h.includes('<p class="brief-tldr">这节课讲了机会成本 (opportunity cost) 和供给曲线。</p>'));

@@ -440,7 +440,7 @@ def check(browser, base):
     wait('#s-caps .cap[data-i="5"].flash-hit')
     run("players.forEach(a => a.pause())")
     # 抽屉自动收起后留一个「回到问答」：不用滚回页面最上面再点一次
-    assert p.is_visible('#s-askback') and text('#s-askback') == '💬 回到问答'
+    assert p.is_visible('#s-askback') and text('#s-askback') == '回到问答'
     click('#s-askback')
     wait('#drawer.open #chat-log')
     assert p.locator('#s-askback').count() == 0 and p.locator('#drawer #chat-log .msg').count() == 8

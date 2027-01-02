@@ -1124,7 +1124,7 @@ class LiveSession {
     // 断网时试满三次、判成「没翻成」的：3 分钟以内的放回队首，按原来的先后，每句最多自动放回两次
     const again = this.segments.filter(g => g.netFailed && g.status === 'failed' && now - g.netFailed < 180000 && (g.netBacks || 0) < 2);
     for (const g of again) { g.netBacks = (g.netBacks || 0) + 1; g.netFailed = 0; g.netTries = 0; g.status = 'pending'; g.error = ''; }
-    if (again.length) { this.tq.unshift(...again); this.emit(); }
+    if (again.length) { this.tq.unshift(...again); this.emit(this.segments.indexOf(again[0])); }   // 从第一句起重画：不然翻好了，屏幕上还写着「还没翻」
     this.pump();
   }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
@@ -1629,7 +1629,7 @@ class LiveSession {
           if (this.gap >= 60000) {
             batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet) s.netFailed = Date.now(); });
             this.tq.splice(0, retry.length);
-            this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。');
+            this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow');   // slow：翻译恢复了，界面自己收起这条
           }
         } else if (e.gone && !this.closed && !this.stopped) {
           // 开着的几家型号全没了（404）：不是这几句的问题。留在队列里，隔几秒看一眼（不发请求），换好型号就接着翻；提醒只弹一次
@@ -1704,7 +1704,7 @@ class LiveSession {
     while (first && this.segments[first-1].t >= t-45) first--;
     const near = this.segments.slice(first).map(g => g.en).join(' ') + (this.draftEn ? ' ' + this.draftEn : '');
     (this.record.confused = this.record.confused || []).push({ t, near: near.slice(-1200) });
-    const last = this.segments[this.segments.length - 1]; if (last) last.confused = true;
+    this.flagLast(t, 'confused');
     this.emit(); this.scheduleSave();
     return t;
   }
@@ -1712,9 +1712,36 @@ class LiveSession {
     const t = this.elapsed();
     const last = this.segments[this.segments.length - 1];
     this.record.highlights.push({ t, near: last ? last.en : '' });
-    if (last) last.starred = true;
+    this.flagLast(t, 'starred');
     this.emit(); this.scheduleSave();
     return t;
+  }
+  /* 「重点」「没听懂」标在哪一句上。平时就是最后一句。
+     断网、或者断网后正在补听的时候，此刻说的那句还没出来，最后一句可能是几十秒以前的：先标在它上面，等补听的句子按时间排进来，再挪到点的那一刻的那句 */
+  flagLast(t, key) {
+    const last = this.segments[this.segments.length - 1]; if (!last) return;
+    const tr = this.transcriber, behind = !!this.chase || !!tr && (tr.ready?.() === false || (tr.queue?.length || 0) > 20);
+    if (behind) (this.lateFlags = this.lateFlags || []).push({ t, key, on: last, mine: !last[key] });
+    last[key] = true;
+  }
+  /* 返回从第几句起变了（没变是 Infinity） */
+  placeFlags() {
+    const all = this.segments, newest = all[all.length - 1];
+    let from = Infinity;
+    this.lateFlags = this.lateFlags.filter(f => {
+      if (!this.stopped && !(newest && !newest.gap && newest.t > f.t)) return true;   // 比它晚的句子还没出来：点的那一刻的那句可能也还没出来
+      let i = all.length - 1; while (i >= 0 && all[i].t > f.t) i--;
+      if (i < 0 || all[i] === f.on) return false;
+      const was = all.indexOf(f.on);
+      if (was >= 0 && f.mine && !this.lateFlags.some(x => x !== f && x.on === f.on && x.key === f.key)) { delete f.on[f.key]; from = Math.min(from, was); }
+      all[i][f.key] = true; from = Math.min(from, i);
+      // 标记清单里抄下来的那句话（near）也换成点的那一刻的
+      const star = f.key === 'starred', mark = (star ? this.record?.highlights : this.record?.confused)?.find(x => x.t === f.t);
+      if (mark) mark.near = star ? all[i].en : all.slice(0, i + 1).filter(g => g.t >= f.t - 45 && !g.gap).map(g => g.en).join(' ').slice(-1200);
+      return false;
+    });
+    if (from < Infinity) this.scheduleSave();
+    return from;
   }
   /* 断网太久、有一段声音没能转写：在转写里留一行记号。问 AI、整理笔记读的都是文字，
      不留记号的话，这几分钟对 AI 来说就像不存在，也没人知道该回去听录音。 */
@@ -1818,7 +1845,10 @@ class LiveSession {
     this.emit(at); this.scheduleSave();
     if (!this.originalOnly) this.pump();
   }
-  emit(fromIndex) { if (this.perf?.open.size) this.clockIt(p => p.look()); this.onUpdate && this.onUpdate(this.segments, fromIndex); }
+  emit(fromIndex) {
+    if (this.lateFlags?.length) { try { const i = this.placeFlags(); if (i < Infinity) fromIndex = Math.min(i, fromIndex ?? i); } catch (e) { this.lateFlags = []; } }
+    if (this.perf?.open.size) this.clockIt(p => p.look()); this.onUpdate && this.onUpdate(this.segments, fromIndex);
+  }
   scheduleSave() {
     // 已经排了一次就不往后推：老师一直讲的时候每几秒都有新句子，一直往后推就一直存不上
     if (this.saveTimer || this.closed) return;

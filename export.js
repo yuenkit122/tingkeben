@@ -229,7 +229,7 @@ const ExportPack = (() => {
 
   /* 录音转写：一句一行。只开了英文转写时没有中文那一行 */
   function transcriptOf(s) {
-    return (s.segments || []).map(g => `[${fmtTime(g.t)}]${g.important ? '【老师强调】' : ''}${g.starred ? '【学生标记】' : ''}${g.confused ? '【学生没听懂】' : ''} ${g.en || ''}${g.zh ? '\n　　' + g.zh : ''}`).join('\n');
+    return Timeline.rows(s).map(g => `[${fmtTime(g.t)}]${g.important ? '【老师强调】' : ''}${g.starred ? '【学生标记】' : ''}${g.confused ? '【学生没听懂】' : ''} ${g.en || ''}${g.zh ? '\n　　' + g.zh : ''}`).join('\n');
   }
   const marksOf = s => (s.highlights || []).map(h => `[${fmtTime(h.t)}] ${String(h.near || '').trim()}`).filter(v => v.length > 8);
   const confusedOf = s => (s.confused || []).map(c => `[${fmtTime(c.t)}] ${String(c.near || '').trim().slice(-400)}`).filter(v => v.length > 8);

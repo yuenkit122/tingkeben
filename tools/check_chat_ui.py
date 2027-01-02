@@ -1185,22 +1185,56 @@ def check_away(browser, base):
     w.ask('工作台问的')
     p.wait_for_function("document.querySelector('.busy .msg-body')?.textContent.includes('写到')")
     tab = lambda k: run("k => { [...document.querySelectorAll('#dk-rtabs [data-r]')].find(x => (x.dataset.r === 'chat') === k).click(); }", k)
-    tab(False)
-    p.wait_for_function("!document.querySelector('#dk-right #chat-text')")
-    tab(True)
-    p.wait_for_selector('#dk-right [data-stop-else]')
     p.fill('#chat-text', '打了一半')
-    p.click('#chat-scope')   # 新的这个聊天框改了范围：旧的那个收尾时不能把它改回去
+    p.click('#chat-scope')
     p.click('#chat-src [data-k="docs"]')
+    for _ in range(2):   # 切到录音栏看一眼再回来：写到一半的回答、选好的范围、打了一半的字都原样在，不是「上一个问题还在回答」
+        tab(False)
+        p.wait_for_selector('#dk-right #captions')
+        assert not p.is_visible('#chat-text') and p.locator('#dk-right #captions').count() == 1
+        tab(True)
+        p.wait_for_selector('#dk-right #chat-text')
+        assert not p.locator('#dk-right [data-stop-else]').count() and not p.locator('#dk-right #captions').count()
+        assert '写到' in w.text('#dk-right .busy .msg-body') and '笔记和课件' in w.text('#chat-scope') and p.input_value('#chat-text') == '打了一半'
+    tab(False)   # 人在录音栏的时候写完：回来就是写完的样子
+    p.wait_for_selector('#dk-right #captions')
     Say.go('a')
+    p.wait_for_function("!document.querySelector('#dk-right .msg.busy')")
+    tab(True)
     p.wait_for_function("document.querySelector('#dk-right #chat-log').textContent.includes('写到一半。')")
     assert p.locator('#dk-right .msg').count() == 2 and '笔记和课件' in w.text('#chat-scope'), w.text('#chat-scope')
-    tab(False)
-    p.wait_for_function("!document.querySelector('#dk-right #chat-text')")
-    tab(True)
-    p.wait_for_function("document.querySelector('#dk-right #chat-text')?.value === '打了一半'")
+    w.ask('只看课件的第二问', 4)
+    body = json.dumps(Say.log[-1], ensure_ascii=False)
+    assert '录音转写' not in body, '切过标签以后，发出去的材料仍然只有笔记和课件'
+    # 离开工作台再回来是新的聊天框：打了一半的字还在，写到一半的能停能等
+    p.fill('#chat-text', '又打了一半')
+    Say.play(('text', '第三问写到'), ('wait', 'b'), ('text', '一半。'))
+    p.click('#chat-send')
+    p.wait_for_function("document.querySelector('.busy .msg-body')?.textContent.includes('第三问写到')")
+    p.fill('#chat-text', '还有一句没打完')
+    here = p.evaluate('location.hash')
+    run("() => { location.hash = 'home'; }")
+    p.wait_for_selector('.study-home', state='attached')
+    assert w.text('#rec-back').replace('\n', '') == '正在录音回到录音'
+    run("h => { location.hash = h; }", here)
+    p.wait_for_selector('#dk-rtabs [data-r="chat"]')
+    assert not p.locator('#rec-back').count(), '工作台里有录音栏，不用那条'
+    p.click('#dk-rtabs [data-r="chat"]')
+    p.wait_for_selector('#dk-right [data-stop-else]')
+    assert p.input_value('#dk-right #chat-text') == '还有一句没打完'
+    Say.go('b')
+    p.wait_for_function("document.querySelector('#dk-right #chat-log').textContent.includes('第三问写到一半。')")
+    # 老师正在说、还没成句的那半句：默认范围和「重点看最近」都带上，放在最后、标明还没说完；范围选了只看课件就不带
+    run("() => { State.live.draftEn = 'The midterm covers chapters one to four'; }")
+    w.ask('老师刚说了什么', 8)
+    body = json.dumps(Say.log[-1], ensure_ascii=False)
+    assert body.count('The midterm covers chapters one to four') == 1 and '[正在说]' in body, body[-900:]
+    p.click('#chat-scope')
+    p.click('#chat-src [data-k="docs"]')
+    w.ask('只看课件', 10)
+    assert 'The midterm covers' not in json.dumps(Say.log[-1], ensure_ascii=False)
     run('() => { State.live = null; }')
-    w.close('工作台：回答到一半切走标签再回来，写完自己出来；范围不被旧的改回去；打了一半的字还在')
+    w.close('工作台：回答到一半切去录音栏再回来，半截回答、范围、打了一半的字都原样在；离开工作台再回来能接着等；正在说的半句也给 AI')
 
 
 # ======================================================================

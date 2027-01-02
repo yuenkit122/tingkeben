@@ -402,18 +402,22 @@ const Sync = (() => {
             checkLocal(o, await DB.get(o.store, r.id));
             return DB.put(o.store, r, { fromSync: true });
           }
+          let sound = false;   // 这段录音的声音在不在这台设备上
+          if (o.store === 'sessions' && (r.hasAudio || o.loc.hasAudio)) try { sound = await DB.count('audio', 'sessionId', r.id) > 0; } catch (e) { sound = true; }
           const saved = await DB.patch(o.store, r.id, cur => {
             checkLocal(o, cur);
             // 2.8.0 起录音记录上多了课后速览（brief）和问这段录音的聊天记录（chat）。还在用旧版（2.7.x）的设备不认识这两栏：
             // 它手上是旧的就改了这段录音（改名、标重点）再传上来时，云端那份压根没有这两栏，整条换掉就把本机花钱整理的速览和聊天无声弄没了。
             // 所以：云端这份「没有这一栏」而本机有，就留本机的。清空聊天存的是空数组（不是没有这一栏），照常同步过来。
             // 保住的内容只在本机，要等本机下次改这段录音才会再传上云。
-            const keep = {};
+            const keep = {}, holes = cur.audioHoles;
             // 录音的缺口（audioHoles）、没收到声音的时段（micLost）、这节课的速度（perf）也一样：旧版设备不认识。
-            // 缺口说的是存在本机的声音，永远以本机为准，弄丢了的话回放时后面的声音会整段提前
-            if (o.store === 'sessions') for (const k of ['brief', 'chat', 'audioHoles', 'micLost', 'perf']) if (cur[k] !== undefined && (r[k] === undefined || k === 'audioHoles')) keep[k] = cur[k];
+            // 缺口（audioHoles）说的是存在本机的声音：声音在这台设备上，就只信本机的（弄丢了，回放时后面的声音会整段提前；
+            // 补存成功、本机已经划掉的，也不能被别处的旧记录带回来）。声音不在这台设备上，就照云端的来，不留旧的
+            if (o.store === 'sessions') for (const k of ['brief', 'chat', 'micLost', 'perf']) if (cur[k] !== undefined && r[k] === undefined) keep[k] = cur[k];
             for (const k of Object.keys(cur)) delete cur[k];
             Object.assign(cur, r, keep);
+            if (sound) { if (holes === undefined) delete cur.audioHoles; else cur.audioHoles = holes; }
           }, { fromSync: true });
           if (!saved) throw new Error('本机已删除，跳过下载');
         }

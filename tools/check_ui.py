@@ -1,7 +1,7 @@
 """2.11 界面回归：回看页的三个标签、笔记的阅读 / 手写、开录页的「更多设置」、录音页顶栏、工作台分栏。
 无头浏览器、独立存储、外网全拦；麦克风、转写、翻译、播放都是假的，不发任何 AI 请求。"""
 from playwright.sync_api import sync_playwright
-from check_workflows import BASE, serve, until
+from check_workflows import BASE, ROOT, serve, until
 
 SEED = r"""async () => {
   const t = new Date(2026, 11, 16, 10, 5).getTime();
@@ -400,6 +400,176 @@ def check_small(browser):
     x.close('小修：生成按钮一直在屏幕里、勾选框和颜色点不变形、长文件名不叠字、老颜色变量补齐')
 
 
+def check_extras(browser, w, h, device):
+    """2.11.0 收尾：弹窗图标、录音时离开、横幅收放、全部重试、进度卡让位、复盘标题、深色选中。"""
+    x = Page(browser, w, h, device)
+    p, run, wait, click = x.p, x.run, x.wait, x.click
+    shown = lambda s: run("s => { const e = document.querySelector(s); return !!e && !e.hidden && e.getClientRects().length > 0; }", s)
+    # 弹窗标题里的图标和字一样大（以前没有尺寸，撑成半屏）
+    x.go('desk-n1', '[data-ai-note]')
+    for what, js in (('优化笔记', "document.querySelector('[data-ai-note=\"opt\"]').click()"), ('重新生成', "document.querySelector('[data-ai-note=\"gen\"]').click()")):
+        run(js)
+        wait('#modal h2')
+        for svg in run("[...document.querySelectorAll('#modal h2 svg')].map(s => { const r = s.getBoundingClientRect(); return [r.width, r.height]; })"):
+            assert 12 <= svg[0] <= 32 and 12 <= svg[1] <= 32, (what, '标题图标大小不对', svg)
+        assert what in p.inner_text('#modal h2'), p.inner_text('#modal h2')
+        run("document.querySelector('#modal').hidden = true")
+    x.go('note-n1~text', '.recap-bar')
+    r = run("(() => { const g = document.querySelector('.recap-bar > .grow').getBoundingClientRect(); return [g.width, g.height]; })()")
+    assert r[0] >= 220 and r[1] <= 80, ('复盘标题挤成一条', r)
+    # 手机上标签排不下：选中的那个整个露出来
+    for t in ('vocab', 'points', 'note'):
+        x.go('note-n1~' + t, '#n-tabs .on')
+        assert run("(() => { const a = document.querySelector('#n-tabs .on').getBoundingClientRect(), b = document.querySelector('#n-tabs').getBoundingClientRect(); return a.left >= b.left - 1 && a.right <= b.right + 1; })()"), (t, '选中的标签被切掉了')
+    # 深色：选中的模式按钮看得清
+    run("document.documentElement.dataset.theme = 'dark'; Settings.save({ liveEnglishOnly: false, translatePace: 'fast', saveAudio: false })")
+    run(LIVE)
+    x.go('live-c', '#l-interpret')
+    ratio = run("""(() => { const e = [...document.querySelectorAll('.interpret-modes button')].find(b => b.getAttribute('aria-pressed') === 'true' || b.classList.contains('on')), c = getComputedStyle(e);
+      const d = document.createElement('canvas').getContext('2d'), lum = v => { d.fillStyle = v; d.fillRect(0, 0, 1, 1); const a = [...d.getImageData(0, 0, 1, 1).data].slice(0, 3).map(k => (k /= 255) <= .03928 ? k / 12.92 : ((k + .055) / 1.055) ** 2.4); return .2126 * a[0] + .7152 * a[1] + .0722 * a[2]; };
+      const [a, b] = [lum(c.color), lum(c.backgroundColor)].sort((m, n) => n - m); return (a + .05) / (b + .05); })()""")
+    assert ratio >= 4.5, ('深色下选中的模式按钮看不清', ratio)
+    run("document.documentElement.dataset.theme = 'light'")
+    # 录音时去别的页面：顶上一直有一条能点回去的；录音页自己不放
+    click('#l-start')
+    wait('#l-stop')
+    run("State.live.transcriber.onStatus('live')")
+    assert not p.locator('#rec-back').count()
+    for page, sel in (('home', '.study-home'), ('course-c', '#c-gen'), ('review', '#view h1'), ('session-s1', '#s-tabs'), ('ask-c', '.chat-dock')):
+        x.go(page, sel)
+        wait('#rec-back')
+        r = p.locator('#rec-back').bounding_box()
+        assert p.locator('#rec-back').count() == 1 and r['y'] >= 0 and 44 <= r['height'] <= 60 and r['width'] >= 280, (page, r)
+        x.no_overflow(page + ' 录音横条')
+    r = p.locator('.chat-dock').bounding_box()
+    assert r['y'] + r['height'] <= h + 1, ('问 AI 整页：横条把输入框挤到屏幕外了', r)
+    x.go('session-s1', '#s-tabs')
+    if device == 'phone' or w == 820:   # 底栏 / 收窄的侧栏：一个红点，滚到哪都在
+        where = '.tabbar a.rec' if device == 'phone' else '.nav a.rec'
+        assert run("s => getComputedStyle(document.querySelector(s), '::after').width", where) == '8px'
+    click('#rec-back')
+    wait('#l-stop')
+    assert run('location.hash') == '#live' and not p.locator('#rec-back').count()
+    # 翻译限流那条横幅：恢复了自己收；别的横幅不收
+    run("State.live.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow')")
+    assert shown('#l-err')
+    run("liveUI.status('live')")
+    assert not shown('#l-err'), '翻译恢复了，横幅还挂着'
+    run("State.live.onError('录音没能存进本机')")
+    run("liveUI.status('live')")
+    assert shown('#l-err')
+    # 收不到声音满 10 分钟：只留一条，话不打架；声音回来自己收
+    run("State.live.micOut = { t: 1 }; State.live.onError('收不到声音，这段时间没有录到。', 'mic'); liveUI.quiet(10)")
+    assert not shown('#l-err') and shown('#l-quiet') and '没有录到声音' in p.inner_text('#l-quiet') and '还在继续' not in p.inner_text('#l-quiet'), p.inner_text('#l-quiet')
+    run("State.live.micOut = null; liveUI.status('live')")
+    assert not shown('#l-quiet')
+    run("liveUI.quiet(10)")
+    assert shown('#l-quiet') and '录音还在继续' in p.inner_text('#l-quiet'), '只是没人讲话：还是原来那句'
+    run("liveUI.status('live')")
+    assert shown('#l-quiet'), '没人讲话那条不跟着状态收'
+    run("document.querySelector('#l-quiet').hidden = true")
+    # 剩几句没翻：一个按钮全部重试
+    run("window.failAll = true; for (let i = 0; i < 3; i++) say('Failing line number ' + i + ' here.')")
+    p.wait_for_function("document.querySelectorAll('#captions [data-retry]').length === 3")
+    p.wait_for_function("document.querySelector('#l-retryall')?.textContent === '还有 3 句没翻 · 全部重试' && !document.querySelector('#l-retryall').hidden")
+    if device != 'desktop': x.big(['#l-retryall'], '全部重试')
+    run("window.failAll = false")
+    click('#l-retryall')
+    p.wait_for_function("!document.querySelector('#captions [data-retry]') && document.querySelector('#l-retryall').hidden")
+    # 网回来时自动放回去重翻的：翻好了，屏幕上每一句都要换掉「还没翻」（以前只重画最后一句）
+    run("window.failAll = true; for (let i = 0; i < 3; i++) say('Offline line number ' + i + ' here.')")
+    p.wait_for_function("document.querySelectorAll('#captions [data-retry]').length === 3")
+    run("window.failAll = false; State.live.segments.filter(g => g.status === 'failed').forEach(g => { g.netFailed = Date.now(); }); State.live.netBackAt = 0; State.live.netBack()")
+    p.wait_for_function("!document.querySelector('#captions [data-retry]') && State.live.segments.every(g => g.gap || g.status === 'done')")
+    # 左下角的进度卡：不盖字幕、输入框、播放条
+    apart = """s => { const a = document.querySelector('.job-tray').getBoundingClientRect(), b = document.querySelector(s).getBoundingClientRect(); return a.height > 20 && (a.right <= b.left || b.right <= a.left || a.bottom <= b.top + .5 || b.bottom <= a.top + .5); }"""
+    run("window.job = Jobs.start('t:1', '整理第 3 周的笔记')")
+    p.wait_for_function(apart, arg='.live-sheet')
+    share = run("document.querySelector('.live-sheet').getBoundingClientRect().height / innerHeight")
+    p.wait_for_function("(() => { const b = document.querySelector('#captions'); return b._live.follow && b.scrollHeight - b.scrollTop - b.clientHeight <= 2; })()")   # 字幕框矮了一截，最新那句还贴着底
+    assert share >= .45, ('进度卡把字幕挤没了', share)
+    x.go('ask-c', '.chat-dock')
+    p.wait_for_function(apart, arg='.chat-in')
+    run("job.done()")
+    p.wait_for_function("document.querySelector('.job-tray').hidden || !document.querySelector('.job-tray').children.length")
+    x.go('live', '#l-stop')
+    assert run("getComputedStyle(document.documentElement).getPropertyValue('--tray')") == ''
+    click('#l-stop')
+    p.wait_for_function("State.live === null")
+    wait('#s-tabs')
+    assert not p.locator('#rec-back').count()
+    x.go('session-s1', '#player')
+    run("window.job = Jobs.start('t:2', '整理第 3 周的笔记')")
+    p.wait_for_function(apart, arg='#player')
+    run("job.done()")
+    # 句数、标记数：页头和标签对得上，记号行不算一句
+    run("DB.patch('sessions', 's1', s => { s.segments[7] = { id: 'gap', t: 70, gap: true, gapSecs: 9, status: 'done', unsure: true, en: '[No words were recognised here: music or speaking]', zh: '（没有听出字：放音乐）' }; })")
+    x.go('home', '.study-home')
+    x.go('session-s1', '#s-tabs')
+    head = p.inner_text('#view .head')
+    assert '79 句' in head and '2 个标记' in head and '2' in p.inner_text('#s-tab-marks'), (head, p.inner_text('#s-tabs'))
+    click('#s-tab-text')
+    for q, n in (('music', 0), ('音乐', 0), ('折旧', 19)):
+        p.fill('#s-search', q)
+        p.wait_for_function("n => document.querySelectorAll('#s-caps .cap.hit').length === n", arg=n)
+    # 「没能存进本机」：声音在这台、那一块真的没有，才提示；那块其实在、或者整段声音都不在这台，都不提示
+    holes = lambda: run("[...document.querySelectorAll('.cap-lost')].filter(e => e.textContent.includes('没能存进')).length")
+    run("DB.patch('sessions', 's1', s => { s.audioHoles = [{ idx: 3, secs: 20, t: 180 }, { idx: 40, secs: 20, t: 400 }]; s.micLost = [{ t: 500, secs: 35 }]; })")
+    x.go('home', '.study-home')
+    x.go('session-s1', '#s-tabs')
+    assert holes() == 1, holes()
+    assert '（这里约 35 秒没收到声音，没有录到）' in run("DB.get('sessions', 's1').then(sessionTranscript)"), '复制全文要写出没录到的那段'
+    run("DB.byIndex('audio', 'sessionId', 's1').then(a => Promise.all(a.map(x => DB.del('audio', x.id))))")
+    x.go('home', '.study-home')
+    x.go('session-s1', '#s-tabs')
+    assert holes() == 0, '声音不在这台设备上，别说「没能存进本机」'
+    x.close(f'收尾 {w}：弹窗图标不撑大、录音时别的页面能点回去、横幅该收就收、一次重试全部、进度卡不挡东西、标题不挤、记号行不算句子')
+
+
+def check_recback(browser):
+    """在工作台里录着、去了首页：点「回到录音」要直接看到录音栏，不管当时停在哪一栏。"""
+    for dims in ((390, 844, 'phone'), (820, 1180, 'ipad'), (1180, 820, 'ipad'), (1440, 900, 'desktop')):
+        x = Page(browser, *dims)
+        x.run(LIVE)
+        x.go('desk-n1', '#dk-cols .dcol:not([hidden])')
+        x.run("(() => { const s = State.live = new LiveSession({ course: State.courses[0] }); s.noteId = 'n1'; s.segments = s.segments || []; s.record = s.record || { id: 'x', segments: [], highlights: [], confused: [] }; })()")
+        x.go('home', '.study-home')
+        x.click('#rec-back')
+        x.p.wait_for_function("[...document.querySelectorAll('#dk-stop')].some(e => e.getClientRects().length)")
+        assert x.run('location.hash') == '#desk-n1'
+        x.run('State.live = null')
+        assert not x.errors, x.errors
+        x.ctx.close()
+    print('OK 工作台里录着去别的页面：点「回到录音」直接看到录音栏（390、820、1180、1440）')
+
+
+def check_cost(browser):
+    """上课时每秒都在改计时和字幕：不能有「整页重算样式」的 :has() 规则。数一下真的重算了多少个元素。"""
+    css = (ROOT / 'styles.css').read_text(encoding='utf-8')
+    for bad in ('#view:has(', 'main:has(', '.app:has(', '#interim:has('):
+        assert bad not in css, ('这条会让每次改字幕都重算整页', bad)
+    x = Page(browser, 1180, 820, 'ipad')
+    p, run = x.p, x.run
+    run(LIVE)
+    run("Settings.save({ liveEnglishOnly: false, translatePace: 'fast', saveAudio: false })")
+    x.go('live-c', '#l-start')
+    x.click('#l-start')
+    x.wait('#l-stop')
+    run("State.live.transcriber.onStatus('live'); for (let i = 0; i < 300; i++) say('Sentence number ' + i + ' about accrual accounting.')")
+    p.wait_for_function("document.querySelectorAll('#captions .cap').length === 300")
+    p.wait_for_timeout(300)
+    cdp = x.ctx.new_cdp_session(p)
+    cdp.send('Performance.enable')
+    spent = lambda: {m['name']: m['value'] for m in cdp.send('Performance.getMetrics')['metrics']}['RecalcStyleDuration'] * 1000
+    a = spent()
+    run("async () => { const c = document.querySelector('#l-clock'); for (let i = 0; i < 20; i++) { c.textContent = '12:' + (10 + i); c.getBoundingClientRect(); await new Promise(requestAnimationFrame); } }")
+    each = (spent() - a) / 20
+    assert each < 8, ('改一次计时要重算样式的毫秒数太多', each)
+    x.click('#l-stop')
+    x.p.wait_for_function("State.live === null")
+    x.close(f'录音页 300 句时改一次计时，重算样式 {each:.1f} 毫秒')
+
+
 if __name__ == '__main__':
     with sync_playwright() as pw:
         b = pw.chromium.launch(headless=True)
@@ -410,4 +580,8 @@ if __name__ == '__main__':
             check_live(b, *dims)
         check_desk(b)
         check_small(b)
+        for dims in ((390, 844, 'phone'), (820, 1180, 'ipad'), (1180, 820, 'ipad'), (1440, 900, 'desktop')):
+            check_extras(b, *dims)
+        check_recback(b)
+        check_cost(b)
         b.close()

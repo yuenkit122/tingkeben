@@ -278,7 +278,7 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   assert.equal(env.calls.length, 1); assert.equal(env.host.hidden, false); assert.equal(env.host.parts['.cu-text'].textContent, answer);
   assert.equal(sess.record.confused[1].catchup, answer); assert.equal(sess.saves, 2);
   // 2.9.0 审查 R3-07：没有新发请求的那一下，标题上要看得出这次也记上了（两个时间都写着）
-  assert.ok(env.host._html.includes('❓ 1:40、2:10 都记下了 · 老师刚才在讲'), env.host._html);
+  assert.ok(env.host._html.includes('>1:40、2:10 都记下了 · 老师刚才在讲'), env.host._html);
   // 老师讲了新的话、也过了 10 秒：重新问
   sess.segments.push({ id: 'e', t: 128, en: 'Now the reducing balance method.' });
   assert.equal(tap(env, sess), true);
@@ -299,7 +299,7 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   tap(env, sess); sess.sec = 101; tap(env, sess); sess.sec = 103; sess.segments.push({ id: 'z', t: 102, en: 'More words.' }); tap(env, sess);
   assert.equal(env.calls.length, 1, '连点三次只发一次请求');
   assert.equal(sess.record.confused.length, 3, '位置照记');
-  assert.ok(env.host._html.includes('❓ 1:40、1:41、1:43 都记下了'), '搭车的几次都写在标题上：' + env.host._html);
+  assert.ok(env.host._html.includes('>1:40、1:41、1:43 都记下了'), '搭车的几次都写在标题上：' + env.host._html);
   env.calls[0].onText('在讲：甲'); sess.sec = 104; tap(env, sess);
   assert.equal(env.calls.length, 1, '正在出字时再点也不重复请求');
   env.calls[0].resolve('在讲：甲乙'); await tick();

@@ -12,6 +12,7 @@ const ICON = {
   up: '<svg viewBox="0 0 24 24"><path d="M12 16V4M6 10l6-6 6 6M4 20h16"/></svg>',
   spark: '<svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/></svg>',
   chat: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z"/><path d="M8 9h8M8 12h5"/></svg>',
+  help: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.4 9.3a2.7 2.7 0 1 1 3.9 2.4c-.9.5-1.3 1-1.3 1.9"/><path d="M12 16.9v.1"/></svg>',
   star: '<svg viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>',
 };
 const COLORS = ['#2C47A5', '#2B7A4B', '#B5532A', '#7A4BB0', '#A23B62', '#1F7A8C', '#8A6D1F'];
@@ -24,6 +25,8 @@ function toast(msg, ms = 2800) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
+// 一段录音有几句话：「这里断网了」「没有听出字」那种记号行不算
+const saidCount = s => ((s && s.segments) || []).filter(g => g && !g.gap && (g.en || g.zh)).length;
 const fmtTime = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
 const fmtDate = t => new Date(t).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -139,14 +142,29 @@ async function loadCourses() {
   renderSide();
 }
 
+/* 正在录音时去了别的页面：顶上放一条「正在录音 · 回到录音」。以前只有侧栏里一个小标，手机和 iPad 竖屏上根本看不见，
+   点「进入课堂」还会弹出新建用的窗口，像是没在录一样。录音页自己、和看得到录音栏的工作台不用放 */
+function recBack(r) {
+  const on = !!State.live && !/^(live|desk-)/.test(r), old = $('#rec-back');
+  if (!on) { if (old) old.remove(); return; }
+  const a = old || document.createElement('a');
+  a.href = '#' + (State.live.noteId ? 'desk-' + State.live.noteId : 'live');
+  if (old) return;
+  a.id = 'rec-back'; a.className = 'noprint';
+  a.innerHTML = '<i aria-hidden="true"></i><b>正在录音</b><span>回到录音</span>';
+  if (State.live.noteId) a.addEventListener('click', () => { try { DeskPref.set({ right: true, rmin: false, rtab: 'live', one: 'right', split: false }); } catch (e) {} });   // 回到工作台时把录音那一栏露出来
+  view.before(a);
+}
 function renderSide() {
   const r = location.hash.slice(1) || 'home';
   const items = [['home', '课程主页', ICON.home], ['review', '复习', ICON.book], ['ask', '问 AI', ICON.chat], ['settings', '设置', ICON.gear]];
   const isOn = id => r === id || (id === 'ask' && r.startsWith('ask')) || (id === 'review' && /^(review|vocab|wrong|marks)/.test(r)) || (id === 'settings' && r.startsWith('settings')) ||
     (id === 'home' && (r.startsWith('course') || r.startsWith('note') || r.startsWith('desk') || r.startsWith('session') || r.startsWith('live')));
-  $('#nav').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}" title="${label}">${ic}<span class="lbl">${label}</span>${id === 'home' && State.live ? ' <span class="pill bad">REC</span>' : ''}</a>`).join('');
-  $('#tabbar').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}">${ic}${label}</a>`).join('');
+  const rec = id => (id === 'home' && State.live ? ' rec' : '');   // 手机底栏、收窄的侧栏放不下字：一个红点
+  $('#nav').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}${rec(id)}" title="${label}">${ic}<span class="lbl">${label}</span>${id === 'home' && State.live ? ' <span class="pill bad">录音中</span>' : ''}</a>`).join('');
+  $('#tabbar').innerHTML = items.map(([id, label, ic]) => `<a href="#${id}" class="${isOn(id) ? 'on' : ''}${rec(id)}">${ic}${label}</a>`).join('');
   $$('#nav a.on, #tabbar a.on').forEach(a => a.setAttribute('aria-current', 'page'));
+  recBack(r);
   const short = c => (c.code || courseCode(c.name)).replace(/^[A-Z]+/, '') || c.name.slice(0, 2);
   // 当前在哪门课里（课程页、它的笔记、工作台、复习、录音、生词本、问 AI）：左边那门课一直高亮
   const direct = (r.match(/^course-([^~]+)/) || r.match(/^(?:vocab|marks|review)~([^~]+)/) || r.match(/^(?:ask|live)-([^~]+)/) || [])[1] || '';
@@ -606,7 +624,7 @@ async function renderCourse(id, tab) {
     const nb2 = $('#c-newnote2', body); if (nb2) nb2.onclick = () => studyFlow({ courseId: course.id });
   } else {
     sessions.sort((a, b) => b.startedAt - a.startedAt);
-    body.innerHTML = `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-import-tr" title="听悟等软件导出的转写文稿（Word / txt / 字幕），导进来当一段课堂录音">导入转写文稿</button></div>` + (sessions.length ? `<div class="card list">${sessions.map(s => `<a class="item" href="#session-${s.id}"><div class="grow"><div class="t">${esc(s.title)}</div><div class="s">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${(s.segments || []).length} 句</div></div></a>`).join('')}</div>`
+    body.innerHTML = `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-import-tr" title="听悟等软件导出的转写文稿（Word / txt / 字幕），导进来当一段课堂录音">导入转写文稿</button></div>` + (sessions.length ? `<div class="card list">${sessions.map(s => `<a class="item" href="#session-${s.id}"><div class="grow"><div class="t">${esc(s.title)}</div><div class="s">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${saidCount(s)} 句</div></div></a>`).join('')}</div>`
       : `<div class="empty"><strong>还没有课堂录音</strong>点「上课」开始录音，或导入已有的转写文稿。</div>`);
     $('#c-import-tr', body).onclick = () => TranscriptImport.open({ courseId: course.id });
   }
@@ -1164,7 +1182,7 @@ function extGuide() {
     <h2>先装「听课本助手」</h2>
     <p style="margin:0;color:var(--muted)">自动同步 Moodle 要靠这个 Chrome 扩展，它用你自己的 Moodle 登录读取课件，只读不改。${chrome ? '' : '<br><strong style="color:var(--warn)">你现在用的不是 Chrome。同步只能在 Mac 的 Chrome 里做，iPad 用不了。</strong>'}</p>
     <ol style="margin:0;padding-left:20px;line-height:1.9">
-      <li>把聊天里发给你的 <b>tingkeben-helper.zip</b> 解压</li>
+      <li>到<a href="${SITE_HELP}" target="_blank" rel="noopener">下载页</a>下载 <b>tingkeben-helper.zip</b>，解压</li>
       <li>Chrome 地址栏输入 <code>chrome://extensions</code> 回车</li>
       <li>打开右上角「开发者模式」</li>
       <li>点「加载已解压的扩展程序」，选解压出来的 <b>tingkeben-helper</b> 文件夹</li>
@@ -1390,7 +1408,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
 }
 
 function sessionTranscript(s) {
-  return s.segments.map(g => `[${fmtTime(g.t)}]${g.important ? '【重点】' : ''}${g.starred ? '【学生标记】' : ''} ${g.en}\n　　${g.zh || ''}`).join('\n');
+  return Timeline.rows(s).map(g => `[${fmtTime(g.t)}]${g.important ? '【重点】' : ''}${g.starred ? '【学生标记】' : ''} ${g.en}\n　　${g.zh || ''}`).join('\n');
 }
 
 /* ---------- 笔记的课件：建好以后也能随时加新课件 / 去掉课件 ----------
@@ -1671,8 +1689,8 @@ async function aiRange(note, { optimize }) {
   const ai = new Set(aiFilesOf(note));
   const ink = Board.hasInk(note);
   const html = `<div class="field"><label>参考范围</label><div class="checklist" id="ar-list">
-    ${files.map(f => `<label><input type="checkbox" data-k="file" value="${f.id}" checked>📄 ${esc(f.name)}${optimize && !ai.has(f.id) ? ' <span class="hint">还没生成笔记，整理好接在最后</span>' : ''}</label>`).join('')}
-    ${sessions.map(s => `<label><input type="checkbox" data-k="rec" value="${s.id}" checked>🎙 ${esc(s.title)} <span class="hint">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)}</span></label>`).join('')}
+    ${files.map(f => `<label><input type="checkbox" data-k="file" value="${f.id}" checked><span class="ic">${ICON.book}</span>${esc(f.name)}${optimize && !ai.has(f.id) ? ' <span class="hint">还没生成笔记，整理好接在最后</span>' : ''}</label>`).join('')}
+    ${sessions.map(s => `<label><input type="checkbox" data-k="rec" value="${s.id}" checked><span class="ic">${ICON.mic}</span>${esc(s.title)} <span class="hint">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)}</span></label>`).join('')}
     ${ink ? '<label><input type="checkbox" data-k="ink" checked>✍️ 画板手写 <span class="hint">用 Gemini 识别</span></label>' : ''}
     ${files.length || sessions.length || ink ? '' : '<span class="hint">这份笔记还没有课件、录音和手写，可以在下面写补充笔记</span>'}
   </div></div>
@@ -1692,7 +1710,7 @@ async function saveExtra(note, extra) { if (extra !== (note.extraNotes || '')) {
 async function enhanceNote(note, course, after) {
   if (!String(note.markdown || '').trim()) return regenNote(note, course, after);
   const r = await aiRange(note, { optimize: true });
-  modal(`<h2>${ICON.spark}优化原笔记</h2>
+  modal(`<h2>${ICON.spark}优化笔记</h2>
     <p class="hint" style="margin:0">把录音里老师讲的、你手写和补充的，插到笔记里最相关的位置（可能在中间）。已经生成的内容不会改动。</p>
     ${r.html}
     <div class="row" style="justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ar-go">开始优化</button></div>`, (box, close) => {
@@ -1957,16 +1975,17 @@ async function renderNote(id, tab = 'note', opt = {}) {
     </div>
     <div id="n-pane"></div>`;
   $$('[data-ntab]').forEach(b => b.onclick = () => noteTabGo(id, b.dataset.ntab));
+  { const on = $('#n-tabs .on'); if (on) on.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'instant' }); }   // 手机上标签排不下：选中的那个要看得全
   $('#n-ask').onclick = () => chatDrawer({ note, course });
   const pane = $('#n-pane');
   // 「笔记」= 课件顺序的笔记文字 + 手写画板（合在一页）；「纯文本」还是老式的文章视图
   if (tab === 'note') {
     // 左边课件、右边笔记（白板），左边滑到哪一页，右边就跟着滚到那一页
     pane.innerHTML = `<div id="note-todo"></div><div class="row noprint note-acts" id="note-acts"></div>
-      <div class="nb-split" id="nb-split"><button class="btn small nb-doc-tog noprint" id="nb-doc-tog" aria-expanded="false">📄 显示课件</button><aside class="nb-left" id="nb-left"></aside><section class="nb-right" id="nb-right"></section></div>`;
+      <div class="nb-split" id="nb-split"><button class="btn small nb-doc-tog noprint" id="nb-doc-tog" aria-expanded="false">${ICON.book}显示课件</button><aside class="nb-left" id="nb-left"></aside><section class="nb-right" id="nb-right"></section></div>`;
     // 窄屏（iPad 竖屏 / 手机）：课件默认收起，点一下在画布上方展开，不用滚到最底下找
     const tog = $('#nb-doc-tog');
-    const setDoc = on => { $('#nb-split').classList.toggle('doc-on', on); tog.textContent = on ? '收起课件' : '📄 显示课件'; tog.setAttribute('aria-expanded', on ? 'true' : 'false');  };
+    const setDoc = on => { $('#nb-split').classList.toggle('doc-on', on); tog.innerHTML = ICON.book + (on ? '收起课件' : '显示课件'); tog.setAttribute('aria-expanded', on ? 'true' : 'false');  };
     tog.onclick = () => setDoc(!$('#nb-split').classList.contains('doc-on'));
     try { localStorage.removeItem('tingkeben.nbDoc'); } catch (e) {}   // 每次打开都是默认（课件收起），不记上次
     renderTodo($('#note-todo'), note, course, () => renderTodo($('#note-todo'), note, course));
@@ -2136,7 +2155,7 @@ async function renderRecap(note, course, pane, id, rerender) {
   pane.className = 'card pad tool-pane';
   pane.innerHTML = `<div class="row noprint recap-bar">
       <div class="grow"><b>复盘</b> <span class="hint">${note.recap ? '整理于 ' + fmtDate(note.recapAt || Date.now()) + (note.recapSig && note.recapSig !== recapSig(note) ? ' · 笔记后来改过，可以重新整理' : '') : '课后把这节课重新理一遍逻辑、重新排版，专门用来复习'}</span></div>
-      <button class="btn small primary" id="rc-enhance" title="先用录音、手写和补充笔记把原来的 AI 笔记补完整，再复盘会更准">${ICON.spark}课后优化笔记</button>
+      <button class="btn small primary" id="rc-enhance" title="先用录音、手写和补充笔记把原来的 AI 笔记补完整，再复盘会更准">${ICON.spark}优化笔记</button>
       ${note.recap && !busy ? `<button class="btn small" id="rc-copy">复制</button><button class="btn small" id="rc-docx">导出 Word</button><button class="btn small" id="rc-pdf">导出 PDF</button><button class="btn small" id="rc-redo">重新整理</button>` : ''}
       ${rerender ? '' : '<button class="btn small ghost" id="rc-raw" title="看 / 改原来的笔记文字">原始笔记</button>'}
     </div>
@@ -2152,7 +2171,7 @@ async function renderRecap(note, course, pane, id, rerender) {
   const rawBtn = $('#rc-raw', pane); if (rawBtn) rawBtn.onclick = () => renderNote(id, 'text', { raw: true });
   $('#rc-enhance', pane).onclick = () => enhanceNote(note, course, async () => { Object.assign(note, await DB.get('notes', id)); again(); });
   const start = () => {
-    if (!String(note.markdown || '').trim()) { toast('这份笔记还没有文字：先生成笔记，或者点「课后优化笔记」把录音、手写和补充笔记整理进来'); return; }
+    if (!String(note.markdown || '').trim()) { toast('这份笔记还没有文字：先生成笔记，或者点「优化笔记」把录音、手写和补充笔记整理进来'); return; }
     if (!keysReady().notes) { toast(AI.textAI().need); return; }
     const job = Jobs.start('recap:' + id, '复盘：' + note.title);
     const run = (async () => {
@@ -2504,7 +2523,7 @@ function bindInterpretation(root, prefix, redraw) {
     el('policy').textContent = classTranslationHint(Settings.load());
     el('pace-note').textContent = {
       fast:'成句即发送，请求较多。',
-      balanced: Settings.load().translateProvider === 'deepseek' ? '每两句一起翻，最多等约 4.5 秒。' : '至少两个免费服务能用、今天还剩 500 次以上时一句一翻，免费次数会用得快一些；不够时自动改成两句一起翻。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
+      balanced: Settings.load().translateProvider === 'deepseek' ? '每两句一起翻，最多等约 4.5 秒。' : '至少两个免费服务能用、今天还剩 1000 次以上时一句一翻；不够时自动改成两句一起翻。免费次数会用得快一些，一天课多、又设了 DeepSeek 接着翻的，付费的那部分也会多一点。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
     }[pace.value];
   };
   explain();
@@ -2749,12 +2768,22 @@ const liveUI = {
     const jump = $('#l-jump', box.parentElement), interim = $('#interim', box.parentElement);
     box.style.scrollBehavior = 'auto'; // 平滑滚动的中间帧会被误判成手动回看
     bindLiveInterpretation(box,sess);
-    const ui = box._live = { sess, progress:$('#l-progress'), interim, follow: true, watch: new Set(), segs: sess.segments, from: 0 };
+    const ui = box._live = { sess, progress:$('#l-progress'), retryAll:$('#l-retryall'), interim, follow: true, watch: new Set(), segs: sess.segments, from: 0 };
+    // 横幅、进度卡出来时字幕框会矮一截：本来跟着最新的就接着贴住底，也别把这种高度变化当成「学生自己往上翻了」
+    let high = box.clientHeight;
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { high = box.clientHeight; if (ui.follow) box.scrollTop = box.scrollHeight; }).observe(box);
     box.addEventListener('scroll', () => {
+      if (ui.follow && box.clientHeight !== high) return;
       ui.follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
       jump.hidden = ui.follow;
     });
     jump.onclick = () => { ui.follow = true; jump.hidden = true; box.scrollTop = box.scrollHeight; };
+    // 断网、限流以后常常一次剩好几句没翻：不用一句一句点
+    if (ui.retryAll) ui.retryAll.onclick = () => {
+      const ids = [];
+      ui.segs.forEach((g, i) => { if (g.status === 'failed') { ui.watch.add(i); ids.push(g.id); } });   // 记进 watch：翻好以后这几行才会重画
+      ids.forEach(id => State.live?.retry(id));
+    };
     this.interim({ en: sess.draftEn, zh: sess.draftZh });
     this.queue(box);
   },
@@ -2815,6 +2844,12 @@ const liveUI = {
         for (const i of watch) if (i < from) paint(i);
         for (let i = from; i < segs.length; i++) paint(i);
         ui.from = Infinity;
+        if (ui.retryAll) {
+          let n = 0; for (const g of segs) if (g.status === 'failed') n++;
+          const show = n > 1 && !ui.sess.originalOnly;
+          if (show) { const t = `还有 ${n} 句没翻 · 全部重试`; if (ui.retryAll.textContent !== t) ui.retryAll.textContent = t; }
+          if (ui.retryAll.hidden !== !show) ui.retryAll.hidden = !show;
+        }
       }
       if (ui.draft) {
         ui.draft = false;
@@ -2823,6 +2858,7 @@ const liveUI = {
         if (zh.firstChild.textContent !== ui.zh) zh.firstChild.textContent = ui.zh;
         if (en.textContent !== ui.en) en.textContent = ui.en;
         zh.hidden = !ui.zh; en.hidden = !ui.en;
+        interim.classList.toggle('blank', !ui.zh && !ui.en);
         if (ui.follow) interim.scrollTop = interim.scrollHeight;
       }
       if (ui.follow) box.scrollTop = box.scrollHeight;
@@ -2835,9 +2871,11 @@ const liveUI = {
     el.className = 'pill ' + cls; el.textContent = txt;
     // 连接恢复了：把「断开了，正在重连」那类横幅收起来。以前它会一直挂到下课，旁边却是绿色的「实时转写中」，两句话互相矛盾。
     // 别的横幅（存不进本机、麦克风重新打不开等）不是连接的事，照旧留着
-    // 「收不到声音」那条（kind 是 mic）等声音回来了再收
+    // 「收不到声音」那条（kind 是 mic）等声音回来了再收；「翻译暂时受限」（slow）等翻译恢复了收
     const err = $('#l-err');
-    if (err && ((st === 'live' && err.dataset.kind === 'link') || (st !== 'nosound' && err.dataset.kind === 'mic'))) { err.hidden = true; err.dataset.kind = ''; }
+    if (err && ((st === 'live' && /^(link|slow)$/.test(err.dataset.kind || '')) || (st !== 'nosound' && err.dataset.kind === 'mic'))) { err.hidden = true; err.dataset.kind = ''; }
+    const quiet = $('#l-quiet');
+    if (st !== 'nosound' && quiet && quiet.dataset.kind === 'mic') { quiet.hidden = true; quiet.dataset.kind = ''; }
   },
   // kind = 'link'：这条说的是「转写连接正断着」，连上以后自动收起（见上面的 status）；不传就一直留着
   // 页面上看得到这条横幅，就不再弹提示条：同一句话说两遍，提示条还正好盖住最下面的字幕。在别的页面、或者工作台右栏关着时照旧弹
@@ -2874,11 +2912,17 @@ const liveUI = {
   },
   /* 10 分钟没听到声音：不自动停，问一句（学 Otter 的 NO_SPEECH，但决定权留给人） */
   quiet(mins) {
-    const el = $('#l-quiet');
+    const el = $('#l-quiet'), err = $('#l-err');
+    // 「收不到声音，这段时间没有录到」还挂着：别再说「录音还在继续」，两句话对不上。收成一条，照实说没录到
+    const out = !!(State.live && State.live.micOut) || !!(err && !err.hidden && err.dataset.kind === 'mic');
+    const why = out ? '这段时间没有录到声音。是不是下课了？也可能在通话，或者麦克风被静音了。' : '是不是下课了？也可能麦克风被静音了。录音还在继续。';
     // 笔记工作台里没有这条横幅（那里地方小）：用一条停留久一点的提示代替。以前在工作台里录音永远收不到这个提醒
-    if (!el) toast(`已经 ${mins} 分钟没识别到声音。是不是下课了？也可能麦克风被静音了。录音还在继续，要结束请点停止。`, 15000);
+    if (!el) toast(`已经 ${mins} 分钟没识别到声音。${why}要结束请点停止。`, 15000);
     else {
-      const t = $('#l-quiet-t'); if (t) t.textContent = `已经 ${mins} 分钟没识别到声音`;
+      const t = $('#l-quiet-t'), w = $('#l-quiet-w'); if (t) t.textContent = `已经 ${mins} 分钟没识别到声音`;
+      if (w) w.textContent = why;
+      el.dataset.kind = out ? 'mic' : '';
+      if (out && err) err.hidden = true;
       el.hidden = false;
     }
     try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('听课本还在录音', { body: `${mins} 分钟没听到声音，是不是下课了？`, tag: 'tkb-quiet' }); } catch (e) {}
@@ -2901,6 +2945,15 @@ document.addEventListener('keydown', e => {
     $('#l-focus[aria-pressed="true"]')?.click();
   }
 });
+/* 上课页的版式（字幕占满一屏、专注字幕）靠 .app 上的两个类，不用 CSS 的 :has()：
+   有 :has() 在，每秒改一次计时、每来一句字幕，浏览器都要把整页两千多句的样式重算一遍，越往后越卡。
+   页面换掉时（切走、停止录音）由下面的观察器收回来 */
+function liveLayout() {
+  const c = view.closest('.app').classList;
+  c.toggle('live-on', !!view.querySelector(':scope > .live-top'));
+  c.toggle('live-focus', !!view.querySelector('#l-focus[aria-pressed="true"]'));
+}
+new MutationObserver(liveLayout).observe(view, { childList: true });
 function renderLiveRunning() {
   const sess = State.live, s = Settings.load();
   view.innerHTML = `
@@ -2910,15 +2963,16 @@ function renderLiveRunning() {
       <div class="grow live-course"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${(sess.originalOnly ?? liveEnglishOnly()) ? '' : '<span id="l-progress"></span>'}<span class="live-mode">${(sess.originalOnly ?? liveEnglishOnly()) ? '' : '中文同传 · '}${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.mode === 'VERBATIM' && sess.vocab.length ? ` · ${Math.min(sess.vocab.length, 100)} 个关键词` : ''}</span></div></div>
       <div class="live-acts">
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
-      <button class="btn" id="l-confused" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek 或 Claude key），课后还能用中文重讲">❓ 没听懂</button>
+      <button class="btn" id="l-confused" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek 或 Claude key），课后还能用中文重讲">${ICON.help}没听懂</button>
       <button class="btn" id="l-focus" aria-pressed="false" title="隐藏导航，按 Esc 退出">专注字幕</button>
       </div>
       ${captionMenu(sess)}
     </div>
     <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
     <div class="banner" id="l-err" hidden></div>
+    <button type="button" class="btn small l-retryall" id="l-retryall" hidden></button>
     <div class="banner quiet-banner" id="l-quiet" hidden>
-      <div class="grow"><strong id="l-quiet-t">已经 10 分钟没识别到声音</strong><div class="hint">是不是下课了？也可能麦克风被静音了。录音还在继续。</div></div>
+      <div class="grow"><strong id="l-quiet-t">已经 10 分钟没识别到声音</strong><div class="hint" id="l-quiet-w">是不是下课了？也可能麦克风被静音了。录音还在继续。</div></div>
       <button class="btn small" id="l-quiet-cont">继续录</button>
       <button class="btn small primary" id="l-quiet-stop">结束录音</button>
     </div>
@@ -2928,6 +2982,7 @@ function renderLiveRunning() {
       <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>
       <div class="catchup" id="l-catchup" hidden></div>
     </div>`;
+  liveLayout();
   const box = $('#captions');
   const applyView = () => { box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); if (box._live) liveUI.queue(box); };
   applyView();
@@ -2936,6 +2991,7 @@ function renderLiveRunning() {
     const on = focus.getAttribute('aria-pressed') !== 'true';
     focus.setAttribute('aria-pressed', String(on));
     focus.textContent = on ? '退出专注' : '专注字幕';
+    liveLayout();
     // 保持当前回看位置。原先跟随老师时才对齐到最新一句。
     if (box._live?.follow) box.scrollTop = box.scrollHeight;
     window.scrollTo({top:0,behavior:'instant'});
@@ -3837,6 +3893,13 @@ async function renderSession(id) {
   // hasAudio 跟着录音记录云同步，声音本身不同步：从别的设备同步来的录音，本机其实没有声音，补转做不了
   let audioHere = !!s.hasAudio;
   if (s.hasAudio) { try { audioHere = (await DB.count('audio', 'sessionId', id)) > 0; } catch (e) {} }
+  // 「没能存进本机」的那几块：后来补存成功了、或者声音压根不在这台设备上的，不提示（记录可能是从别的设备同步来的旧样子）
+  const holes = [];
+  if (audioHere) for (const h of Array.isArray(s.audioHoles) ? s.audioHoles : []) {
+    if (!h || !Number.isFinite(h.t)) continue;
+    let there = false; try { there = !!(await DB.get('audio', id + '_' + String(h.idx).padStart(4, '0'))); } catch (e) {}
+    if (!there) holes.push(h);
+  }
   if (location.hash.slice(1) !== 'session-' + id) return;
   SessionPlayer.close();
   if (sessionBriefOff) sessionBriefOff();
@@ -3863,7 +3926,7 @@ async function renderSession(id) {
   const span = n => n < 90 ? Math.round(n) + ' 秒' : Math.round(n / 60) + ' 分钟';
   const lostRows = [
     ...(Array.isArray(s.micLost) ? s.micLost : []).map(m => [Number(m.t) || 0, `这里有约 ${span(Number(m.secs) || 0)}没收到声音（可能在通话或被静音），没有录到`]),
-    ...(s.hasAudio && Array.isArray(s.audioHoles) ? s.audioHoles : []).filter(h => Number.isFinite(h.t)).sort((a, b) => a.t - b.t)
+    ...holes.sort((a, b) => a.t - b.t)
       .reduce((out, h) => { const p = out[out.length - 1]; if (p && Math.abs(p.t + p.secs - h.t) <= 2) p.secs += h.secs; else out.push({ t: h.t, secs: h.secs }); return out; }, [])
       .map(h => [h.t, `从 ${fmtTime(h.t)} 起约 ${span(h.secs)}的录音没能存进本机，回听时是静音`]),
   ].sort((a, b) => a[0] - b[0]);
@@ -3887,9 +3950,9 @@ async function renderSession(id) {
     <div>
       ${Nav.crumb(course ? 'course-' + course.id + '~sessions' : 'home', course ? course.name : '课程主页')}
       <div class="head" style="margin-top:6px">
-        <div class="grow"><h1 id="s-title">${esc(s.title)}</h1><div class="meta">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${s.segments.length} 句${s.highlights.length ? ' · ' + s.highlights.length + ' 个标记' : ''}</div></div>
+        <div class="grow"><h1 id="s-title">${esc(s.title)}</h1><div class="meta">${fmtDate(s.startedAt)} · ${fmtTime(s.duration)} · ${saidCount(s)} 句${markN ? ' · ' + markN + ' 个标记' : ''}</div></div>
         <div class="row session-actions">
-          <button class="btn primary" id="s-ask"><span class="ico" aria-hidden="true">💬 </span>问这段录音</button>
+          <button class="btn primary" id="s-ask">${ICON.chat}问这段录音</button>
           ${course ? `<button class="btn" id="s-enhance" title="把这段录音和手写内容一起整理进笔记">${ICON.spark}优化笔记</button>` : ''}
           <button class="btn small" id="s-fix" hidden>翻译成中文</button>
           <details class="more" id="s-more"><summary class="btn" aria-label="更多录音操作">更多 ▾</summary>
@@ -3915,7 +3978,7 @@ async function renderSession(id) {
     </section>
     <section class="s-pane" id="s-pane-marks" role="tabpanel" aria-labelledby="s-tab-marks" ${tab === 'marks' ? '' : 'hidden'}>
     ${markN ? '' : '<div class="empty noprint"><strong>这节课没有标记</strong>上课时点「标记重点」或「没听懂」，下课后会列在这里。</div>'}
-    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow cf-near mark-near">${nearHTML(c.t, c.near, 2)}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain || c.catchup ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.catchup ? `<div class="cf-quick"><b>课上看到的中文要点</b>${esc(c.catchup)}</div>` : ''}${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
+    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px"><span class="ic">${ICON.help}</span>没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow cf-near mark-near">${nearHTML(c.t, c.near, 2)}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain || c.catchup ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.catchup ? `<div class="cf-quick"><b>课上看到的中文要点</b>${esc(c.catchup)}</div>` : ''}${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
     ${(s.highlights || []).length ? `<div class="card pad marks-card">
       <div class="row" style="justify-content:space-between"><b>${ICON.star}标记重点 · ${s.highlights.length}</b><span class="hint">只回看你按过标记的时间点，不用从头听</span></div>
       <div class="mark-list">${s.highlights.map((h, i) => `<div class="mark-item"><button class="mark-time" data-hl="${i}" title="跳到这一句">${fmtTime(h.t)}</button><span class="grow mark-near">${nearHTML(h.t, h.near)}</span><button class="btn small ghost" data-hl-play="${i}">听 30 秒</button></div>`).join('')}</div>
@@ -4353,7 +4416,7 @@ async function renderSession(id) {
     if (!show) { if (b) b.remove(); return; }
     if (b || !caps.isConnected) return;
     b = document.createElement('button');
-    b.type = 'button'; b.id = 's-askback'; b.className = 'btn small primary ask-back noprint'; b.textContent = '💬 回到问答';
+    b.type = 'button'; b.id = 's-askback'; b.className = 'btn small primary ask-back noprint'; b.innerHTML = ICON.chat + '回到问答';
     b.onclick = () => { b.remove(); openAsk(); };
     caps.closest('.seg-list').after(b);
     // 贴着屏幕下沿、停在播放条（没有播放条时是手机的底部导航）上方：按它们实际的位置算，
@@ -4584,6 +4647,7 @@ async function renderSession(id) {
       const y = window.scrollY;
       await renderSession(id);
       window.scrollTo(0, y);
+      document.dispatchEvent(new CustomEvent('tkb-chat', { detail: { key: 'sessions:' + id, facts: 1 } }));   // 开着的「问这段录音」：句数跟着变
       return;
     }
     gapBtns().forEach(b => { b.disabled = false; delete b.dataset.gapstop; const g = s.segments.find(x => x.id === b.dataset.gapfix); b.textContent = g ? gapIdle(g) : '用录音补上这段'; });
@@ -4661,7 +4725,7 @@ function renderSettings(cat = '') {
               <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐） · 额度宽裕时一句一翻；快用完时自动改成两句一起翻</option>
               <option value="fast" ${s.translatePace === 'fast' ? 'selected' : ''}>极速：一句一翻，最快但最费额度</option>
               <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 等 3 句或约 8 秒再提交翻译</option>
-            </select><span class="hint">「均衡」要至少两个免费服务能用、今天还剩 500 次以上才一句一翻，免费次数会用得快一些；选了「只用 DeepSeek」时一直是两句一起翻。灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
+            </select><span class="hint">「均衡」要至少两个免费服务能用、今天还剩 1000 次以上才一句一翻，免费次数会用得快一些；选了「只用 DeepSeek」时一直是两句一起翻。灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
           <div class="field"><label for="w-max">老师一直不停时，最多几秒强制翻一次</label><input id="w-max" type="number" min="3" max="20" value="${s.maxWaitSec || 6}"><span class="hint">越小中文越及时，但句子会被切得更碎；建议 5–8</span></div>
         </div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-micraw" ${s.micRaw ? 'checked' : ''}>关掉麦克风降噪（老师离得远、字幕漏词时试试，下次录音生效）</label>
@@ -4737,7 +4801,7 @@ function renderSettings(cat = '') {
           <p class="hint">仅在信任的云服务上开启。服务管理员可以查看上传的密钥。关闭后停止本机同步，云端已有的副本会保留。</p>
           <div class="row" style="margin-top:8px"><button class="btn small primary" id="cl-sync">立即同步</button><button class="btn small" id="r2-all">全部课件下载到本机</button>${Sync.account().role === 'owner' ? '<button class="btn small" id="cl-admin">邀请朋友 / 管理账号</button>' : ''}${Sync.account().role === 'user' ? '<button class="btn small" id="cl-pwd">改密码</button>' : ''}<button class="btn small ghost" id="cl-out">退出登录</button><span class="hint" id="r2-info"></span></div>`
           : `<div class="row"><button class="btn primary" id="cl-login">登录</button><button class="btn small" id="cl-guide">一步步教我建</button><button class="btn ghost small" id="cl-reg">我有邀请码</button></div>
-          <div class="hint">云服务要自己建一个：用自己的 Cloudflare 账号，免费额度 10 GB，大约 15 分钟，数据只在你自己手里。步骤见「帮助」菜单里的《云服务说明》。不登录也能正常用，只是不在设备之间同步。</div>`}
+          <div class="hint">云服务要自己建一个：用自己的 Cloudflare 账号，免费额度 10 GB，大约 15 分钟，数据只在你自己手里。点「一步步教我建」，里面有完整教程。不登录也能正常用，只是不在设备之间同步。</div>`}
       </section>
       <section class="card pad" id="r2">
         <details><summary style="font-weight:600;cursor:pointer">高级：不用云服务，直接连 R2（要在每台设备填 key）</summary>
@@ -4777,7 +4841,7 @@ function renderSettings(cat = '') {
       <section class="card pad" id="costs"></section>
       <section class="card pad">
         <h2>数据</h2>
-        <p>数据存在这台设备里；设好上面的云同步后会自动同步到另一台设备。也可以手动导出备份。</p>
+        <p>数据存在这台设备里；在「设置 → 云同步」登录后会自动同步到另一台设备。也可以手动导出备份。</p>
         <div class="row"><button class="btn small" id="b-export">导出备份</button><label class="btn small">导入备份<input type="file" id="b-import" accept=".json" hidden></label><span class="hint" id="b-usage"></span></div>
       </section>
     </div>
@@ -5399,7 +5463,7 @@ async function renderVocab(courseId, mode = 'card') {
   const cid = courseId || (courses[0] && courses[0].id);
   view.innerHTML = `<div class="head"><div><h1>重点词汇</h1><div class="meta">整理出来的术语先筛一遍，不会的进生词本按遗忘曲线背；课件或笔记里选中一个词也能直接加</div></div>${Nav.crumb('review', '复习', 'btn small ghost')}</div>
     <div class="chips">${courses.map(c => `<a class="chip ${cid === c.id ? 'on' : ''}" href="#vocab~${c.id}~${mode}">${esc(c.name)}</a>`).join('')}</div>
-    <div class="seg" id="vb-mode" style="margin-bottom:12px"><button data-vm="card" class="${mode === 'card' ? 'on' : ''}">🃏 生词本</button><button data-vm="list" class="${mode === 'list' ? 'on' : ''}">📖 全部词汇</button></div>
+    <div class="seg" id="vb-mode" style="margin-bottom:12px"><button data-vm="card" class="${mode === 'card' ? 'on' : ''}">生词本</button><button data-vm="list" class="${mode === 'list' ? 'on' : ''}">全部词汇</button></div>
     <div id="vocab-body"></div>`;
   $$('#vb-mode [data-vm]').forEach(b => b.onclick = () => { Nav.setTab('vocab~' + cid + '~' + b.dataset.vm); renderVocab(cid, b.dataset.vm); });
   if (mode === 'list') await vocabList(cid, $('#vocab-body'));

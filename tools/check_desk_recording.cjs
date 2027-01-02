@@ -20,7 +20,7 @@ const { deskLive, linkDeskRecording } = vm.runInNewContext(
   fs.readFileSync(__dirname + '/../study.js', 'utf8') + '\n;({deskLive,linkDeskRecording})', {
     DB, State, Settings: { load: () => ({}) }, ICON: {}, liveUI: { attach: noop, status: noop },
     window: { addEventListener: noop }, document: { addEventListener: noop, hidden: true },
-    clearInterval: noop, toast: noop, renderSide: noop, interpretationBar: () => '', esc: String, fmtTime: String,
+    clearInterval: noop, toast: noop, renderSide: noop, interpretationBar: () => '', esc: String, fmtTime: String, saidCount: s => s.segments.length,
     $(key) {
       if (!nodes.has(key)) nodes.set(key, { isConnected: true, style: { setProperty: noop } });
       return nodes.get(key);

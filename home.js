@@ -4,7 +4,8 @@ const DeskHome = (() => {
   const cache = new Map();
   const normalize = s => String(s || '').normalize('NFKC').toLowerCase();
   const wordsOf = s => normalize(s).split(/\s+/).filter(Boolean);
-  const transcript = g => normalize([g.en, g.zh].filter(Boolean).join('\n'));
+  // 「这里断网了」「没有听出字」那种记号行不是老师说的话，搜不到它
+  const transcript = g => g.gap ? '' : normalize([g.en, g.zh].filter(Boolean).join('\n'));
   const summaries = {
     files: ({id,courseId,status,name,moodleTitle,folder,phase,addedAt,prep,hasBlob,blob}) =>
       ({id,courseId,status,name,moodleTitle,folder,phase,addedAt,prep:prep && {terms:prep.terms},hasBlob:!!(hasBlob || blob)}),
@@ -12,7 +13,7 @@ const DeskHome = (() => {
       ({id,courseId,title,createdAt,updatedAt,status,mastered,wrong,todo,sessionId,sessionIds,markdown,prevMarkdown:!!prevMarkdown,
         study:study && {points:(study.points || []).map(p => ({id:p.id})),quiz:(study.quiz || []).map(q => q && ({q:q.q}))}}),
     sessions: ({id,courseId,title,startedAt,segments}) => ({id,courseId,title,startedAt,
-      lines:(segments || []).map(g => ({t:g.t,text:transcript(g)}))})
+      lines:(segments || []).filter(g => g && !g.gap).map(g => ({t:g.t,text:transcript(g)}))})
   };
   DB.onChange(store => store ? cache.delete(store) : cache.clear());
   let expire;
