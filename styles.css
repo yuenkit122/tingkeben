@@ -426,6 +426,14 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .chat-in textarea { border: 0; resize: none; outline: none; min-height: 44px; background: transparent; padding: 4px; font-size: 15px; }
 .chat-in select { width: auto; min-height: 32px; font-size: 12.5px; padding: 0 8px; }
 .ask-card { height: calc(100vh - 190px); min-height: 420px; padding: 14px; }
+/* 手机宽度（底下有一排导航）：选项、说明、快捷问题加起来可能比这张卡片定的高度还高。
+   以前输入框会顶出卡片，矮一点的手机上滚到最底「发送」还压在底部导航下面、点不到。
+   改成卡片至少装得下里面的东西（消息区最少 120px，消息多了照旧在消息区里滚），整页往下滚就能把「发送」露出来 */
+@media (max-width: 760px) {
+  .ask-card { display: flex; flex-direction: column; height: auto; min-height: 420px; min-height: max(420px, calc(100vh - 190px)); }
+  .ask-card > .chat { flex: 1 1 auto; height: auto; }
+  .ask-card > .chat > .chat-log { flex: 1 1 0px; }
+}
 .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 100vw); z-index: 30; background: var(--sheet); border-left: 1px solid var(--line); box-shadow: -8px 0 30px rgba(0,0,0,.08); display: flex; flex-direction: column; transform: translateX(100%); transition: transform .2s ease; padding-top: env(safe-area-inset-top); }
 .drawer.open { transform: none; }
 .drawer-head { display: flex; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--line); }
@@ -3237,12 +3245,19 @@ html.is-touch .ask-back { min-height: 42px; padding: 0 16px; }
 .learn-row.kept .learn-acts, .learn-preview .learn-acts { margin: 8px 0 0; }
 .learn .btn, .learn-log .btn { min-height: 38px; flex: none; }
 /* 问句里「错的」要看得清，不划掉；预览里逐句对照时才划掉 */
-.learn del, .learn-log del { color: var(--danger); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--danger) 12%, transparent); }
+/* 字的颜色往正文色那边靠一点、底色淡一点：这两个词是整张卡片里最要紧的，深浅色下都要看得清（对比度 4.5 以上） */
+.learn del, .learn-log del { color: var(--danger); color: color-mix(in srgb, var(--danger) 62%, var(--ink)); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--danger) 8%, transparent); }
 .learn-line del { text-decoration: line-through; font-weight: 400; }
-.learn ins, .learn-log ins { color: var(--ok); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.learn ins, .learn-log ins { color: var(--ok); color: color-mix(in srgb, var(--ok) 62%, var(--ink)); text-decoration: none; font-weight: 600; padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--ok) 8%, transparent); }
 .learn-ok { color: var(--ok); font-weight: 700; }
 .learn-note { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
 .learn-note.bad { color: var(--danger); }
+/* 「这门课别的句子里还有 N 处」的提醒：要比普通小字醒目 */
+.learn-note.learn-warn { padding: 6px 10px; border-left: 3px solid var(--warn); border-radius: 6px; background: var(--sheet); color: var(--ink); }
+/* 说明里夹着的录音名链接：手指点得到的地方有 38px 高。
+   上下只往回收 5px（不是 9px 全收回）：带链接的行因此比普通行松一点（行距约 29px），
+   这样几个录音名折成两行时，下一行那个的可点范围够不着上一行的字——在上一行的字上点，不会点到下一行那段录音 */
+.learn-note a, .learn-logrow a { display: inline-block; padding: 9px 2px; margin: -5px -2px; color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
 .learn-foot { margin: 6px 0 0; }
 .learn-preview { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--sheet); border: 1px solid var(--line); }
 .learn-preview p { margin: 0 0 8px; }
@@ -3276,6 +3291,9 @@ html.is-touch .tref.cref { font-size: 13.5px; padding: 1px 9px; }
 @media print { .tref.cref { color: #000; background: none; border-color: #999; } }
 
 /* ===== 2.9.0 老师交代的事：待办和截止日期总表 ===== */
+/* 课程页多了第 4 个标签：窄屏时「课堂录音」只写「录音」；还放不下就横着滑，右边没露出来的那一截淡掉，看得出后面还有 */
+@media (max-width: 560px) { .course-tabs .tab-long { display: none; } }
+.course-tabs.more-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); }
 /* 一条待办：勾 · 类别 · 文字（下面是哪节课、截止日期）· 右边的小操作。窄屏时操作自己折到下一行，不把文字挤没 */
 .td-list { list-style: none; margin: 0; padding: 0; }
 .td-list .td-item {
@@ -3351,7 +3369,23 @@ html.is-touch .tref.td-hear::after { display: none; }
 }
 #dl-ics:hover { text-decoration: underline; }
 #dl-refresh + #dl-ics { margin-left: 16px; }
+/* 怎么把日历文件加进系统日历：常驻的一行小字，不放在几秒就消失的提示条里 */
+.agenda .td-ics-how { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
+/* 首页只列了最早的几条时：明说后面还有，并给去处 */
+.agenda .td-more { margin: 8px 0 4px; padding: 8px 12px; border-radius: 10px; background: var(--accent-soft); color: var(--ink); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.agenda .td-more b { font-weight: 650; }
+.td-more-links { display: flex; flex-wrap: wrap; gap: 0 6px; margin-top: 2px; }
+.td-more-links a, .td-more-links span { display: inline-flex; align-items: center; min-height: 38px; padding: 0 8px; margin-left: -8px; font-weight: 600; }
+.td-more-links a { color: var(--accent); text-decoration: none; border-radius: 8px; }
+.td-more-links a:hover { text-decoration: underline; }
+.td-more-links span { color: var(--muted); font-weight: 500; }
 
+/* 提示条：
+   · 宽度按内容来（以前靠左边 50% 定位，实际最宽只有半屏，手机上长一点的话被挤成六七行的椭圆，边角的字还被圆角切掉）；
+   · 多行时用小一点的圆角；
+   · 条子本身不挡点击（它在手机上常常压着下面一排按钮，点不动又没反应），只有里面的「撤回」这类按钮能点。 */
+.toast { width: max-content; border-radius: 20px; pointer-events: none; }
+.toast button, .toast a { pointer-events: auto; }
 /* 提示条里的「撤回」 */
 .toast .td-undo {
   -webkit-appearance: none; appearance: none; margin: -6px -8px -6px 10px; min-height: 38px; padding: 0 12px; border: 0; border-radius: 999px;
@@ -3378,7 +3412,7 @@ html.is-touch .tref.td-hear::after { display: none; }
   .td-form-acts .grow { flex-basis: 100%; height: 0; }
   .td-form-acts .btn:not(.td-drop) { flex: 1 1 auto; }
 }
-@media print { .td-check, .td-acts .brief-mini, .td-hidden, .td-board-top .btn, .td-ics-tip, #dl-ics { display: none !important; } }
+@media print { .td-check, .td-acts .brief-mini, .td-hidden, .td-board-top .btn, .td-ics-tip, .td-ics-how, #dl-ics { display: none !important; } }
 
 /* ===== 2.9.0 课上没跟上 ===== */
 /* 上课点「没听懂」后出在字幕下面的中文小卡片（catchup.js）。它是字幕区的一个普通兄弟块，占自己的位置、不盖在字幕上；
@@ -3404,7 +3438,23 @@ html.is-touch .tref.td-hear::after { display: none; }
 .catchup .cu-text:empty, .catchup .cu-msg:empty { display: none; }
 .catchup .cu-text:not(:empty) + .cu-msg { margin-top: 6px; }
 .catchup .cu-foot { margin-top: 6px; font-size: 12px; line-height: 1.5; color: var(--faint); }
-#dk-right .catchup { margin: 6px 0 0; max-height: 200px; max-height: min(200px, 30vh); }
+/* 工作台右栏（iPad 横着上课最常用）：四行要点要 300px 上下，原来 200px 只露得出一半 */
+#dk-right .catchup { margin: 6px 0 0; max-height: 320px; max-height: min(320px, 45vh); }
+#dk-right .catchup .cu-body { font-size: 14.5px; }
+/* 没滚到底：底边淡掉，看得出下面还有字 */
+.catchup.cu-more .cu-body { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 30px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 30px), transparent); }
+/* 收起以后留的细条：点左边展开，右边 × 关掉 */
+.catchup.cu-min { min-height: 0; }
+.catchup .cu-bar { display: flex; align-items: stretch; }
+.catchup .cu-bar .cu-head { flex: 1 1 auto; min-width: 0; min-height: 38px; border-bottom: 0; }
+.catchup .cu-gone {
+  -webkit-appearance: none; appearance: none; flex: none; width: 42px; min-height: 38px; padding: 0; border: 0; border-left: 1px solid var(--line); border-radius: 0;
+  background: var(--paper-2); color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; touch-action: manipulation;
+}
+/* 连着点「没听懂」、卡片没换：闪一下边框 */
+@keyframes cu-flash { from { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 55%, transparent); } to { box-shadow: 0 0 0 0 transparent; } }
+.catchup.cu-flash { animation: cu-flash .9s ease-out; }
+@media (prefers-reduced-motion: reduce) { .catchup.cu-flash { animation: none; } }
 .cu-open > .dk-caps { min-height: 96px; }   /* 工作台右栏很矮时（小手机）：卡片自己缩，字幕至少留两三行 */
 .live-sheet.cu-open > #captions { min-height: 120px; }   /* 录音页同理：卡片开着时字幕区再多留一点 */
 @media (max-width: 760px) {

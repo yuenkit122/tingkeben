@@ -2004,12 +2004,13 @@ const Recall = (() => {
     const all = list(sessions).filter(s => s && s.id != null).slice()
       .sort((a, b) => (Number(a.startedAt) || 0) - (Number(b.startedAt) || 0) || (String(a.id) < String(b.id) ? -1 : 1));
     const title = s => String(s.title || '').replace(/\s+/g, ' ').trim() || '课堂录音';
+    // 名字太长会截短。重名要按「截短以后显示出来的样子」来数：开头一样、只有结尾不同的两段录音，截短后长得一模一样，也得带上日期才分得清
+    const cut = t => (t.length > 22 ? t.slice(0, 21) + '…' : t);
     const seen = {};
-    all.forEach(s => { const t = title(s); seen[t] = (seen[t] || 0) + 1; });
+    all.forEach(s => { const t = cut(title(s)); seen[t] = (seen[t] || 0) + 1; });
     return all.map((s, i) => {
-      const t = title(s), d = date(s.startedAt);
-      const short = t.length > 22 ? t.slice(0, 21) + '…' : t;
-      return { n: i + 1, s, name: seen[t] > 1 && d ? `${short}（${d}）` : short, head: (d ? d + ' ' : '') + t };
+      const t = title(s), d = date(s.startedAt), short = cut(t);
+      return { n: i + 1, s, name: seen[short] > 1 && d ? `${short}（${d}）` : short, head: (d ? d + ' ' : '') + t };
     });
   }
   // 有内容（有句子或有速览）的录音才列进对照表
@@ -2251,6 +2252,8 @@ const Recall = (() => {
     return `[${fmt(g.t)}]${g.important ? '【老师强调】' : ''}${g.starred ? '【学生标记重点】' : ''}${g.confused ? '【学生没听懂】' : ''} ${clip(en || zh)}${en && zh ? '\n　' + clip(zh) : ''}`;
   }
   const HEAD = '## 按这次的问题在逐句转写里搜到的老师原话';
+  // 「原话里没搜到」这句话只在学生问的就是原话时才有用；问学习进度、复习计划、打个招呼时冒出这么一句，只会让人摸不着头脑
+  const ONLY_IF = '只有当学生问的是「老师说过什么、哪节课讲的、原话是什么」这类要翻原话的问题时，才告诉他「录音原话里没搜到」，并建议换个说法或者用英文关键词再问一次；别的问题（学习进度、复习计划、把重点串一遍、打招呼这类）照常回答，不要提没搜到这件事。';
 
   /* ---------- 挑片段、拼成材料 ----------
      pick(rank 的结果, corpus, number 的结果, { limit, places }) → { text, places, sentences, sessions }
@@ -2310,24 +2313,30 @@ const Recall = (() => {
     if (!searched) return empty;
     const lex = lexicon(numbered.map(x => x.s), course);
     const opts = { limit: Math.max(1500, Math.floor(limit || LIMIT)), places: places || PLACES };
-    let got = pick(rank(units(question, lex), sents), sents, numbered, opts), viaPrev = false;
-    if (!got.sentences && prev && low(prev) !== low(question)) {
-      const again = pick(rank(units(prev, lex), sents), sents, numbered, Object.assign({ note: '注意：这次的问题在转写里一句都没搜到，下面是按学生上一个问题搜到的；和这次的问题无关就不要引用，并告诉学生这次问的在录音原话里没搜到。' }, opts));
-      if (again.sentences) { got = again; viaPrev = true; }
+    let got = pick(rank(units(question, lex), sents), sents, numbered, opts), viaPrev = false, back = 0;
+    if (!got.sentences) {
+      // prev 可以是一个问题，也可以是前面的几个问题（最近的在前）：往回找最近一个搜得到原话的，最多回看 3 个。
+      // 中间隔了一句「你好」「谢谢」这种闲话，再问「再讲细一点」时还能接上
+      const olds = (Array.isArray(prev) ? prev : [prev]).filter(p => p && typeof p === 'string').slice(0, 3);
+      for (let i = 0; i < olds.length; i++) {
+        if (low(olds[i]) === low(question)) continue;
+        const again = pick(rank(units(olds[i], lex), sents), sents, numbered, Object.assign({ note: `注意：这次的问题在转写里一句都没搜到，下面是按学生${i ? '前面问过的一个' : '上一个'}问题搜到的；和这次的问题无关就不要引用。${ONLY_IF}` }, opts));
+        if (again.sentences) { got = again; viaPrev = true; back = i + 1; break; }
+      }
     }
     if (!got.sentences) {
-      return Object.assign(empty, { text: `${HEAD}\n（按这次的问题在这门课 ${searched} 段录音的逐句转写里没有搜到相关的句子。老师具体是怎么说的、在哪段录音的什么时间说的，你都不知道：不要编原话、录音编号和时间。可以根据上面的速览和笔记回答，并告诉学生「录音原话里没搜到」，建议换个说法或者用英文关键词再问一次。）` });
+      return Object.assign(empty, { text: `${HEAD}\n（按这次的问题在这门课 ${searched} 段录音的逐句转写里没有搜到相关的句子。老师具体是怎么说的、在哪段录音的什么时间说的，你都不知道：不要编原话、录音编号和时间。照常根据上面的速览和笔记回答。${ONLY_IF}）` });
     }
-    return { text: got.text, sentences: got.sentences, sessions: got.sessions, places: got.places, searched, viaPrev };
+    return { text: got.text, sentences: got.sentences, sessions: got.sessions, places: got.places, searched, viaPrev, back };
   }
   // 回答下面那行「这次读了什么」里，说原话的那一小段（如实写；没有逐句转写可搜时什么都不写）
   function usedLabel(res, hasBriefs) {
     if (!res || !res.searched) return '';
-    if (res.sentences) return `${res.viaPrev ? '这次的问题在原话里没搜到，按上一个问题在 ' : ''}${res.sessions} 段录音里搜到的 ${res.sentences} 句原话`;
+    if (res.sentences) return `${res.viaPrev ? `这次的问题在原话里没搜到，按${res.back > 1 ? '前面问过的' : '上一个'}问题在 ` : ''}${res.sessions} 段录音里搜到的 ${res.sentences} 句原话`;
     return hasBriefs ? '原话里没搜到相关的句子，下面只根据速览回答' : '录音的原话里没搜到相关的句子';
   }
   // 加在系统提示词最后（材料后面）
-  const RULE = '\n\n【引用老师原话】材料最后「搜到的老师原话」是程序按这次的问题从逐句转写里搜出来的片段，不是完整转写。回答里用到其中的话、或者说到老师是在哪段录音什么时间讲的，就在那句话后面写（录音3 12:30）这种括号：编号照抄片段标题或速览标题里的「录音N」，时间照抄行首方括号里的；一个括号只写一个编号，同一段录音的几个时间用顿号隔开。只能写材料里真的出现过的编号和时间。材料里写着没搜到、或者搜到的片段答不了这个问题，就直接告诉学生「录音原话里没搜到」，再根据速览和笔记回答，不要编老师的原话、编号和时间。「录音3」这种编号学生看不懂，只许写在这种括号里（界面会把它换成那段录音的名字）；正文里要说是哪节课，用它的日期或标题。';
+  const RULE = '\n\n【引用老师原话】材料最后「搜到的老师原话」是程序按这次的问题从逐句转写里搜出来的片段，不是完整转写。回答里用到其中的话、或者说到老师是在哪段录音什么时间讲的，就在那句话后面写（录音3 12:30）这种括号：编号照抄片段标题或速览标题里的「录音N」，时间照抄行首方括号里的；一个括号只写一个编号，同一段录音的几个时间用顿号隔开。只能写材料里真的出现过的编号和时间。材料里写着没搜到、或者搜到的片段答不了这个问题：学生问的是老师说过什么、哪节课讲的、原话是什么，就直接告诉他「录音原话里没搜到」，再根据速览和笔记回答；问的是别的（学习进度、复习计划、总结重点这类），照常回答，不用提原话没搜到。任何情况下都不要编老师的原话、编号和时间。「录音3」这种编号学生看不懂，只许写在这种括号里（界面会把它换成那段录音的名字）；正文里要说是哪节课，用它的日期或标题。';
 
   /* ---------- 认出回答里的出处 ----------
      cites(文字) → [{ run, n, start, end, ls, le, t }]
@@ -2386,14 +2395,79 @@ const Recall = (() => {
     if (at === times.length - 1) return times[at];
     return t - times[at] <= times[at + 1] - t ? times[at] : times[at + 1];
   }
-  /* resolver(这条回答记下的 { 编号: 录音 id }, index) → (n, t) => { id, t, name } 或 null。
-     先校验再给：编号要在这条回答的对照里、那段录音现在还在、时间对得上一句话。t 传 null 是光有编号的情况（只要录音在就行）。 */
-  function resolver(map, idx) {
+  /* 材料里真的给过 AI 哪些时间：given(材料文字) → { 编号: [秒, …] }。
+     只看「### 录音N …」小标题下面的行，而且只认方括号里的（速览里的 [12:30]、搜到的片段行首的 [12:30]：录音时间都是这么写的）；
+     标题行自己（里面有上课的钟点）、别的小节、老师话里提到的钟点（「周五 14:30 考试」「23:59 前交」）都不算——
+     那些不是录音里的位置，AI 把它写成出处时不能变成能点的按钮（点了会跳到不相干的地方）。 */
+  function given(text) {
+    const out = {};
+    let n = 0;
+    for (const ln of String(text == null ? '' : text).split('\n')) {
+      if (/^#{1,6}\s/.test(ln)) { const h = /^###\s*录音\s*(\d{1,3})(?!\d)/.exec(ln); n = h ? Number(h[1]) : 0; continue; }
+      if (!n) continue;
+      const re = /\[\s*(?=\d)/g;
+      let m;
+      while ((m = re.exec(ln))) {
+        const at = m.index + m[0].length, tm = timeAt(ln, at);
+        if (!tm || !/^\s*\]/.test(ln.slice(tm.end))) continue;
+        (out[n] = out[n] || []).push(tm.t);
+        re.lastIndex = tm.end;
+      }
+    }
+    return out;
+  }
+  /* 这条回答里带时间的出处，哪些是材料里真给过的：citedTimes(回答, given 的结果) → { 编号: [秒, …] }（照回答里写的秒数记）。
+     离材料里某个时间不超过 NEAR_T 秒就算（AI 常把一处片段里前后两句的时间写混）；材料里压根没给过这段录音的时间、或者离得远的，不记——
+     那是 AI 自己编的，就算碰巧落在录音长度以内，也不能变成能点的按钮。 */
+  const NEAR_T = 20;
+  // 上文带过来的时间（givenWith 并进来的）另放在 giv 的 SAID 里：那是以前的回答照 AI 写的记下的，本来就可能偏了十几秒，
+  // 只认一模一样的。要是也给 20 秒的余量，每追问一次就能再偏 20 秒，问到第五次，离真出处 100 秒的时间也成了能点的
+  const SAID = '上文';
+  const saidOf = giv => (giv && giv[SAID] && typeof giv[SAID] === 'object' ? giv[SAID] : {});
+  function citedTimes(text, giv) {
+    const out = {}, said = saidOf(giv);
+    for (const h of cites(text)) {
+      if (h.t == null) continue;
+      const ts = list(giv && giv[h.n]), ex = list(said[h.n]);
+      if (!ts.some(g => Math.abs(g - h.t) <= NEAR_T) && !ex.includes(h.t)) continue;
+      if (!(out[h.n] = out[h.n] || []).includes(h.t)) out[h.n].push(h.t);
+    }
+    return out;
+  }
+  /* 追问时，上文里以前的回答会原样发给 AI，它复述那些出处时也该能点：
+     givenWith(这次材料的 given, 一起发出去的上文, { 录音 id: 现在的编号 }) → 把上文各条回答里当时核对过的时间（m.citeT）并进来。
+     编号按那条回答自己记的对照（m.cites）换成现在的编号；那段录音这次不在材料里的、以前没核对过的（老回答没有 citeT）不并。不改传进来的 giv。
+     并进来的时间不和材料里的混在一起，单放在结果的「上文」这一格里（{ 编号: [秒, …] }）：citedTimes 对它们只认一模一样的，原因见 SAID。 */
+  function givenWith(giv, msgs, nowOf) {
+    const out = {}, said = {};
+    for (const n of Object.keys(giv || {})) { if (n !== SAID) out[n] = list(giv[n]).slice(); }
+    const old = saidOf(giv);
+    for (const n of Object.keys(old)) said[n] = list(old[n]).slice();
+    for (const m of list(msgs)) {
+      if (!m || m.role !== 'assistant' || !m.cites || !m.citeT || typeof m.citeT !== 'object') continue;
+      for (const n of Object.keys(m.citeT)) {
+        const id = m.cites[n], nn = id != null && nowOf ? Number(nowOf[String(id)]) || 0 : 0;
+        if (!nn) continue;
+        for (const t of list(m.citeT[n])) {
+          if (typeof t !== 'number' || !Number.isFinite(t) || t < 0) continue;
+          if (!said[nn]) said[nn] = [];
+          if (!said[nn].includes(t)) said[nn].push(t);
+        }
+      }
+    }
+    if (Object.keys(said).length) out[SAID] = said;
+    return out;
+  }
+  /* resolver(这条回答记下的 { 编号: 录音 id }, index, 这条回答里核对过的时间) → (n, t) => { id, t, name } 或 null。
+     先校验再给：编号要在这条回答的对照里、那段录音现在还在、时间对得上一句话；
+     okT（citedTimes 的结果，跟着回答存着）有的话，带时间的出处还得是当时材料里真给过的。t 传 null 是光有编号的情况（只要录音在就行）。 */
+  function resolver(map, idx, okT) {
     return (n, t) => {
       const id = map && map[n] != null ? String(map[n]) : '';
       const s = id && idx && idx.get ? idx.get(id) : null;
       if (!s) return null;
       if (t == null) return { id, t: null, name: s.name };
+      if (okT && typeof okT === 'object' && !list(okT[n]).includes(t)) return null;
       const at = sentenceAt(s.times, t, s.duration);
       return at == null ? null : { id, t: at, name: s.name };
     };
@@ -2497,7 +2571,7 @@ const Recall = (() => {
     return count;
   }
 
-  return { LIMIT, PLACES, RULE, stem, alike, number, listing, index, lexicon, units, corpus, rank, pick, search, usedLabel, cites, sentenceAt, resolver, parts, cited, relabel, plain, linkify };
+  return { LIMIT, PLACES, RULE, stem, alike, number, listing, index, lexicon, units, corpus, rank, pick, search, usedLabel, cites, sentenceAt, resolver, parts, cited, given, givenWith, citedTimes, relabel, plain, linkify };
 })();
 
 /* ======================================================================
@@ -2674,7 +2748,7 @@ const Chat = (() => {
      opts.session：问这段录音——聊天记录存在这段录音上，材料是它的速览 + 全部转写（+ opts.note：挂着这段录音的笔记和它的课件，只当材料）
      opts.onSeek(t)：回答里的时间被点了；opts.ask：装好后立刻替用户发出这个问题
      opts.scope：「AI 会读」那一行的说明，纯文字（这里统一转义，调用方不要自己 esc）；
-     opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra({ question, prev, scale }) 可以返回字符串，也可以返回 { text, label, tail, cite }
+     opts.suggestions：快捷问题，string 或 { label, text }；opts.getExtra({ question, prev, prevs, scale }) 可以返回字符串，也可以返回 { text, label, tail, cite }
        （tail：每次提问都不一样的那部分材料，排在所有材料的最后；cite：{ labels: { 编号: 录音 id }, index }，回答里的出处靠它校验）
      opts.recall：课程级问 AI 用（翻原话）——{ index(ids) → Promise<Map> }，装好时读一次，旧回答里的出处才点得动 */
   // 问这段录音时加：让 AI 把录音位置写成（录音 12:30），界面才分得清哪些是录音位置、哪些是钟点（周五 17:00 前交）
@@ -2745,7 +2819,7 @@ const Chat = (() => {
        每条回答自己记着当时的 { 编号: 录音 id }（m.cites），所以后来新录了课、编号变了也不会点错；
        那段录音被删了、时间对不上一句话的，保持普通文字。citeIdx 还没读出来时先不换，读到了再画一遍。 */
     let citeIdx = null;
-    const citeOf = m => (recall && citeIdx && m && m.cites && typeof Recall !== 'undefined' ? Recall.resolver(m.cites, citeIdx) : null);
+    const citeOf = m => (recall && citeIdx && m && m.cites && typeof Recall !== 'undefined' ? Recall.resolver(m.cites, citeIdx, m.citeT) : null);
     const linkCites = () => {
       if (!recall || !citeIdx) return;
       $$('.msg.assistant[data-mi]', log).forEach(el => {
@@ -2905,6 +2979,7 @@ const Chat = (() => {
       // 翻原话要按「这次的问题」去搜（重新回答、追问都是新的一次）；prev 是上一个问题，这次的问题里没有能搜的词时用
       const asked = store.chat.filter(m => m.role === 'user').map(m => m.q || m.content);
       const prevQ = asked[asked.length - (redo ? 2 : 1)] || '';
+      const prevs = (redo ? asked.slice(0, -1) : asked).slice(-3).reverse();   // 前面的几个问题，最近的在前（上一个问题也搜不到时再往回找）
       if (!wantRead) {
         compose = async () => ({ context: '', noteLine: '直接聊 · 没读资料' });
       } else if (recentOnly) {
@@ -2928,7 +3003,7 @@ const Chat = (() => {
           const used = built.used.slice();
           let context = built.text;
           if (getExtra) {
-            const ex = await getExtra({ question: quote && !redo ? quote + '\n' + text : text, prev: prevQ, scale }), exObj = ex && typeof ex === 'object' ? ex : null;
+            const ex = await getExtra({ question: quote && !redo ? quote + '\n' + text : text, prev: prevQ, prevs, scale }), exObj = ex && typeof ex === 'object' ? ex : null;
             // tail（按这次的问题搜到的原话）每次都不一样，排在最后：前面不变的大段材料才能命中 DeepSeek 的缓存
             context = [context, exObj ? exObj.text : ex, exObj && exObj.tail].filter(Boolean).join('\n\n'); used.push((exObj && exObj.label) || extraLabel || '这门课的笔记摘要');
             cite = (exObj && exObj.cite) || null;
@@ -2966,14 +3041,27 @@ const Chat = (() => {
       paint();
       // 上文：最近 8 条。出错 / 被停掉的那几条不带，免得 AI 把「（出错了）」当成自己说过的话接着聊
       // 旧回答里的（录音3 12:30）：编号换成这次材料里的编号（中间新录过课、删过录音，编号会变）；对不上任何录音的编号换成不带编号的说法
-      const nowOf = {};
-      if (cite && cite.labels) for (const n of Object.keys(cite.labels)) nowOf[String(cite.labels[n])] = Number(n);
+      const past = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8);
+      let nowOf = {}, history = [];
       const said = m => { const t = peelNext(m.content).text; try { return cite ? Recall.relabel(t, m.cites || {}, nowOf) : t; } catch (e) { return t; } };
-      const history = store.chat.slice(0, -1).filter(m => (m.role === 'user' || m.role === 'assistant') && !m.err && !/^（(出错了|已停止)/.test(m.content || '')).slice(-8).map(m => ({ role: m.role, content: m.role === 'assistant' ? said(m) : m.content }));
+      // 每次备好材料（compose）之后都要做一遍：材料太长、缩减后重问时 compose 会换一份新的 cite，只做一次的话重问那次就漏了
+      const withPast = () => {
+        nowOf = {};
+        if (cite && cite.labels) for (const n of Object.keys(cite.labels)) nowOf[String(cite.labels[n])] = Number(n);
+        history = past.map(m => ({ role: m.role, content: m.role === 'assistant' ? said(m) : m.content }));
+        // 上文里以前的回答带着的出处（当时核对过的）AI 也看得到：它在这次回答里复述时，同样算「材料里给过的」，照样变成能点的按钮
+        if (cite && cite.given) { try { cite.given = Recall.givenWith(cite.given, past, nowOf); } catch (e) {} }
+      };
+      withPast();
       // 这条回答用到了哪些录音编号：跟着回答存起来（m.cites），顺便把校验用的索引换成刚读到的
       const keepCites = m => {
         if (!cite) return m;
-        try { const c = Recall.cited(m.content, cite.labels); if (c) m.cites = c; if (cite.index) citeIdx = new Map([...(citeIdx || []), ...cite.index]); } catch (e) {}
+        try {
+          const c = Recall.cited(m.content, cite.labels);
+          // citeT：这条回答里带时间的出处，哪些是这次材料里真给过的（只有这些才变成能点的按钮）
+          if (c) { m.cites = c; if (cite.given) m.citeT = Recall.citedTimes(m.content, cite.given); }
+          if (cite.index) citeIdx = new Map([...(citeIdx || []), ...cite.index]);
+        } catch (e) {}
         return m;
       };
       const ask = () => { alive(); return AI.deepseekStream({
@@ -2991,6 +3079,7 @@ const Chat = (() => {
           // 模型说材料太长放不下：缩到三分之一再问一次，并在回答下面明说
           if (!(e.tooLong && canShrink) || busy.ctl.signal.aborted) throw e;
           ({ context, noteLine } = await compose(1 / 3));
+          withPast();
           noteLine += '（材料太多，模型一次放不下，已自动缩减）';
           ans = await ask();
         }
@@ -4364,7 +4453,7 @@ function deskLive(note, course, el) {
     <div class="dk-live-top">
       <button class="recbtn on small" id="dk-stop" aria-label="停止录音"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
       <div class="clock" id="l-clock">0:00</div><span class="pill" id="l-status">实时转写中</span><div class="level"><i id="l-level"></i></div>
-      <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="课后会用中文重新讲这一段">❓ 没听懂</button>
+      <span class="grow"></span><button class="btn small" id="dk-mark">${ICON.star}重点</button><button class="btn small" id="dk-cf" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek key），课后还能用中文重讲">❓ 没听懂</button>
     </div>
     ${interpretationBar(sess)}
     <div class="hint mic-signal" role="status" id="l-signal" hidden></div>
@@ -4448,7 +4537,8 @@ async function renderAsk(courseId) {
   const notes = (await DB.byIndex('notes', 'courseId', course.id)).sort((a, b) => a.createdAt - b.createdAt);
   if (here !== location.hash || !$('#ak-chat')) return;
   // 这门课的全部录音，从早到晚编成 录音1、录音2…（给 AI 引用出处用；学生看到的是录音的名字）
-  const numberedRecs = async () => Recall.number(await DB.byIndex('sessions', 'courseId', course.id), fmtDate);
+  // 云同步留下的「（冲突副本）」不算：内容和原来那段一样，算进去同一句原话会搜到两遍、白占一半篇幅
+  const numberedRecs = async () => Recall.number((await DB.byIndex('sessions', 'courseId', course.id)).filter(s => !(typeof Todos !== 'undefined' && Todos.isCopy && Todos.isCopy(s))), fmtDate);
   Chat.mount($('#ak-chat'), {
     course,
     scope: `「${course.name}」的笔记和掌握情况 + 截止日期 + 每段录音的速览 + 按你的问题在转写里搜到的老师原话（不读课件原文；细问某一讲，去那份笔记或那段录音里问更准）`,
@@ -4467,7 +4557,7 @@ async function renderAsk(courseId) {
         return idx;
       },
     },
-    getExtra: async ({ question, prev, scale = 1 } = {}) => {
+    getExtra: async ({ question, prev, prevs, scale = 1 } = {}) => {
       /* 这门课的课堂录音，分两部分给：
          ① 每段的「课后速览」（从新到旧，合计不超过 4 万字）。每次提问时现读，刚整理好的速览马上读得到；没整理速览的只报个数，让 AI 能如实告诉学生。
          ② 按这次的问题，在所有录音的逐句转写里搜到的老师原话（Recall.search，最多 20 处、1.5 万字）。
@@ -4504,8 +4594,12 @@ async function renderAsk(courseId) {
           const labels = {};
           numbered.forEach(x => { labels[x.n] = x.s.id; });
           cite = { labels, index: Recall.index(numbered) };
-          const hit = Recall.search({ question, prev, numbered, course, limit: Recall.LIMIT * scale });
+          const hit = Recall.search({ question, prev: prevs && prevs.length ? prevs : prev, numbered, course, limit: Recall.LIMIT * scale });
           tail = hit.text;
+          // 材料里真给过 AI 的时间（速览里的 + 搜到的片段里的）：回答里带时间的出处要对得上其中一个才算数
+          cite.given = Recall.given(recTxt + '\n' + tail);
+          // 这门课一段带转写的录音都没有：没有原话可引，就不加「引用老师原话」那段规则（不然 AI 会冒出一句多余的「录音原话里没搜到」）
+          if (!hit.searched) cite = null;
           // 这次的问题搜到了：和速览并排写；没搜到、或者是按上一个问题搜的：放在最后单独说
           if (hit.sentences && !hit.viaPrev) hitPart = Recall.usedLabel(hit, briefs > 0); else missPart = Recall.usedLabel(hit, briefs > 0);
         } catch (e) { tail = ''; hitPart = ''; missPart = ''; }

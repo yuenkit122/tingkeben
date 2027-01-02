@@ -137,7 +137,8 @@ const DeskHome = (() => {
     };
     return `<section class="agenda" id="agenda-due"><div class="block-title"><h2>即将截止</h2><button id="dl-add">${icon('plus')}添加</button></div>
       ${mixed ? mixed.map(r => r.kind === 'todo' ? Todos.agendaRow(r.x, icon) : row(r.d)).join('') : due.length ? due.map(row).join('') : '<p>暂无待交作业或测验</p>'}
-      ${Ext.version() ? '<button id="dl-refresh">从 Moodle 更新</button>' : ''}${mixed ? '<button id="dl-ics" data-td-act="ics" title="下载一个日历文件，iPad 上点开就能加进系统日历">存进日历</button>' : ''}</section>`;
+      ${mixed && spokenAll.length > spoken.length ? Todos.moreRow(spokenAll.slice(spoken.length)) : ''}
+      ${Ext.version() ? '<button id="dl-refresh">从 Moodle 更新</button>' : ''}${mixed ? `<button id="dl-ics" data-td-act="ics" title="下载一个日历文件，iPad 上点开就能加进系统日历">存进日历</button><small class="td-ics-how">「存进日历」会下载一个日历文件（.ics）。${esc(Todos.ICS_HOW)}</small>` : ''}</section>`;
   }
 
   async function vocabulary(courses, target, filesByCourse) {
@@ -271,7 +272,7 @@ const DeskHome = (() => {
       if (!Deadlines.mark(b.dataset.dlDone, true)) return;
       toast('已标记完成', 6000);
       const undo = document.createElement('button');
-      undo.textContent = '撤销'; undo.id = 'undo-deadline';
+      undo.textContent = '撤回'; undo.id = 'undo-deadline';
       undo.onclick = () => {
         if (!Deadlines.mark(b.dataset.dlDone, false)) return;
         toast('已恢复截止日期');
@@ -293,10 +294,13 @@ const DeskHome = (() => {
       });
       Todos.homeItems(200).then(items => {
         if (id !== renderId || !home.isConnected) return;
-        const before = JSON.stringify(spoken);
+        // 画出来的东西变没变：列出来的那几条 + 底下「还有 N 条没列在上面，最早的一条 X 截止」那一行。
+        // 只比条数不够：没列出来的那几条里最早的一条改了日期，条数没变，那一行却该换了
+        const shown = () => JSON.stringify(spoken) + (spokenAll.length > spoken.length ? Todos.moreRow(spokenAll.slice(spoken.length)) : '');
+        const before = shown();
         spokenAll = items; spoken = items.slice(0, 6);
         const host = $('#agenda-due', home);
-        if (!host || JSON.stringify(spoken) === before || host.contains(document.activeElement)) return;
+        if (!host || shown() === before || host.contains(document.activeElement)) return;
         host.outerHTML = deadlines();
         bindDue();
       }).catch(() => {});

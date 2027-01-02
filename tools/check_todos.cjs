@@ -97,6 +97,41 @@ const CLASS = day(2026, 12, 16);   // 这节课是 2026-12-16（周三）上的
   assert.equal(g('12:30 Dec lecture'), null, '钟点后面跟着月份名的不当日期');
   assert.equal(g('1999-12-25'), null, '年份离谱的不认');
   assert.equal(g(null), null);
+  // 2.9.0 审查后补的：不是日期的几种写法不能预填成日期
+  for (const text of ['3 月 15 分钟的展示', '3月2次小测', '每 2 月 3 页笔记', '11 月 20 个单词', '3 月 2 周的实习', '1 月 8 节课']) assert.equal(g(text), null, '「N 月 M」后面跟着量词的不是几号：' + text);
+  for (const text of ['12 月 25 周五前交', '12月25周五交报告', '12 月 25（周五）交', '12月25日周五', '12 月 27 周日交', '12 月 26 周末前']) assert.ok(/^2026-12-2[567]$/.test(g(text) || ''), '「周」后面是星期几的不是量词，日期照认：' + text);
+  // 第四轮审查后补的
+  // ① 英文「日 月 钟点」：钟点不能被当成日子（8 Jan 17:00 不是 1 月 17 日）
+  for (const [text, want] of [['Submit by 25 Dec 17:00', '2026-12-25'], ['due 25 December 23:59', '2026-12-25'], ['Essay due 8 Jan 17:00 via Moodle', '2027-01-08'],
+    ['Monday 4 January 12:00 noon', '2027-01-04'], ['8 January 10:00 exam', '2027-01-08'], ['交到 Moodle，截止 8 Jan 17:00', '2027-01-08'], ['Hand in by 8 Jan 17.00', '2027-01-08'],
+    ['8 Jan, 17:00', '2027-01-08'], ['8 Jan at 17:00', '2027-01-08'], ['8 Jan 5pm', '2027-01-08'], ['8 Jan 2027 17:00', '2027-01-08'],
+    ['Dec 25 17:00', '2026-12-25'], ['Dec 25 at 17:00', '2026-12-25'], ['December 25 23:59', '2026-12-25'], ['Dec 25, 2026 17:00', '2026-12-25']]) {
+    assert.equal(g(text), want, '英文日期带钟点：' + text);
+  }
+  assert.equal(g('Jan 17:00 lecture'), null, '月份后面直接是钟点：没有日子可认');
+  // ② 中文日期后面紧贴着钟点（写了日 / 号的）照认
+  for (const [text, want] of [['12月25日23:59前提交', '2026-12-25'], ['12月25号17点前交', '2026-12-25'], ['1月8日9点考试', '2027-01-08'], ['12月25日12:30交', '2026-12-25'], ['12 月 25 日17:00 前', '2026-12-25'], ['12:30 12 月 25 日', '2026-12-25']]) {
+    assert.equal(g(text), want, '日期后面紧跟钟点：' + text);
+  }
+  assert.equal(g('12月255日'), null, '没写完的数字（后面没有日 / 号、还连着数字）照旧不认');
+  assert.equal(g('112月25日9点'), null);
+  // ③ 量词那个字开头的普通词不是量词；「周一次 / 周一节课 / 周天天」里的周还是量词
+  for (const text of ['12 月 25 个人作业截止', '12 月 25 分组名单要交', '12 月 25 人工智能课的报告要交', '12 月 25 节日前交', '12 月 25 题目要定下来', '12 月 25 组长把名单发我',
+    '12 月 25 章节测验', '12 月 25 周内交', '12 月 25 次日补交', '12 月 25 页码标好', '12 月 25 篇幅不超过两页的短文要交', '12 月 25 天气好的话户外上课', '12 月 25 周一到周五都可以交']) {
+    assert.equal(g(text), '2026-12-25', '量词那个字开头的普通词，日期照认：' + text);
+  }
+  assert.equal(g('12 月 28 周一交'), '2026-12-28');
+  for (const text of ['3 月 2 周一次的小测', '2 月 3 周一节课', '1 月 2 周天天有课', '3 月 2 周', '12 月 25 天之前', '6 月 30 人的名额', '6 月 30 组', '12 月 3 次作业', '课程 12 月 30 页讲义', '3 个月 15 天', '12 月 25 %']) {
+    assert.equal(g(text), null, '还是量词，不是几号：' + text);
+  }
+  assert.equal(g('3 月 15 日的展示'), '2027-03-15');
+  assert.equal(g('3 月 15 号前交'), '2027-03-15');
+  assert.equal(g('sept 30'), '2027-09-30', '英文月份大小写都认');
+  assert.equal(g('due dec 25'), '2026-12-25');
+  assert.equal(g('you may 5 times retry'), null, '小写的 may 还是不认');
+  assert.equal(g('march 5 steps forward'), null, '小写的 march 还是不认');
+  same(T.guessDate('10月1日至7日放假', CLASS), { day: '2027-10-01', many: true, paren: false }, '一段日子：只认得出头一天，要提醒不止一个日期');
+  same(T.guessDate('12 月 20 日 - 24 日交', CLASS), { day: '2026-12-20', many: true, paren: false });
   console.log('OK 认日期：只认写明了的（中文 / 英文 / 数字写法、括号里推好的优先）；相对说法和含糊写法一律留空');
 }
 
@@ -159,6 +194,19 @@ const KEY = T.keyOf(SRC);
   // 撤回：整条换回改之前的样子
   same(T.put(m2, KEY, mixed[KEY])[KEY], { remind: '1d', due: '2026-12-25', inDue: true, at: 3 }, '撤回到改之前');
   same(T.put({ [KEY]: { done: true }, other: { hidden: true } }, KEY, null), { other: { hidden: true } }, '改之前没有这一条：撤回 = 删掉');
+  /* 取消勾选 / 都放回来以后这一条什么改动都不剩：直接删掉这个键，和没动过一样；别的条目不受影响。
+     整栏删空了留一个空对象（见 todos.js 的 patchEdits），云同步靠它分清「全取消了」和「旧版设备没有这一栏」（check_sync.py 里测） */
+  {
+    const ticked = T.edit({ other: { done: true, at: 1 } }, KEY, { done: true }, SRC, NOW);
+    const off = T.edit(ticked, KEY, { done: false }, SRC, NOW + 5);
+    same(off, { other: { done: true, at: 1 } }, '只勾过的一条取消勾选：整条去掉，别的条目还在');
+    same(T.edit(T.edit({}, KEY, { hidden: true }, SRC, NOW), KEY, { hidden: false }, SRC, NOW + 5), {}, '「都放回来」：整条去掉');
+    same(T.edit({}, KEY, { done: false }, SRC, NOW), {}, '本来就没有这一条、取消完也没有');
+    const sOff = { id: 's', brief: { todos: [SRC] }, todoEdits: T.edit(T.edit({}, KEY, { done: true }, SRC, NOW), KEY, { done: false }, SRC, NOW + 5) };
+    same(T.of(sOff).map(x => [x.key, x.done, x.due, x.hidden, x.orphan, x.edited]), [[KEY, false, '', false, false, false]], 'of()：和没动过一样');
+    same(T.of(Object.assign({}, sOff, { brief: { todos: [] } })), [], '速览里没有这一条了：取消过的不会当成「学生动过的」留在表里');
+    same(T.edit(sOff.todoEdits, KEY, { done: true }, SRC, NOW + 9), { [KEY]: { done: true, doneAt: NOW + 9, at: NOW + 9, src: SRC } }, '取消以后再勾：照常');
+  }
   console.log('OK todoEdits：只改自己那一条里提到的字段，别的条目和不认识的字段原样带着；撤回能回到改之前');
 }
 
@@ -231,6 +279,68 @@ const TODOS = [
   const twin = [{ t: 60, kind: '作业', text: '交练习' }, { t: 60, kind: '作业', text: '交练习' }];
   const tk = T.keysOf(twin);
   same(T.of(session(twin, T.edit({}, tk[1], { done: true }, twin[1], 1))).map(x => x.done), [false, true]);
+
+  /* ---- 2.9.0 审查 D1 / R3-05：更新速览后，日期和勾不能跑到另一条相似的待办上 ---- */
+  {
+    const A = { kind: '作业', text: '完成 Tutorial 5 的第 1-3 题，下周一交', t: 300 }, B = { kind: '作业', text: '完成 Tutorial 6 的第 1-3 题，下周三交', t: 2400 };
+    const s0 = session([A, B]);
+    const a0 = T.of(s0)[0];
+    const ed = T.edit({}, a0.key, { done: true, due: '2026-12-21', inDue: true }, a0.src, 1);
+    const row = x => [x.text, x.done, x.due, x.inDue, x.orphan];
+    // A 换了说法并指到相邻一句，B 一字没变：B 不能把 A 的日期领走；A 的日期留成「更新速览之前记下的」
+    same(T.of(session([{ kind: '作业', text: '下周一前提交 Tutorial 5 前三道题', t: 360 }, B], ed)).filter(x => x.text === B.text).map(row), [[B.text, false, '', false, false]], 'Tutorial 6 不能显示 Tutorial 5 的截止日期');
+    same(T.of(session([{ kind: '作业', text: '下周一前提交 Tutorial 5 前三道题', t: 360 }, B], ed)).filter(x => x.due).map(row), [[A.text, true, '2026-12-21', true, true]], '日期还在，留在原来那条上');
+    // A 被 AI 删掉了，只剩 B
+    same(T.of(session([B], ed)).map(row), [[B.text, false, '', false, false], [A.text, true, '2026-12-21', true, true]]);
+    // 首页只放原来那条（它做完了所以不放）；换成没做完的再看
+    const ed2 = T.edit({}, a0.key, { due: '2026-12-21', inDue: true }, a0.src, 1);
+    same(T.upcoming(T.collect([session([B], ed2)], []), day(2026, 12, 15, 9)).map(x => x.text), [A.text], '首页显示的还是 Tutorial 5，不是 Tutorial 6');
+    // 只差一个编号的，不管时间一样不一样都不是同一件事
+    assert.equal(T.like(A, B), 0);
+    assert.equal(T.like({ t: 300, text: 'Assignment 1 due Friday 5pm via Moodle' }, { t: 300, text: 'Assignment 2 due Friday 5pm via Moodle' }), 0, '同一句话里的 Assignment 1 和 2 也是两件事');
+    assert.equal(T.like({ t: 10, text: '第三章课后习题周五交' }, { t: 12, text: '第四章课后习题周五交' }), 0, '汉字写的第几章也算编号');
+    assert.equal(T.like({ t: 10, text: '第 3 章课后习题周五交' }, { t: 12, text: '第三章课后习题周五交。' }) > 0, true, '3 和 三 是同一个编号');
+    assert.equal(T.like({ t: 100, text: 'Submit the group report part A by Monday' }, { t: 100, text: 'Submit the group report part B by Monday' }), 0, 'part A 和 part B 是两件事');
+    // 一边只是多写了推算的日期：还是同一件事
+    assert.equal(T.like({ t: 480, text: '下周五前交第 3 章练习' }, { t: 480, text: '下周五（12 月 25 日）前交第 3 章练习' }) > 0, true);
+    // 时间隔得远的，只认一字不差的；隔一两分钟以内的还按文字像不像认
+    assert.equal(T.like({ t: 300, text: '把小组名单用邮件发给助教老师' }, { t: 2400, text: '把小组名单用邮件发给助教老师们' }), 0, '隔了半个多小时、文字又不完全一样：不认');
+    assert.equal(T.like({ t: 300, text: '把小组名单用邮件发给助教老师' }, { t: 2400, text: '把小组名单用邮件发给助教老师。' }), 4, '一字不差（标点不算）的照认');
+    assert.equal(T.like({ t: 300, text: '把小组名单用邮件发给助教老师' }, { t: 360, text: '把小组名单用邮件发给助教老师们' }) > 0, true);
+    same(Array.from(T.marks('完成 Tutorial 5 的第 1-3 题，第三章、十二月五日，做一下 part B，统一交')).sort(), ['1', '12', '3', '5', 'LB'], '「一下」「统一」里的一不算编号');
+
+    // 认回按「最像的先配」：排在前面的一条不能把后面那条一字不差的改动抢走
+    const P = { kind: '作业', text: '把小组报告的初稿发到 Moodle 论坛', t: 700 }, Q = { kind: '作业', text: '把小组报告的终稿发到 Moodle 论坛上', t: 760 };
+    const edQ = T.edit({}, T.of(session([Q]))[0].key, { done: true }, Q, 1);
+    same(T.of(session([P, Object.assign({}, Q, { t: 765 })], edQ)).map(x => [x.text, x.done]), [[P.text, false], [Q.text, true]]);
+
+    // 撞键的一组（开头一样、时间一样 / 都没有时间）：速览重写后顺序反过来，勾选不能互换
+    for (const [x, y] of [
+      [{ kind: '作业', text: 'Read chapter 3 of the textbook before Monday' }, { kind: '作业', text: 'Read chapter 3 of the textbook before Friday and do Q1' }],
+      [{ kind: '作业', text: 'Submit the group report part A by Monday', t: 100 }, { kind: '作业', text: 'Submit the group report part B by Friday', t: 100 }],
+    ]) {
+      const ks2 = T.keysOf([x, y]);
+      assert.equal(ks2[1], ks2[0] + '#2', '这两条确实撞键');
+      const e2 = T.edit({}, ks2[1], { done: true }, y, 1);                       // 勾掉第 2 条
+      const flip = T.of(session([y, x], e2));
+      same(flip.map(v => [v.text, v.done]), [[y.text, true], [x.text, false]], '顺序反过来以后，勾还在原来那条上');
+      assert.equal(new Set(flip.map(v => v.key)).size, 2, '两条的键不能一样');
+      // 再勾另一条：写进去以后两条各管各的
+      const e3 = T.edit(e2, flip[1].key, { due: '2026-12-28', inDue: true }, flip[1].src, 2);
+      same(T.of(session([y, x], e3)).map(v => [v.text, v.done, v.due]), [[y.text, true, ''], [x.text, false, '2026-12-28']]);
+      same(T.of(session([x, y], e3)).map(v => [v.text, v.done, v.due]), [[x.text, false, '2026-12-28'], [y.text, true, '']], '再反回来也不串');
+      // 只剩勾过的那条：勾还在
+      same(T.of(session([y], e2)).map(v => [v.text, v.done, v.orphan]), [[y.text, true, false]]);
+    }
+    // 只剩没勾的那条，而且它排到了被勾那条原来的键上：编号对不上就不套
+    const pa = { kind: '作业', text: 'Submit the group report part A by Monday', t: 100 }, pb = { kind: '作业', text: 'Submit the group report part B by Friday', t: 100 };
+    const eA = T.edit({}, T.keysOf([pa, pb])[0], { done: true }, pa, 1);
+    const onlyB = T.of(session([pb], eA));
+    same(onlyB.map(v => [v.text, v.done, v.orphan]), [[pb.text, false, false], [pa.text, true, true]], 'part B 排到了 part A 的键上，也不能拿走 part A 的勾');
+    assert.equal(new Set(onlyB.map(v => v.key)).size, 2, '没认回来的那条换了一个空着的键，勾它不会写到别人头上');
+    const eB = T.edit(eA, onlyB[0].key, { done: true }, onlyB[0].src, 2);
+    same(T.of(session([pb], eB)).map(v => [v.text, v.done, v.orphan]), [[pb.text, true, false], [pa.text, true, true]]);
+  }
   console.log('OK 合成一张表：老录音照常；更新速览后勾选 / 日期 / 改的文字还在；速览里没有了但动过的留着；不相干的不乱套');
 }
 

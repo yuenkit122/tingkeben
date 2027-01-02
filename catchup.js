@@ -139,7 +139,8 @@ const CatchUp = (() => {
   }
 
   /* ---------- 卡片 ---------- */
-  let cur = null;   // 当前这张卡片：{ sess, recId, t, items, key, startedAt, status: wait | write | done | fallback, text, msg, open }
+  let cur = null;   // 当前这张卡片：{ sess, recId, t, items, key, startedAt, status: wait | write | done | fallback, text, msg, open, gone, flash }
+                    // open = false：收成一条细条（点一下再展开，不用重新问一次）；gone = true：细条也关掉了
   let raf = 0;
   const host = () => (typeof document !== 'undefined' ? document.getElementById('l-catchup') : null);
 
@@ -157,20 +158,41 @@ const CatchUp = (() => {
     if (!box) return;
     const c = cur;
     const wrap = box.parentElement && box.parentElement.classList ? box.parentElement.classList : null;   // 给所在的栏做个记号：卡片开着时字幕区至少留几行（见 styles.css）
-    if (!c || !c.open || c.sess !== box._sess) {
+    if (!c || c.gone || c.sess !== box._sess) {
       if (!box.hidden || box._sig) { box.hidden = true; box._sig = ''; box.innerHTML = ''; if (wrap) wrap.remove('cu-open'); refit(); }
       return;
     }
-    const sig = c.status + '|' + c.t + '|' + c.startedAt;
+    // 这张卡片管着的几次「没听懂」的时间（连着点、搭车的都算）：都写在标题上，每点一次都看得出记上了
+    const times = [];
+    for (const it of c.items) { const k = clock(it.t); if (!times.includes(k)) times.push(k); }
+    const when = (times.length > 3 ? '…' : '') + times.slice(-3).join('、') || clock(c.t);
+    const many = times.length > 1;
+    if (!c.open) {
+      // 收起：不整张拿掉，留一条细条。上课时想再看一眼，点它就展开，不用再点一次「没听懂」（那样会多记一个位置、多问一次）
+      const sig = 'min|' + c.status + '|' + c.startedAt + '|' + when;
+      if (box._sig !== sig) {
+        box._sig = sig;
+        box.className = 'catchup cu-min';
+        const label = c.status === 'wait' ? '正在看老师刚才讲了什么…' : c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : '中文要点';
+        box.innerHTML = `<div class="cu-bar"><button type="button" class="cu-head" data-cu-open aria-expanded="false" aria-label="展开刚才的中文要点"><span class="cu-title">❓ ${escHTML(when)} ${label}</span><span class="cu-x">展开</span></button>`
+          + `<button type="button" class="cu-gone" data-cu-gone aria-label="关掉这一条（下课后在回看页还能看到）" title="关掉这一条">×</button></div>`;
+      }
+      box.hidden = false;
+      if (wrap) wrap.remove('cu-open');
+      refit();
+      return;
+    }
+    const sig = c.status + '|' + c.t + '|' + c.startedAt + '|' + when;
     if (box._sig !== sig) {
       box._sig = sig;
       box.className = 'catchup cu-' + c.status;
       // 卡片出来时不再弹提示条（提示条正好会盖住卡片），所以「位置记下了」写在卡片标题里
-      const title = c.status === 'fallback' && !c.text ? '位置记下了' : '记下了 · 老师刚才在讲';
+      const title = c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : (many ? '都记下了' : '记下了') + ' · 老师刚才在讲';
       const foot = c.status === 'done' ? 'AI 按刚才的转写写的，可能有错。已经存好，下课后在回看页「没听懂的地方」还能看到。'
         : c.status === 'write' ? 'AI 按刚才的转写写的，可能有错。' : '';
-      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-label="收起这张中文要点卡片"><span class="cu-title">❓ ${escHTML(clock(c.t))} ${title}</span><span class="cu-x">收起</span></button>`
+      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">❓ ${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
         + `<div class="cu-body">${c.status === 'wait' ? '<div class="cu-wait"><span class="spin"></span><span>正在看老师刚才这一两分钟讲了什么…</span></div>' : ''}<div class="cu-text"></div><div class="cu-msg"></div>${foot ? `<div class="cu-foot">${foot}</div>` : ''}</div>`;
+      try { const body = box.querySelector('.cu-body'); if (body) body.onscroll = () => moreBelow(box); } catch (e) {}
     }
     // AI 写的字只用 textContent 放进去，不当成网页代码
     const text = box.querySelector('.cu-text'), msg = box.querySelector('.cu-msg');
@@ -178,7 +200,20 @@ const CatchUp = (() => {
     if (msg && msg.textContent !== c.msg) msg.textContent = c.msg;
     box.hidden = false;
     if (wrap) wrap.add('cu-open');
+    // 刚又点了一次「没听懂」而没有新发请求（卡片还是这一张）：闪一下，看得出这一下也记上了
+    if (c.flash) {
+      c.flash = 0;
+      try { box.classList.remove('cu-flash'); void box.offsetWidth; box.classList.add('cu-flash'); } catch (e) {}
+    }
+    moreBelow(box);
     refit();
+  }
+  // 卡片里的字比卡片高（工作台右栏矮，常见）：没滚到底时把底边淡掉，看得出下面还有（iPad 上滚动条平时不显示）
+  function moreBelow(box) {
+    try {
+      const body = box.querySelector('.cu-body');
+      if (body && box.classList) box.classList.toggle('cu-more', body.scrollHeight - body.scrollTop - body.clientHeight > 6);
+    } catch (e) {}
   }
   // 出字的时候一帧最多画一次；页面在后台时不画（回来时 mount / 下一次状态变化会补上）
   function paintSoon() {
@@ -283,7 +318,7 @@ const CatchUp = (() => {
     const last = cur && cur.sess === sess ? cur : null;
     const pick = recent(sess.segments, t, sess.draftEn);
     if (decide(last, now, pick.key) !== 'new') {
-      last.items.push(item); last.open = true;
+      last.items.push(item); last.open = true; last.gone = false; last.flash = now;
       if (last.status === 'done') { item.catchup = last.text; persist(last, [item]); }
       paint();
       return true;
@@ -306,8 +341,11 @@ const CatchUp = (() => {
     if (!box) return;
     box._sess = sess;
     box.onclick = e => {
-      const b = e.target && e.target.closest ? e.target.closest('[data-cu-close]') : null;
-      if (b && cur) { cur.open = false; paint(); }
+      const hit = sel => (e.target && e.target.closest ? e.target.closest(sel) : null);
+      if (!cur) return;
+      if (hit('[data-cu-close]')) { cur.open = false; paint(); }
+      else if (hit('[data-cu-open]')) { cur.open = true; paint(); }
+      else if (hit('[data-cu-gone]')) { cur.gone = true; paint(); }
     };
     paint();
   }

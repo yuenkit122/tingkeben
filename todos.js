@@ -84,7 +84,18 @@ const Todos = (() => {
     // 数字开头 / 结尾的写法：前后还连着数字、或者前面是冒号（12:30 Dec…）的不算
     const loose = (i, len) => isDigit(s[i - 1]) || s[i - 1] === ':' || isDigit(s[i + len]);
     each(/(\d{4})\s*[-\/.年]\s*(\d{1,2})\s*[-\/.月]\s*(\d{1,2})/g, (m, i, len) => { if (!loose(i, len) && okYear(m[1])) add(i, len, +m[1], m[2], m[3]); });
-    each(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/g, (m, i, len) => { if (!loose(i, len)) add(i, len, 0, m[1], m[2]); });
+    // 「3 月 15 分钟的展示」「3 月 2 次小测」：后面没写日 / 号、紧跟着的是量词，那个数字不是几号
+    const QUANT = /^\s*(?:分钟|分|个|次|页|章|节|题|道|篇|周|天|小时|份|人|组|%)/;
+    // 量词那个字开头、其实是另一个词的不算量词，日期照认：「12 月 25 周五交」（星期几）、「12 月 25 个人作业截止」「12 月 25 分组名单要交」……
+    // 「周一次」「周一节课」「周天天」里的「周」还是量词（每 2 周一次），不当星期几。只列常见的；没列到的宁可不认（留空让学生自己填）
+    const NOT_QUANT = /^\s*(?:周[二三四五六日末内]|周一(?![次节回堂])|周天(?!天)|个人|分组|分班|分析|节日|节前|节后|题目|组长|组员|章节|次日|页码|篇幅|人工|天气)/;
+    const dayWord = m => /[日号]\s*$/.test(m[0]);
+    const notDay = (m, i, len) => { if (dayWord(m)) return false; const t = s.slice(i + len); return QUANT.test(t) && !NOT_QUANT.test(t); };
+    // 写了「日 / 号」的，后面紧跟着数字也照认：那是钟点（12月25日23:59前提交），不是没写完的日子
+    each(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/g, (m, i, len) => {
+      const bad = dayWord(m) ? isDigit(s[i - 1]) || s[i - 1] === ':' : loose(i, len);
+      if (!bad && !notDay(m, i, len)) add(i, len, 0, m[1], m[2]);
+    });
     // 25/12/2026、12/25/2026：只有分得清哪个是月份时才认（两个都不超过 12 的不猜）
     each(/(\d{1,2})\s*[\/.]\s*(\d{1,2})\s*[\/.]\s*(\d{4})/g, (m, i, len) => {
       const a = +m[1], b = +m[2];
@@ -92,10 +103,14 @@ const Todos = (() => {
       if (a > 12 && b <= 12) add(i, len, +m[3], b, a);
       else if (b > 12 && a <= 12) add(i, len, +m[3], a, b);
     });
-    // 英文月份要首字母大写才认：小写的 may 多半是「可以」、march 多半是动词，认错了比不认更害人
-    const month = w => (/^[A-Z]/.test(w) ? MONTH_NO[w.slice(0, 3).toLowerCase()] || 0 : 0);
+    // 英文月份大小写都认（sept 30、Sept 30 一样）。只有 may 和 march 例外，要首字母大写才认：
+    // 小写的 may 多半是「可以」、march 多半是动词，认错了比不认更害人
+    const month = w => { const k = w.slice(0, 3).toLowerCase(); return (k === 'may' || k === 'mar') && !/^[A-Z]/.test(w) ? 0 : MONTH_NO[k] || 0; };
     each(new RegExp('\\b(' + MON + ')\\b\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\b(?:\\s*,?\\s*(\\d{4})\\b)?', 'gi'), (m, i, len) => {
       const mo = month(m[1]);
+      // 「8 Jan 17:00」「25 December 23.59」：月份后面那个数字紧跟着 :00 / .59，是钟点不是几号（日子写在月份前面，归下面那条规则认）。
+      // 不拦的话会把 17:00 认成 1 月 17 日——预填的日子比真的截止晚，照着点确认就错过了
+      if (!m[3] && /^(?::\d|\.\d\d(?!\d))/.test(s.slice(i + len))) return;
       if (mo) add(i, len, okYear(m[3]), mo, m[2]);
     });
     each(new RegExp('\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(' + MON + ')\\b\\.?(?:\\s*,?\\s*(\\d{4})\\b)?', 'gi'), (m, i, len) => {
@@ -115,7 +130,9 @@ const Todos = (() => {
     const { s, hits } = datesIn(text, base);
     if (!hits.length) return null;
     const pick = hits.find(h => inParen(s, h.i)) || hits[0];
-    return { day: pick.day, many: new Set(hits.map(h => h.day)).size > 1, paren: inParen(s, pick.i) };
+    // 「10 月 1 日至 7 日」这种一段日子：只认得出头一天，也按「不止一个日期」提醒
+    const range = /^\s*(?:至|到|-|~|—|–)\s*\d/.test(s.slice(pick.i + pick.len));
+    return { day: pick.day, many: range || new Set(hits.map(h => h.day)).size > 1, paren: inParen(s, pick.i) };
   }
 
   /* ---------- 稳定的键：时间 + 文字开头 ---------- */
@@ -189,13 +206,56 @@ const Todos = (() => {
     for (const [g, n] of A) hit += Math.min(n, B.get(g) || 0);
     return 2 * hit / (a.length - 1 + b.length - 1);
   }
+  /* 一句话里的「编号」：数字（Tutorial 5、第 3 章、1-3 题）、写成汉字的第几 / 几章几题、单独一个大写字母（part A、Plan B）。
+     「Tutorial 5」和「Tutorial 6」别的字全一样，却是两件事：只看文字像不像会认错，所以单拿出来比。 */
+  const CN_DIGIT = '零一二三四五六七八九';
+  function cnInt(w) {
+    const v = c => CN_DIGIT.indexOf(c === '两' ? '二' : c);
+    const i = w.indexOf('十');
+    if (i < 0) return Number(Array.from(w).map(v).join(''));
+    return (i === 0 ? 1 : v(w[i - 1])) * 10 + (i === w.length - 1 ? 0 : v(w[i + 1]));
+  }
+  function marks(text) {
+    const s = nfkc(one(text)), out = new Set();
+    let m;
+    const num = /\d+(?:\.\d+)?/g;
+    while ((m = num.exec(s))) out.add(String(Number(m[0])));
+    // 汉字数字只在「第三章」「三月五日」「前三道题」这类地方算；「一下」「统一」「做一份」里的不算
+    const cn = /[零一二两三四五六七八九十]{1,3}/g;
+    while ((m = cn.exec(s))) {
+      const prev = s[m.index - 1] || '', next = s[m.index + m[0].length] || '';
+      const ordinal = prev === '第', dateish = '月日号'.includes(next) && next !== '';
+      if (!ordinal && !dateish && !('章节题页次份篇课讲道条项'.includes(next) && next !== '' && m[0] !== '一')) continue;
+      const n = cnInt(m[0]);
+      if (Number.isFinite(n) && n >= 0) out.add(String(n));
+    }
+    const isLetter = c => !!c && /[A-Za-z]/.test(c);
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c >= 'A' && c <= 'Z' && c !== 'I' && !isLetter(s[i - 1]) && !isLetter(s[i + 1])) out.add('L' + c);
+    }
+    return out;
+  }
+  // 两边各有一个对方没有的编号 → 不是同一件事。只是一边多写了几个（比如补上了推算的日期）不算
+  function clash(a, b) {
+    const A = marks(a), B = marks(b);
+    let onlyA = false, onlyB = false;
+    for (const x of A) if (!B.has(x)) { onlyA = true; break; }
+    for (const x of B) if (!A.has(x)) { onlyB = true; break; }
+    return onlyA && onlyB;
+  }
+  const NEAR = 120;   // 换了说法的同一件事，指到的那句话一般就在原来那句前后；隔得更远的只认一字不差的
   // 两条是不是同一件事：0 = 不是；越大越像
   function like(a, b) {
     const na = norm(a.text), nb = norm(b.text);
     if (!na || !nb) return 0;
     if (na === nb) return 4;
+    if (clash(a.text, b.text)) return 0;
     const d = dice(na, nb);
-    if (a.t != null && b.t != null && Math.round(a.t) === Math.round(b.t) && d >= 0.45) return 2 + d;   // 还是那一句话，写法变了
+    if (a.t != null && b.t != null) {
+      if (Math.round(a.t) === Math.round(b.t)) return d >= 0.45 ? 2 + d : 0;   // 还是那一句话，写法变了
+      if (Math.abs(a.t - b.t) > NEAR) return 0;
+    }
     return d >= 0.7 ? 1 + d : 0;
   }
   /* 这段录音的「老师交代的事」：速览原文 + 学生的改动，合成一张表。
@@ -205,20 +265,46 @@ const Todos = (() => {
     const b = s && isObj(s.brief) ? s.brief : null;
     const raw = list(b && b.todos).filter(d => isObj(d) && one(d.text));
     const edits = editsOf(s), used = new Set(), ks = keysOf(raw);
-    const items = raw.map((d, i) => {
-      const it = { key: ks[i], src: srcOf(d), e: null };
-      if (edits[ks[i]]) { it.e = edits[ks[i]]; used.add(ks[i]); }
-      return it;
-    });
+    const baseOf = k => k.replace(/#\d+$/, '');
+    // 撞键的那一组（k、k#2…）：#2 只是「第几个出现」，速览重写后先后一变就不是原来那条了，所以这一组不按键认，按下面的文字来认
+    const crowd = new Map();
+    for (const k of ks) crowd.set(baseOf(k), (crowd.get(baseOf(k)) || 0) + 1);
+    for (const k of Object.keys(edits)) if (k !== baseOf(k)) crowd.set(baseOf(k), 2);
+    const items = raw.map((d, i) => ({ key: ks[i], src: srcOf(d), e: null, loose: crowd.get(baseOf(ks[i])) > 1 }));
+    const take = (it, k) => { it.key = k; it.e = edits[k]; used.add(k); };
+    // 1) 键对得上的照旧。键一样、编号却对不上的（原来那条被删了，另一条排到了它的位置上）不算
     for (const it of items) {
-      if (it.e) continue;
-      let best = null, score = 0;
+      const e = edits[it.key];
+      if (!e || it.loose || used.has(it.key)) continue;
+      if (e.src && norm(e.src.text) !== norm(it.src.text) && clash(e.src.text, it.src.text)) continue;
+      take(it, it.key);
+    }
+    // 2) 剩下的按「像不像」认回：所有可能的配对里从最像的开始配，不按条目的先后（先后靠前的一条不能把别人的改动抢走）
+    const pairs = [];
+    items.forEach((it, i) => {
+      if (it.e) return;
       for (const k of Object.keys(edits)) {
         if (used.has(k) || !edits[k].src) continue;
         const sc = like(it.src, edits[k].src);
-        if (sc > score) { best = k; score = sc; }
+        if (sc > 0) pairs.push({ i, k, sc, pos: ks[i] === k ? 1 : 0 });
       }
-      if (best) { it.key = best; it.e = edits[best]; used.add(best); }
+    });
+    // 一样像的（两条文字一模一样）：原来就在这个位置上的优先
+    pairs.sort((a, b) => b.sc - a.sc || b.pos - a.pos || a.i - b.i);
+    for (const p of pairs) if (!items[p.i].e && !used.has(p.k)) take(items[p.i], p.k);
+    // 3) 撞键那一组里很老的改动（没记下原文的样子）：只能还按位置认
+    for (const it of items) if (!it.e && it.loose && edits[it.key] && !edits[it.key].src && !used.has(it.key)) take(it, it.key);
+    // 没认回来的条目，键不能和别人的改动重了（不然勾它一下会写到别人头上）：换一个空着的
+    const taken = new Set(items.filter(it => it.e).map(it => it.key));
+    for (const it of items) {
+      if (it.e) continue;
+      if (edits[it.key] || taken.has(it.key)) {
+        const b = baseOf(it.key);
+        let n = 1, k = b;
+        while (edits[k] || taken.has(k)) k = b + '#' + (++n);
+        it.key = k;
+      }
+      taken.add(it.key);
     }
     for (const k of Object.keys(edits)) {
       const e = edits[k];
@@ -432,6 +518,8 @@ const Todos = (() => {
   /* ---------- 页面上的小东西 ---------- */
   const TICK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
   const say = (msg, ms) => { try { toast(msg, ms); } catch (e) {} };
+  // 把还挂着的提示条收掉：它在手机上正好压着弹窗底下那排按钮；状态又变了的时候，旧的「已标记完成 · 撤回」也不该继续挂着
+  const hush = () => { try { const t = document.getElementById('toast'); if (t) t.hidden = true; } catch (e) {} };
   // 带「撤回」的提示。按钮放在提示条里，不是每秒重画的地方
   function undoToast(msg, undo) {
     say(msg, 8000);
@@ -482,6 +570,21 @@ const Todos = (() => {
         <button type="button" class="done-task" data-td-act="done" aria-label="完成 ${E(x.text)}" title="标记完成">${typeof icon === 'function' ? icon('tick') : TICK}</button>
       </div>`;
   }
+  // 怎么把下载的日历文件加进系统日历：常驻的一行小字（首页和课程页共用），不放在几秒就消失的提示条里
+  const ICS_HOW = 'iPad / iPhone：在「文件」App 的「下载」里点开它，选「添加全部」；Mac：双击这个文件。';
+  /* 首页只放最早的几条。后面还有的话必须明说，不然看着像完整的清单，学生会以为那之后都没事了。
+     rest = 没列出来的那些（已经按日期排好）。每门课给一个入口，点了去那门课的「交代的事」 */
+  function moreRow(rest, now) {
+    rest = list(rest);
+    if (!rest.length) return '';
+    now = now || Date.now();
+    const by = new Map();
+    for (const x of rest) { const k = x.courseId || ''; if (!by.has(k)) by.set(k, { id: k, name: x.course || x.courseName || '', n: 0 }); by.get(k).n++; }
+    const links = Array.from(by.values()).map(c => (c.id
+      ? `<a href="#course-${E(c.id)}~todos">${E(c.name || '这门课')} ${c.n} 条</a>`
+      : `<span>没归到课程的录音里 ${c.n} 条</span>`)).join('');
+    return `<div class="td-more"><b>老师课上说的事还有 ${rest.length} 条没列在上面</b>，最早的一条 ${E(dayLabel(rest[0].due, now))} 截止。点下面去那门课的「交代的事」看全部：<span class="td-more-links">${links}</span></div>`;
+  }
   // 首页要放的那几条（读各段录音的摘要；算好的排在一起交给 home.js）
   const homeItems = (n, now) => load().then(rows => upcoming(collect(rows, typeof State !== 'undefined' ? State.courses : []), now || Date.now(), n));
   const allItems = courseId => load().then(rows => collect(courseId == null ? rows : rows.filter(r => r.courseId === courseId), typeof State !== 'undefined' ? State.courses : []));
@@ -495,7 +598,7 @@ const Todos = (() => {
       const text = ics(evs, { now: Date.now(), name: '听课本 · ' + label });
       download(new Blob([text], { type: 'text/calendar;charset=utf-8' }), '听课本-' + String(label).replace(/[\\/:*?"<>|\s]+/g, '-') + '.ics');
     } catch (e) { say('日历文件没生成出来：' + ((e && e.message) || e) + '。再点一次试试', 6000); return false; }
-    say(`已经存成一个日历文件（${evs.length} 件事）。iPad / iPhone：在「文件」App 的「下载」里点开它，选「添加全部」，就进系统日历了；Mac：双击这个文件。`, 14000);
+    say(`日历文件存好了（${evs.length} 件事）。怎么加进系统日历，看「存进日历」旁边那行小字。`, 6000);
     return true;
   }
 
@@ -522,6 +625,7 @@ const Todos = (() => {
      日期必须是学生自己点了「确认」才算数：认出来的日期只是先填上，旁边写明要核对。 */
   function form(item, opt) {
     opt = opt || {};
+    hush();
     const now = Date.now();
     const guess = item.due ? null : (guessDate(item.text, item.sAt || now) || guessDate(item.orig, item.sAt || now));
     const classDay = item.sAt ? dayLabel(dayOf(item.sAt), now) : '';
@@ -564,6 +668,8 @@ const Todos = (() => {
       };
       let pastOk = '';
       day.oninput = () => { pastOk = ''; tip.classList.remove('bad'); };
+      // 在日期那一栏按回车 = 点确认（和别的表单一样）
+      day.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); ok.click(); } };
       ok.onclick = async () => {
         if (ok.disabled) return;
         const t = one(text.value), d = day.value;
@@ -622,6 +728,7 @@ const Todos = (() => {
       else if (act === 'off') { b.disabled = true; await change(item, { inDue: false }, '已经从「即将截止」里移除。它还留在那节课的速览和课程页的总表里。', opt); if (b.isConnected) b.disabled = false; }
       else if (act === 'done') {
         b.disabled = true;
+        if (item.done) hush();   // 改回没做完：上一条「已标记完成 · 撤回」别再挂着，和现在的状态相反
         await change(item, { done: !item.done }, item.done ? '' : '已标记完成', opt);
         if (b.isConnected) b.disabled = false;
       }
@@ -644,7 +751,7 @@ const Todos = (() => {
     return `<div class="td-board">
       <div class="td-board-top"><p class="hint">从每节课的课后速览里收来的。AI 整理的可能有错，点「听原话」回去核对。日期要你自己确认过才算数，确认了的会出现在首页的「即将截止」里。</p>
         <button type="button" class="btn small" data-td-act="ics"${b.dated.length ? '' : ' disabled'} title="把定了日期的存成一个日历文件">存进日历</button></div>
-      <p class="hint td-ics-tip">「存进日历」会下载一个日历文件（.ics），里面是下面定了日期、还没做完的 ${b.dated.length} 件事。iPad 上在「文件」里点开它，就能加进系统日历。</p>
+      <p class="hint td-ics-tip">「存进日历」会下载一个日历文件（.ics），里面是下面定了日期、还没做完的 ${b.dated.length} 件事。${ICS_HOW}</p>
       ${group('定了日期的', b.dated)}${group('还没定日期', b.undated, '点「加进截止」填上日期，它就会按日期排到上面，并出现在首页。')}
       ${b.done.length ? `<details class="card td-group td-done"><summary>做完的 <span>${b.done.length}</span></summary><ul class="td-list">${b.done.map(x => boardRow(x, now)).join('')}</ul></details>` : ''}
       ${hiddenLine(b.hidden.length)}
@@ -672,9 +779,9 @@ const Todos = (() => {
   return {
     KINDS, GRACE_DAYS,
     // 不碰页面的小函数（tools/check_todos.cjs 测的就是这些）
-    keyOf, keysOf, of, edit, put, editsOf, like, guessDate, validDay, dayOf, dayEnd, daysLeft, leftText, dayLabel,
+    keyOf, keysOf, of, edit, put, editsOf, like, marks, guessDate, validDay, dayOf, dayEnd, daysLeft, leftText, dayLabel,
     collect, upcoming, mergeAgenda, board, ics, icsEvents, icsFold, icsEsc, uidOf, isCopy,
     // 页面
-    cardHtml, agendaRow, boardHtml, homeItems, allItems, countOpen, bind, form, renderCourse, saveIcs, write, load,
+    cardHtml, agendaRow, moreRow, ICS_HOW, boardHtml, homeItems, allItems, countOpen, bind, form, renderCourse, saveIcs, write, load,
   };
 })();
