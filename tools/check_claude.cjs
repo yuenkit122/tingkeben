@@ -50,7 +50,8 @@ function body(chunks, signal) {
 const bad = (status, error, headers) => () => new Response(JSON.stringify({ type: 'error', error, request_id: 'req_test' }), { status, headers });
 
 function makeEnv({ settings = {}, script = [], store = {}, broken = false } = {}) {
-  const env = { settings: { claudeKey: KEY, textProvider: 'claude', claudeBudget: 100, ...settings }, script: [...script], calls: [], toasts: [], waits: [], store: { ...store } };
+  // 主力固定成 Sonnet：这里的账都是按它的单价手算的。默认是哪个型号另有一段专门查
+  const env = { settings: { claudeKey: KEY, textProvider: 'claude', claudeBudget: 100, claudeMain: 'claude-sonnet-5-6', ...settings }, script: [...script], calls: [], toasts: [], waits: [], store: { ...store } };
   const box = {
     console, TextDecoder, TextEncoder, AbortController, Response, Date, Promise,
     // 等待只记下多久，实际缩成千分之一，测试不用真等
@@ -297,11 +298,13 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
     console.log('OK 上限：跨月累计、80% 提醒一次、到顶不发、并发只多放一个、存不进去也数得住');
   }
 
-  /* ---------- 8. 三档模型、测试按钮 ---------- */
+  /* ---------- 8. 四档模型、测试按钮 ---------- */
   {
-    const env = makeEnv({ script: [reply('x')] }), { Claude: C } = env;
+    const env = makeEnv({ settings: { claudeMain: '' }, script: [reply('x')] }), { Claude: C } = env;
     const chat = { courseName: 'x', context: 'c', tail: '', q: 'q', history: [] };
-    same(['notes', 'catchup', 'chat_deep'].map(id => C.build(id, { ...chat, sources: [], lines: [{ t: 1, en: 'a' }], at: 2 }).model), ['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6']);
+    const of = id => { const b = C.build(id, { ...chat, sources: [], lines: [{ t: 1, en: 'a' }], at: 2, text: 'a' }); return [b.model, b.output_config.effort]; };
+    same(['notes', 'chat_note', 'doc_translate', 'level', 'catchup', 'chat_deep'].map(of), [['claude-opus-5-6', 'medium'], ['claude-opus-5-6', 'low'], ['claude-sonnet-5-6', 'low'], ['claude-sonnet-5-6', 'low'], ['claude-haiku-5-5', 'low'], ['claude-opus-5-6', 'high']], '要想明白的用 Opus，照着搬的用 Sonnet，等不起的用 Haiku');
+    env.settings.claudePlain = 'claude-haiku-5-5'; same(of('doc_translate'), ['claude-haiku-5-5', 'low'], '每一档都能在设置里单独换');
     same(C.build('word', { en: 'asset' }).thinking, { type: 'disabled' }, 'Haiku 可以关思考');
     env.settings.claudeFast = 'claude-sonnet-5-6'; const b = C.build('word', { en: 'asset' });
     assert.ok(b.model === 'claude-sonnet-5-6' && !('thinking' in b) && b.max_tokens >= 4000, '换成关不掉思考的模型：不带那个参数，篇幅放宽');

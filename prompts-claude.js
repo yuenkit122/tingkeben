@@ -22,7 +22,13 @@
 const ClaudePrompts = (() => {
   'use strict';
 
-  const MODELS = { main: 'claude-sonnet-5-6', fast: 'claude-haiku-5-5', deep: 'claude-opus-5-6' };
+  /* 四档模型，按「要动多少脑子、等不等得起」分：
+       main   要想明白、写得好的：笔记、问 AI、速览、重点和测验、讲义……
+       plain  照着材料搬、不用怎么想的：课件翻译、识图、标难度、挑词、音标。便宜一半，也快
+       fast   上课等不起的：课上没跟上、查单词。只有 Haiku 能关掉思考，一问就出字；课堂翻译也固定用它（型号写在 ai.js 的 POOL 里）
+       deep   问 AI 的「深入」：和 main 同一个型号，差别在想得更久
+     每条任务想多深（effort）写在各自那一行 */
+  const MODELS = { main: 'claude-opus-5-6', plain: 'claude-sonnet-5-6', fast: 'claude-haiku-5-5', deep: 'claude-opus-5-6' };
 
   /* ======================================================================
      一、共享片段：改一处，用到的任务都跟着变
@@ -464,7 +470,7 @@ ${full ? CHAT_CITE_READ : CHAT_CITE_FOUND}
 他选了「快速」：第一句就是结论，后面最多再补 3 点，不铺垫，不用小标题。他一次问了好几件事，就分开答，每件先说结论，不要全挤进第一句。出题、算题、列清单、翻译、把几节课串起来这类本来就长的，写完整，不受 3 点的限制。`;
   const CHAT_DEEP = `## 这次的篇幅
 他选了「详细」，想真正弄懂。先给结论，再分步骤讲清楚为什么是这样；抽象的地方举一个生活或商业里的例子；有容易和它搞混的东西，最后点出来区别在哪。内容多、要分成几块时，用「### 小标题」分段。讲透为止，不凑字数。`;
-  // 「详细」不只是写得长：主力档的思考关不掉，只能调想多深，所以这一档多想一级，篇幅也放宽（思考算在里面）
+  // 「详细」不只是写得长：主力档的思考关不掉，只能调想多深（快速 low、详细 medium、深入 high），所以这一档多想一级，篇幅也放宽（思考算在里面）
   const CHAT_MORE = { effort: 'medium', maxTokens: 12000 };
 
   const CHAT_NEXT = `## 追问建议
@@ -840,7 +846,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        接线：text = chunks[i]，before = 已经翻好的 done。 */
     {
       id: 'doc_translate', where: 'DOC_TR_SYSTEM / docTranslatePrompt 在 ai.js:866–874；调用 study.js:3439',
-      tier: 'main', effort: 'low', maxTokens: 24000, system: DOC_TR,
+      tier: 'plain', effort: 'low', maxTokens: 24000, system: DOC_TR,
       build({ text, before = '' }) { return once(DOC_TR, parts([wrap('前面的译文', str(before).trim().slice(-3000)), wrap('课件页', text)]), '翻译 <课件页> 里的每一页。'); },
     },
 
@@ -860,7 +866,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        接线：图片走 imgs（doc.images(from, to) 返回的 data URL 数组，推荐，不用每批重传整份文件）；PDF 走 pdf（不带「data:」前缀的 base64，只适合小文件），分批读时文档块打了缓存断点。 */
     {
       id: 'ocr', where: 'OCR_PROMPT 在 ai.js:173；调用 ai.js:188–195',
-      tier: 'main', effort: 'low', maxTokens: 24000, system: OCR,
+      tier: 'plain', effort: 'low', maxTokens: 24000, system: OCR,
       build({ imgs = [], pdf = '', from = 1, to = 0, pages = 0 }) {
         const last = to || (imgs.length ? from + imgs.length - 1 : pages) || from;
         const more = pdf && pages && last - from + 1 < pages;   // 还有别的批次要读这份 PDF
@@ -937,7 +943,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：和对应的那一种聊天一样。 */
     {
       id: 'chat_deep', where: 'study.js:3069 的「详细思考模式」',
-      tier: 'deep', effort: 'medium', maxTokens: 16000,
+      tier: 'deep', effort: 'high', maxTokens: 32000,
       system: p => chatSystemText((p && p.kind) || 'note', Object.assign({}, p, { mode: 'deep' })),
       build: p => buildChat((p && p.kind) || 'note', Object.assign({}, p, { mode: 'deep' })),
     },
@@ -1024,7 +1030,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5181 取 topics[].t（数字，秒）和 title，按时间排序，少于 2 段算失败。 */
     {
       id: 'topics', where: 'study.js:5174 buildTopics',
-      tier: 'main', effort: 'low', maxTokens: 8000, system: TOPICS,
+      tier: 'plain', effort: 'low', maxTokens: 8000, system: TOPICS,
       build: p => once(TOPICS, wrap('转写', toSeconds(p.lines)), lines([
         courseLine(p.courseName), `给这节课切段。最多 ${Number(p.maxN) || 12} 段，课太长就把每段放长一些，后半节课也要分段，一直切到下课。`,
       ])),
@@ -1112,7 +1118,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:4883–4886 取 terms[].en（小写当键）/ zh / explain / example / example_zh。 */
     {
       id: 'pick_words', where: 'study.js:4878 extractTerms',
-      tier: 'main', effort: 'low', maxTokens: 10000, system: PICK,
+      tier: 'plain', effort: 'low', maxTokens: 10000, system: PICK,
       build: p => once(PICK, wrap('课件', str(p.text).slice(0, 40000), `文件名="${attr(p.name)}"`), '挑出这份课件里要背的词。'),
       schema: obj({ terms: arr(obj(Object.assign({ en: S }, WORD_KEYS))) }),
     },
@@ -1123,7 +1129,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：ai.js:826 按 en 的小写对回去，app.js:5038 写进术语表；对不上或为空的跳过。 */
     {
       id: 'ipa', where: 'ai.js:817 ipaFor；调用 app.js:5038',
-      tier: 'main', effort: 'low', maxTokens: 8000, system: IPA,
+      tier: 'plain', effort: 'low', maxTokens: 8000, system: IPA,
       build: p => once(IPA, wrap('词', (p.words || []).map(w => flat(w)).join('\n')), '给上面每个词标音标。'),
       schema: obj({ items: arr(obj({ en: S, ipa: S })) }),
     },
@@ -1134,7 +1140,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5042 取 hardest[].page（转成数字）/ why、overall、tips；app.js:391 diffModal 和 study.js:3837 按纯文字显示。 */
     {
       id: 'hardest', where: 'study.js:5036 diffFile',
-      tier: 'main', effort: 'low', maxTokens: 5000, system: HARDEST,
+      tier: 'plain', effort: 'low', maxTokens: 5000, system: HARDEST,
       build: p => once(HARDEST, wrap('课件', str(p.text).slice(0, 60000), `文件名="${attr(p.name)}"`), lines([courseLine(p.courseName), '找出这份课件里最该先啃的几页。'])),
       schema: obj({ hardest: arr(obj({ page: INT, why: S })), overall: S, tips: arr(S) }),
     },
@@ -1146,7 +1152,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5062 取 level（只认 easy / medium / hard，别的当 medium）和 why（截到 60 字）。 */
     {
       id: 'level', where: 'study.js:5056 levelFile',
-      tier: 'main', effort: 'low', maxTokens: 2000, system: LEVEL,
+      tier: 'plain', effort: 'low', maxTokens: 2000, system: LEVEL,
       build: p => once(LEVEL, wrap('课件', str(p.text).slice(0, 12000), `文件名="${attr(p.name)}"`), lines([courseLine(p.courseName), '这份课件是哪一档？'])),
       schema: obj({ level: oneOf(['easy', 'medium', 'hard']), why: S }),
     },

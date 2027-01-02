@@ -23,7 +23,7 @@ const Claude = (() => {
   };
   const DEAREST = MODELS['claude-opus-5-6'];   // 表里没有的模型按最贵的算，宁可多算，不让上限形同虚设
   const nameOf = model => (MODELS[model] || { name: model }).name;
-  const TIERS = { main: 'claudeMain', fast: 'claudeFast', deep: 'claudeDeep' };
+  const TIERS = { main: 'claudeMain', plain: 'claudePlain', fast: 'claudeFast', deep: 'claudeDeep' };
   const modelOf = (tier, s = Settings.load()) => String(s[TIERS[tier]] || '').trim() || ClaudePrompts.MODELS[tier];
   // u = { in, read, write, out }：三种输入加起来才是这次提问的总长度
   function cost(model, u) {
@@ -38,7 +38,7 @@ const Claude = (() => {
      记在这台设备的用量表里（AI.Costs，按月），上限管的是所有月份加起来的累计数。
      并发：发之前先按「最坏情况」占个位（材料全按没命中缓存算、输出写满上限），写完再换成实际花的。
      边界：
-     · 同一个页面里，最多超出上限「最后放行的那一个请求」的钱，平常几美分，最坏一美元上下（主力换成 Opus 的话约两美元）。
+     · 同一个页面里，最多超出上限「最后放行的那一个请求」的钱，平常几美分，最坏一两美元（一份写满 6.4 万 token 的笔记）。
      · 同时开几个标签页时，别的标签页正在跑的看不到，最多再各超出一个请求。
      · Mac 和 iPad 各记各的，两台都用的话要自己把上限分一分。
      · 中途停掉 / 断线的请求，接口来不及报思考用了多少，只能按写出来的字数估，会比账单少一点。
@@ -135,7 +135,7 @@ const Claude = (() => {
     if (status === 403 && /region|countr|location|territor/i.test(raw)) return say(`你现在所在的地区或网络用不了 Claude。换个网络再试，或者${SWITCH}。`);
     if (status === 403) return say(`Claude 不让这个 key 用（403）：可能是现在的地区或网络不支持，也可能是账号还没验证、没开权限。换个网络试试，到 ${CONSOLE} 看看账号有没有提示，或者${SWITCH}。`);
     if (status === 404) return say(`这个 Claude 账号用不了 ${nameOf(model)}。去「设置 → AI 和 API key」的 Claude 那一栏换一个模型。`, { account: true });
-    if (status === 400 && /retention/i.test(raw)) return say(`${nameOf(model)} 要求账号开着「30 天数据保留」，你的账号没开。到 ${CONSOLE} 的设置里打开，或者去听课本设置的 Claude 那一栏，把「深入回答」换成 Opus 5.5 或 Sonnet 5.6（它们没有这个要求）。`, { account: true });
+    if (status === 400 && /retention/i.test(raw)) return say(`${nameOf(model)} 要求账号开着「30 天数据保留」，你的账号没开。到 ${CONSOLE} 的设置里打开，或者去听课本设置的 Claude 那一栏，把用着 Opus 5.6 的那几档换成 Opus 5.5（一样的价钱，没有这个要求）。`, { account: true });
     // 没限定工作区的 key 要另带一个请求头，听课本没地方填
     if (status === 400 && /usage limit|spend limit/i.test(raw)) return say(`Claude 账号的额度用到顶了（是 Anthropic 那边的限制，不是听课本里设的上限）。到 ${CONSOLE} 看看额度和恢复时间，或者${SWITCH}。`, { account: true });
     if (status === 400 && /workspace[ -]?id/i.test(raw)) return say(`这个 key 管的是整个组织，听课本用不了。到 ${CONSOLE} 选定一个工作区（workspace），在里面重新建一个 key，再贴到「设置 → AI 和 API key」。`, { account: true });

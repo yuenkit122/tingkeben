@@ -83,9 +83,10 @@ const table = [];
 for (const t of C.TASKS) {
   ok(SAMPLE[t.id], '没有样例：' + t.id);
   ok(typeof t.where === 'string' && /\.js:\d+/.test(t.where), t.id + ' 没写原提示词在哪');
-  ok(['main', 'fast', 'deep'].includes(t.tier) && ['low', 'medium', 'high'].includes(t.effort) && Number.isInteger(t.maxTokens), t.id);
+  ok(['main', 'plain', 'fast', 'deep'].includes(t.tier) && ['low', 'medium', 'high'].includes(t.effort) && Number.isInteger(t.maxTokens), t.id);
   ok(t.tier === 'fast' ? ['catchup', 'word'].includes(t.id) : true, '快档只给课上没跟上和查单词');
-  ok(t.tier === 'deep' ? t.id === 'chat_deep' : true, '深档只给深入回答');
+  ok(t.tier === 'deep' ? t.id === 'chat_deep' && t.effort === 'high' : t.effort !== 'high', '深档只给深入回答，也只有它想得最久');
+  ok((t.tier === 'plain') === ['doc_translate', 'ocr', 'topics', 'pick_words', 'ipa', 'hardest', 'level'].includes(t.id), t.id + '：照着材料搬的用便宜一半的那一档，要想明白的用主力');
   ok(!t.thinking || (t.tier === 'fast' && t.thinking.type === 'disabled'), t.id + '：只有快档能关思考');
   let max = 0;
   for (const p of SAMPLE[t.id]) {
