@@ -123,7 +123,7 @@ main {
 input[type=text], input[type=search], input[type=password], input[type=date], input[type=number], select, textarea {
   width: 100%; min-height: 42px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--paper);
 }
-select { padding-right: 30px; text-overflow: ellipsis; }
+select { padding-right: 30px; text-overflow: ellipsis; overflow: hidden; } /* Safari：选项文字太长时，超出框的那截会把整页撑宽，能左右拖 */
 textarea { min-height: 90px; resize: vertical; line-height: 1.5; }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
