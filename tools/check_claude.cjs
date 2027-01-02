@@ -223,6 +223,7 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
       [403, { type: 'permission_error', message: 'nope' }, /403.*地区或网络不支持.*platform\.claude\.com/],
       [404, { type: 'not_found_error', message: 'model: x' }, /用不了 Sonnet 5\.6.*换一个模型/],
       [400, { type: 'invalid_request_error', message: 'In order to access this model, your organization or workspace must have data retention enabled.' }, /30 天数据保留.*Opus 5\.5/],
+      [400, { type: 'invalid_request_error', message: 'You have reached your specified workspace API usage limits.' }, /额度用到顶了.*不是听课本里设的上限/, e => e.account === true],
       [400, { type: 'invalid_request_error', message: 'workspace id header is required for this API key' }, /整个组织.*选定一个工作区.*重新建一个 key/, e => e.account === true],
       [400, { type: 'invalid_request_error', message: 'prompt is too long' }, /材料太长/, e => e.tooLong === true && !e.account],
       [413, { type: 'request_too_large', message: 'x' }, /材料太长/, e => e.tooLong === true],

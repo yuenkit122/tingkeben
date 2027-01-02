@@ -5115,15 +5115,16 @@ const Learn = (() => {
     const s = Settings.load();
     if (s.autoDiff === false || !AI.textAI(s).ready) return 0;
     const list = files.filter(f => f && !f.level && !f.url && f.status === 'ready' && (f.text || '').trim().length > 200 && !levelQueued.has(f.id));
-    for (const f of list) {
-      levelQueued.add(f.id);
-      const cname = courseName || ((State.courses || []).find(c => c.id === f.courseId) || {}).name || '';
-      diffChain = diffChain.then(() => levelFile(f, cname)).catch(e => { levelFailed.set(f.id, String((e && e.message) || e)); }).then(() => typeof refreshIfOn === 'function' && refreshIfOn(f.courseId)).catch(() => {});
-    }
+    list.forEach(f => levelQueue(f, courseName));
     return list.length;
   }
-  // 课件上那个「难度没判断成」的小标签被点了：再来一次
-  function levelRetry(file, courseName) { levelFailed.delete(file.id); levelQueued.delete(file.id); return diffAuto([file], courseName); }
+  function levelQueue(f, courseName) {
+    levelQueued.add(f.id);
+    const cname = courseName || ((State.courses || []).find(c => c.id === f.courseId) || {}).name || '';
+    diffChain = diffChain.then(() => levelFile(f, cname)).catch(e => { levelFailed.set(f.id, String((e && e.message) || e)); }).then(() => typeof refreshIfOn === 'function' && refreshIfOn(f.courseId)).catch(() => {});
+  }
+  // 课件上那个「难度没判断成」的小标签被点了：再来一次。是学生自己点的，所以不看「自动判断难度」那个开关
+  function levelRetry(file, courseName) { levelFailed.delete(file.id); levelQueue(file, courseName); }
 
   /* ==================== 3. 没听懂 → 复习清单 ==================== */
   const TODO = note => (note.todo = note.todo || []);
@@ -5466,7 +5467,7 @@ const Learn = (() => {
 
   return {
     vocab, vocabPage, gradeWord, rateWord, deskWords, dueItems, vstats, addWord, screenWord,
-    diffFile, diffAuto, levelRetry, levelWhy: id => levelFailed.get(id) || '',
+    diffFile, diffAuto, levelRetry, levelWhy: id => levelFailed.get(id) || '', levelWaiting: id => levelQueued.has(id) && !levelFailed.has(id),
     confusedList, todoToggle, TODO,
     gatherMarks, buildMarks,
     buildTopics,

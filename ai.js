@@ -781,7 +781,7 @@ ${markdown ? `\n<笔记>\n${markdown}\n</笔记>` : ''}
 ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</课件原文>` : ''}`;
   }
   // Claude 写满字数上限被掐断：原样再发一遍多半还是写不完，钱却要付两次，所以第二次要精简版（lean，写在提示词文件里），还不行就说清楚。DeepSeek 照旧原样再试
-  const overflow = (cut, e) => (cut && textAI().id === 'claude' ? new AIError('内容太多，换成精简版还是一次写不完。少放几份课件，或者把课件拆开再试。', 0) : e);
+  const overflow = (cut, e, lean) => (cut && textAI().id === 'claude' ? new AIError(`内容太多，${lean ? '换成精简版还是' : ''}一次写不完。少放几份课件，或者把课件拆开再试。`, 0) : e);
   async function studyPack({ title, markdown, sources, signal, onText, parts = ['points', 'quiz'], points: known }) {
     let j, cut = false;
     const want = Object.keys(STUDY_PARTS).filter(k => parts.includes(k));
@@ -790,10 +790,10 @@ ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</�
       const lean = cut; cut = false;
       const text = await write('study', { title, markdown, sources, parts: want, points: known, lean }, { system: STUDY_SYSTEM, user: studyPrompt({ title, markdown, sources, parts: want, points: known }), signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens, purpose: 'study' });
       let out;
-      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw overflow(cut, e); continue; } // 偶尔格式坏掉，自动再来一次
+      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); continue; } // 偶尔格式坏掉，自动再来一次
       const empty = want.filter(k => !out[k].length);
       if (!empty.length) return out;
-      if (attempt >= 1) throw overflow(cut, new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0)); // 格式对但内容是空的，也算没成功
+      if (attempt >= 1) throw overflow(cut, new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0), lean); // 格式对但内容是空的，也算没成功
     }
   }
   // 模型有时把答案写成字母 "B"，当成数字就成了 0，判分全错
@@ -845,7 +845,7 @@ ${String(text).slice(0, 60000)}
     for (let attempt = 0; ; attempt++) {
       const lean = cut; cut = false;   // 见上面 overflow 的说明
       const out = await write('prep_pack', { name, text, courseName, lean }, { system: '你是给英语不好的中国留学生做课前预习材料的助教。中英分开：中文解释，英文原词放括号里。只输出 JSON。', user, signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens: 8000, purpose: 'prep' });
-      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw overflow(cut, e); }
+      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); }
     }
     const pv = j.preview || {};
     return {

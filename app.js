@@ -48,9 +48,22 @@ function plainImages(html) {
   });
   return t.innerHTML;
 }
+/* 样式类、编号和 data- 记号也能借用页面自己的样式和按钮：AI 抄来一句 class="modal" 就会铺满整屏、把「发送」盖住，而且会存下来。
+   只留我们自己要用的：页码按钮（pref、data-ref、data-pg）和代码语言（language-…） */
+function mdGuard() {
+  const P = window.DOMPurify;
+  if (mdGuard.on === P || !P.addHook) return;
+  mdGuard.on = P;
+  P.addHook('uponSanitizeAttribute', (node, d) => {
+    const n = d.attrName;
+    if (n === 'class') { d.attrValue = String(d.attrValue).split(/\s+/).filter(c => c === 'pref' || /^language-[\w+#-]+$/.test(c)).join(' '); if (!d.attrValue) d.keepAttr = false; }
+    else if (n === 'id' || n === 'name' || (n.startsWith('data-') && n !== 'data-ref' && n !== 'data-pg')) d.keepAttr = false;
+  });
+}
 function md(text) {
   // 断网首次打开时第三方库可能未缓存。按纯文本安全显示，避免整页报错。
   if (!window.marked || !window.DOMPurify) return '<div style="white-space:pre-wrap">' + esc(text) + '</div>';
+  mdGuard();
   const html = plainImages(DOMPurify.sanitize(marked.parse(text || '', { gfm: true, breaks: false }), MD_SAFE));
   return html.replace(/<table>/g, '<div class="tbl"><table>').replace(/<\/table>/g, '</table></div>');
 }
@@ -667,7 +680,7 @@ async function renderFilesTab(course, body, initial) {
         <input type="checkbox" aria-label="选择 ${esc(f.name)}" ${State.selected.includes(f.id) ? 'checked' : ''} ${f.status !== 'ready' ? 'disabled' : ''}>
         ${f.status === 'link' ? linkIcon(f) : fileIcon(f.name)}
         <div style="min-width:0"><div class="name">${esc(f.name)}</div>
-          <div class="sub">${phaseOf(f) ? `<button class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}" data-act="phase" title="点一下改标签">${phaseOf(f)}</button>` : '<button class="tag none" data-act="phase" title="打标签">＋标签</button>'}${f.kind && f.kind.label ? `<span class="tag kind-${esc(f.kind.id)}" title="导入时按文件名和内容判断的">${esc(f.kind.label)}</span>` : ''}${fileStatus(f)}<span>${fmtSize(f.size)}</span>${f.moodleTitle && f.moodleTitle !== f.name.replace(/\.[^.]+$/, '') ? `<span>Moodle：${esc(f.moodleTitle)}</span>` : ''}${f.level ? `<span class="tag lv-${esc(f.level.level)}" title="${esc(f.level.why || '导入时 AI 判断的整体难度')}">${esc(f.level.label)}</span>` : f.status === 'ready' && !f.url && AI.textAI().ready ? (Learn.levelWhy(f.id) ? `<button class="tag lv-wait" data-act="level" title="${esc(Learn.levelWhy(f.id))}">难度没判断成，点这里再试</button>` : '<span class="tag lv-wait" title="后台正在判断难度">难度判断中…</span>') : ''}</div></div>
+          <div class="sub">${phaseOf(f) ? `<button class="tag ${phaseOf(f) === '预习' ? 'pre' : phaseOf(f) === '正课' ? 'cls' : phaseOf(f) === '课后' ? 'post' : 'asm'}" data-act="phase" title="点一下改标签">${phaseOf(f)}</button>` : '<button class="tag none" data-act="phase" title="打标签">＋标签</button>'}${f.kind && f.kind.label ? `<span class="tag kind-${esc(f.kind.id)}" title="导入时按文件名和内容判断的">${esc(f.kind.label)}</span>` : ''}${fileStatus(f)}<span>${fmtSize(f.size)}</span>${f.moodleTitle && f.moodleTitle !== f.name.replace(/\.[^.]+$/, '') ? `<span>Moodle：${esc(f.moodleTitle)}</span>` : ''}${f.level ? `<span class="tag lv-${esc(f.level.level)}" title="${esc(f.level.why || '导入时 AI 判断的整体难度')}">${esc(f.level.label)}</span>` : f.status === 'ready' && !f.url && AI.textAI().ready ? (Learn.levelWhy(f.id) ? `<button class="tag lv-wait" data-act="level" title="${esc(Learn.levelWhy(f.id))}">难度没判断成，点这里再试</button>` : Learn.levelWaiting(f.id) ? '<span class="tag lv-wait" title="后台正在判断难度">难度判断中…</span>' : '') : ''}</div></div>
         <div class="acts">
           ${f.status === 'scanned' || f.status === 'error' ? '<button class="btn small" data-act="ocr">AI 识图读文字</button>' : ''}
           ${f.status === 'link' || (f.url && f.status === 'ready') ? '<button class="btn small primary" data-act="openlink">打开网页</button>' : ''}
@@ -4428,8 +4441,8 @@ function renderSettings(cat = '') {
         <div class="field" style="margin-top:8px"><label for="s-mic">麦克风</label><div class="row"><select id="s-mic" class="grow"><option value="">系统默认麦克风</option>${s.micId ? `<option value="${esc(s.micId)}" selected>上次选的麦克风</option>` : ''}</select><button class="btn small" id="s-mic-scan">列出麦克风</button></div><span class="hint">Mac 外接了麦克风或者用 AirPods 时可以在这里选</span></div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（<span id="s-autobrief-ai"></span>；关掉后可以在录音页手动点）</label>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（<span id="s-catchup-ai"></span>）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}><span>下课后自动整理「课后速览」（<span id="s-autobrief-ai"></span>；关掉后可以在录音页手动点）</span></label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}><span>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（<span id="s-catchup-ai"></span>）</span></label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
@@ -4631,8 +4644,9 @@ function renderSettings(cat = '') {
   $$('[data-test]').forEach(b => b.onclick = async () => {
     const id = b.dataset.test, r = $('#' + id + '-r');
     // 先保存输入框里的值
-    const v = $('#' + id).value.trim();
-    Settings.save({ [{ 'k-gemini': 'geminiKey', 'k-deepseek': 'deepseekKey', 'k-claude': 'claudeKey' }[id]]: v });
+    const v = $('#' + id).value.trim(), field = { 'k-gemini': 'geminiKey', 'k-deepseek': 'deepseekKey', 'k-claude': 'claudeKey' }[id];
+    // 框是空的、本机却存着 key：是在别的标签页填的，这一页还没刷新。拿存着的去测，别把它清掉（想删 key，清空输入框本身就会存）
+    if (v || !Settings.load()[field]) Settings.save({ [field]: v }); else $('#' + id).value = Settings.load()[field];
     r.className = 'result'; r.textContent = '测试中…'; b.disabled = true;
     try {
       if (id === 'k-gemini') {

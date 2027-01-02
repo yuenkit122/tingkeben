@@ -136,7 +136,8 @@ const Claude = (() => {
     if (status === 404) return say(`这个 Claude 账号用不了 ${nameOf(model)}。去「设置 → AI 和 API key」的 Claude 那一栏换一个模型。`, { account: true });
     if (status === 400 && /retention/i.test(raw)) return say(`${nameOf(model)} 要求账号开着「30 天数据保留」，你的账号没开。到 ${CONSOLE} 的设置里打开，或者去听课本设置的 Claude 那一栏，把「深入回答」换成 Opus 5.5 或 Sonnet 5.6（它们没有这个要求）。`, { account: true });
     // 没限定工作区的 key 要另带一个请求头，听课本没地方填
-    if (status === 400 && /workspace/i.test(raw)) return say(`这个 key 管的是整个组织，听课本用不了。到 ${CONSOLE} 选定一个工作区（workspace），在里面重新建一个 key，再贴到「设置 → AI 和 API key」。`, { account: true });
+    if (status === 400 && /usage limit|spend limit/i.test(raw)) return say(`Claude 账号的额度用到顶了（是 Anthropic 那边的限制，不是听课本里设的上限）。到 ${CONSOLE} 看看额度和恢复时间，或者${SWITCH}。`, { account: true });
+    if (status === 400 && /workspace[ -]?id/i.test(raw)) return say(`这个 key 管的是整个组织，听课本用不了。到 ${CONSOLE} 选定一个工作区（workspace），在里面重新建一个 key，再贴到「设置 → AI 和 API key」。`, { account: true });
     if (status === 413 || (status === 400 && /too long|too large|context window|maximum context/i.test(raw))) return say('Claude 说这次给的材料太长，一次读不下。少选几份课件 / 录音再试。', { tooLong: true });
     if (status === 429 && code === 'enforced_spend_limit_reached') return say(`Claude 账号这个月的额度用到顶了（是 Anthropic 那边的限制，不是听课本里设的上限）。到 ${CONSOLE} 看看额度和恢复时间，或者${SWITCH}。`, { again: false });
     if (status === 429) return say('Claude 说请求太频繁了。过一两分钟再点一次。');
