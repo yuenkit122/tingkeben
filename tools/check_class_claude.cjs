@@ -1,6 +1,7 @@
 /* node tools/check_class_claude.cjs。真的 ai.js + claude.js + live.js 的开关表 + 假接口，不联网、不用真 key。
-   验证「免费的忙不过来时用 Claude Haiku」这条课堂翻译通道：默认关、关着一次不发、请求长什么样、记账和花费上限、
-   拒答 / 限流 / 断网 / 取消各怎么办、只在课堂翻译里用、陪跑，还有设置和花费页上的字。 */
+   验证「免费的忙不过来时用 Claude Haiku」这条课堂翻译通道：关着一次不发、请求长什么样、记账和每月上限、
+   拒答 / 限流 / 断网 / 取消各怎么办、只在课堂翻译里用、陪跑，还有设置和花费页上的字；
+   没额度时这一句马上轮到 DeepSeek，没有别家顶时句子留着、提醒只弹一次；翻译方式「只用 Claude Haiku」；Haiku 写草稿的间隔和歇一分钟。 */
 'use strict';
 const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
 const read = f => fs.readFileSync(__dirname + '/../' + f, 'utf8');
@@ -29,19 +30,19 @@ function load(settings, reply, flags) {
   const S = { translateProvider: 'pool', poolOff: {}, ...settings };
   const box = vm.createContext({ console, Date: c.Date, setTimeout: c.setTimeout, clearTimeout: c.clearTimeout, setInterval: () => 0, clearInterval() {}, AbortController, DOMException, TextEncoder, TextDecoder, URL, Blob, Response,
     window: { addEventListener() {}, removeEventListener() {} }, ...(flags ? { LIVE_FLAGS: flags } : {}),
-    localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) }, Settings: { load: () => S }, toast: m => toasts.push(m),
+    localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) }, Settings: { load: () => S }, toast: m => toasts.push(m),
     fetch: async (url, o) => { const x = { url, headers: o.headers, body: JSON.parse(o.body), signal: o.signal, who: /anthropic/.test(url) ? 'haiku' : /deepseek/.test(url) ? 'deepseek' : /groq/.test(url) ? 'groq' : 'gemini' }; sent.push(x); return reply(x.who, o, sent.filter(y => y.who === x.who).length, x); } });
   for (const f of ['ai', 'prompts', 'claude', 'live']) vm.runInContext(SRC[f], box);
   // 发一次翻译，把钟拨到它有结果为止
   const go = async job => { let out = null; job.then(r => { out = { r }; }, e => { out = { e }; }); await settle(); for (let i = 0; !out && i < 600; i++) await c.advance(50); if (!out) throw new Error('一直没有结果'); if (out.e) throw out.e; return out.r; };
   const costs = () => Object.values(box.AI.Costs.all())[0] || {};
-  return { ...c, go, tr: o => go(box.AI.translateBatch(ask(o))), AI: box.AI, Claude: box.Claude, S, sent, store, toasts, costs, who: () => sent.map(x => x.who).join(' '), row: () => box.AI.poolStatus().find(p => p.id === 'claude') };
+  return { ...c, go, box, tr: o => go(box.AI.translateBatch(ask(o))), AI: box.AI, Claude: box.Claude, S, sent, store, toasts, costs, who: () => sent.map(x => x.who).join(' '), row: () => box.AI.poolStatus().find(p => p.id === 'claude') };
 }
 const stream = chunks => { const enc = new TextEncoder(), q = chunks.map(t => enc.encode(t)); return { ok: true, status: 200, headers: { get: () => null }, body: { getReader: () => ({ read: async () => (q.length ? { value: q.shift(), done: false } : { done: true }), cancel: async () => {}, releaseLock() {} }) } }; };
 const sse = evs => evs.map(e => 'data: ' + JSON.stringify(e) + '\n\n');
 const haiku = (text, stop = 'end_turn') => stream(sse([{ type: 'message_start', message: { usage: { input_tokens: 1200, output_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }, { type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: 40 } }]));
 const other = (text, who = 'groq') => stream(sse([who === 'gemini' ? { candidates: [{ content: { parts: [{ text }] } }] } : { choices: [{ delta: { content: text } }] }]));
-const no = (status, type = 'x', message = 'busy', h = {}) => ({ ok: false, status, headers: { get: k => h[k] ?? null }, text: async () => JSON.stringify({ type: 'error', error: { type, message } }) });
+const no = (status, type = 'x', message = 'busy', h = {}, details) => ({ ok: false, status, headers: { get: k => h[k] ?? null }, text: async () => JSON.stringify({ type: 'error', error: { type, message, details } }) });
 const hang = (_, o) => new Promise((__, rej) => o.signal.addEventListener('abort', () => rej(new DOMException('a', 'AbortError'))));
 const ask = o => ({ classroom: true, items: [{ id: 's0', en: 'Assets equal liabilities plus equity.' }], context: [{ en: 'Hello.', zh: '你好。' }], glossary: { equity: '权益' }, courseName: '会计', ...o });
 const ON = { claudeKey: 'sk-ant-test', classClaude: true, blockClassDeepSeek: true, deepseekKey: 'd' };
@@ -79,7 +80,7 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
   // 4. 花到上限：当它不存在
   {
     const p = load({ ...ON, claudeBudget: .0001 }, () => haiku(GOOD)); p.store.set('tingkeben.costs', JSON.stringify({ '2026-12': { claude: { usd: 1 } } }));
-    const e = await fails(p.tr()); assert.match(e.message, /上限/); assert.equal(e.status, 403); assert.equal(p.sent.length, 0); assert.equal(p.AI.translateBlocker({ classroom: true, blockDeepSeek: true }), 'cap'); assert.ok(p.row().capped);
+    const e = await fails(p.tr()); assert.match(e.message, /这个月的额度用完了（1 月 1 日恢复）.*关掉「课堂翻译不用 DeepSeek」.*填一个免费翻译服务的 key/); assert.ok(!/填一个 DeepSeek/.test(e.message), '填过了的不再叫人填'); assert.equal(e.status, 403); assert.equal(p.sent.length, 0); assert.equal(p.AI.translateBlocker({ classroom: true, blockDeepSeek: true }), 'cap'); assert.ok(p.row().capped);
     p.S.groqKey = 'g'; const e2 = await fails(p.tr()); assert.ok(e2 && p.who().startsWith('groq'), '别家照常用');
     const q = load({ ...ON, claudeBudget: .0001, blockClassDeepSeek: false }, () => other(GOOD)); q.store.set('tingkeben.costs', JSON.stringify({ '2026-12': { claude: { usd: 1 } } })); await q.tr(); assert.equal(q.who(), 'deepseek', '到上限后照旧按设置用 DeepSeek');
     // 离上限太近、前面的还没写完时 claude.js 自己会拦：同样当它不存在，不歇它，也不说成断网
@@ -120,7 +121,7 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
   }
   // 出错时给的办法要对得上：课堂翻译的 Haiku 归它自己的开关管，换「文字 AI」、换模型都没用
   {
-    for (const [status, type, msg] of [[400, 'invalid_request_error', 'x'], [400, 'x', 'credit balance is too low'], [403, 'permission_error', 'x'], [403, 'x', 'region'], [404, 'not_found_error', 'model: claude-haiku-5-5'], [500, 'api_error', 'x'], [529, 'overloaded_error', 'x']]) {
+    for (const [status, type, msg] of [[400, 'invalid_request_error', 'x'], [403, 'permission_error', 'x'], [403, 'x', 'region'], [404, 'not_found_error', 'model: claude-haiku-5-5'], [500, 'api_error', 'x'], [529, 'overloaded_error', 'x']]) {
       const p = load(ON, () => no(status, type, msg)), e = await fails(p.tr()); assert.ok(!/文字 AI 用哪家|换一个模型/.test(e.message), status + '：' + e.message); assert.match(e.message, /课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉/); const last = p.Claude.lastError().message; assert.ok(!/文字 AI 用哪家|换一个模型/.test(last) && /关掉/.test(last), '设置里「最近一次出错」也一样：' + last);
       const q = load(ON, () => no(status, type, msg)); q.Claude.cfg.backoff = [10, 10]; const t = await fails(q.go(q.Claude.send({ model: 'claude-haiku-5-5', max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'x' }] }, { purpose: 'chat' }))); assert.ok(!/课堂翻译/.test(t.message), '别的用途说法不变');
     }
@@ -128,16 +129,111 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
   }
   console.log('OK 只剩 Haiku 时出错只歇 3 秒、key 不对不放宽；陪跑先找别家免费的，再找 Haiku，它自己慢就再发一份；输了马上停；报错时说的是它自己的开关');
 
-  // 8. 默认关、不跟着搬到别的设备、别的标签页改了要跟上；花费页和提示里的字
+  // 9. Claude 没额度：这一句马上轮到 DeepSeek，不等、不算连不上、不罚它歇着，也只说一次
+  const LOW = () => no(400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API.'), DS = { blockClassDeepSeek: false };
+  for (const hedge of [false, true]) for (const [why, r] of [['余额不够', LOW], ['402', () => no(402, 'billing_error', 'x')], ['每月限额', () => no(400, 'invalid_request_error', 'You have reached your specified API usage limits.')]]) {
+    const p = load({ ...ON, ...DS, groqKey: 'g' }, w => (w === 'haiku' ? r() : w === 'deepseek' ? other(GOOD) : no(429, 'x', 'limited'))), t0 = p.now(), x = await p.tr({ hedge });
+    assert.match(x.provider, /DeepSeek/, why); assert.equal(p.who(), 'groq groq haiku deepseek', why); assert.ok(p.now() - t0 < 500, '不等'); assert.deepEqual([p.row().cooling, p.row().out, p.row().capped, p.AI.classClaude()], [false, true, false, 'out'], why); assert.equal(p.toasts.length, 1);
+    await p.tr({ hedge }); assert.ok(p.who().endsWith('deepseek') && p.sent.filter(y => y.who === 'haiku').length === 1, '接下来的句子不再撞它'); assert.equal(p.toasts.length, 1);
+    await p.advance(6 * 3600e3); assert.deepEqual([p.AI.classClaude(), p.row().out, p.row().cooling], ['ok', false, false], '6 小时后能再试，没被罚歇着');
+  }
+  {
+    // 只剩它、又没 DeepSeek：说清楚几号恢复、填什么；不说成断网、限流。免费的还在歇时照旧等
+    let p = load(ON, LOW), e = await fails(p.tr()); assert.equal(e.status, 403); assert.match(e.message, /说额度用完了（每月送的额度预计 1 月 1 日到）.*关掉「课堂翻译不用 DeepSeek」.*免费翻译服务/); assert.ok(!/填一个 DeepSeek/.test(e.message)); assert.ok(!e.offline && !e.timeout && e.gone);
+    for (const [s, re] of [[{ deepseekKey: '' }, /去设置填一个 DeepSeek key、关掉「课堂翻译不用 DeepSeek」，或者填一个免费/], [{ deepseekKey: '', ...DS }, /去设置填一个 DeepSeek key，或者填一个免费/], [{ ...DS, poolOff: { deepseek: true } }, /去设置把模型池里的 DeepSeek 打开，或者填一个免费/]]) { const q = load({ ...ON, ...s }, LOW); assert.match((await fails(q.tr())).message, re); }
+    assert.equal(p.AI.translateBlocker({ classroom: true }), 'out'); assert.equal(p.AI.translateBlocker({}), '', '划词翻译不归这个开关管，还有 DeepSeek');
+    p = load({ ...ON, groqKey: 'g' }, w => (w === 'haiku' ? LOW() : no(429, 'x', 'limited'))); e = await fails(p.tr()); assert.equal(e.status, 429); assert.ok(!e.offline);
+  }
+  console.log('OK Claude 没额度：同一句马上轮到 DeepSeek，只撞一次、只说一次，不罚歇着；没有别家时说清楚几号恢复、填什么');
+
+  // 10. 翻译方式「只用 Claude Haiku」：先 Haiku，不行就 DeepSeek，不碰免费的
+  const ONLY = { ...ON, ...DS, translateProvider: 'claude', groqKey: 'g', geminiKey: 'm' };
+  {
+    let p = load(ONLY, () => haiku(GOOD)); assert.equal(p.AI.translateProvider(), 'claude'); assert.equal(p.AI.roomy(), true, '一句一翻'); await p.tr({ hedge: true }); await p.tr({ classroom: undefined }); assert.equal(p.who(), 'haiku haiku', '划词翻译也用它'); assert.equal(p.AI.translateBlocker({}), '');
+    p = load({ ...ONLY, classClaude: false }, () => haiku(GOOD)); await p.tr(); assert.equal(p.who(), 'haiku', '「免费的忙不过来时」那个开关不管这一项'); assert.equal(p.row().off, false);
+    p = load(ONLY, (w, o, n) => (n === 1 ? hang(w, o) : haiku(GOOD))); await p.tr({ hedge: true }); assert.equal(p.who(), 'haiku haiku', '慢了自己再发一份');
+    // 模型池里给 DeepSeek 的开关不影响它当备用
+    for (const s of [{}, { poolFallback: 'pause', poolOff: { deepseek: true } }]) for (const hedge of [false, true]) {
+      p = load({ ...ONLY, ...s }, w => (w === 'haiku' ? LOW() : other(GOOD))); const x = await p.tr({ hedge }); assert.equal(p.who(), 'haiku deepseek'); assert.match(x.provider, /DeepSeek/); assert.equal(p.AI.translateProvider(), 'deepseek', '没额度以后整个按「只用 DeepSeek」走'); assert.equal(p.AI.roomy(), false); await p.tr({ hedge }); assert.equal(p.who(), 'haiku deepseek deepseek');
+      p = load({ ...ONLY, ...s }, w => (w === 'haiku' ? no(529, 'overloaded_error') : other(GOOD))); await p.tr({ hedge }); assert.equal(p.who(), 'haiku deepseek', '忙：这一句给 DeepSeek'); assert.ok(p.row().cooling && p.AI.roomy() === false); await p.tr({ hedge }); assert.equal(p.who(), 'haiku deepseek deepseek'); await p.advance(21e3); assert.equal(p.AI.roomy(), true); p.toasts.length && assert.fail('忙不提示');
+    }
+    // 到自己设的上限：一样
+    p = load({ ...ONLY, claudeBudget: 1 }, w => other(GOOD)); p.store.set('tingkeben.claudeDays', JSON.stringify({ '2026-12-02': 1 })); await p.tr({ hedge: true }); assert.equal(p.who(), 'deepseek'); assert.ok(p.row().capped);
+    // 没填 Claude key：和「只用 DeepSeek」一字不差
+    const sent = []; for (const s of [{ translateProvider: 'deepseek' }, { translateProvider: 'claude', classClaude: true }]) { p = load({ ...ONLY, claudeKey: '', ...s }, () => other(GOOD)); await p.tr({ hedge: true }); sent.push(JSON.stringify(p.sent.map(x => [x.url, x.headers, x.body]))); assert.deepEqual([p.AI.translateProvider(), p.AI.roomy(), p.AI.translateBlocker({ classroom: true })], ['deepseek', false, '']); } assert.equal(sent[0], sent[1]);
+    // 两家都不行：说得出差什么
+    for (const [s, r, st, re, code] of [
+      [{ claudeKey: '', deepseekKey: '' }, LOW, 401, /还没填 Claude 的 API key，也没填 DeepSeek key/, 'none'], [{ claudeKey: '', blockClassDeepSeek: true }, LOW, 403, /还没填 Claude 的 API key，DeepSeek 又被「课堂翻译不用 DeepSeek」挡住了/, 'guard'],
+      [{ deepseekKey: '' }, LOW, 403, /额度用完了（每月送的额度预计 1 月 1 日到），也没填 DeepSeek key。.*填一个 DeepSeek key，或者把翻译方式改成模型池/, 'out'], [{ blockClassDeepSeek: true }, LOW, 403, /额度用完了（每月送的额度预计 1 月 1 日到），DeepSeek 又被.*关掉「课堂翻译不用 DeepSeek」(（重新开始录音后生效）)?，或者把翻译方式改成模型池/, 'out'],
+      [{ deepseekKey: '', blockClassDeepSeek: true }, LOW, 403, /也没填 DeepSeek key，「课堂翻译不用 DeepSeek」还开着。去设置填一个 DeepSeek key、关掉「课堂翻译不用 DeepSeek」/, 'out'],
+    ]) for (const hedge of [false, true]) { p = load({ ...ONLY, ...s }, r); const e = await fails(p.tr({ hedge })); assert.match(e.message, re, '撞上的那一句也说得对'); await fails(p.tr({ hedge })); assert.match((await fails(p.tr({ hedge }))).message, re); assert.equal((await fails(p.tr({ hedge }))).status, st); assert.ok(e.status === st, '第一句就说清楚：' + e.message); assert.equal(p.AI.translateBlocker({ classroom: true }), code); assert.ok(!/groq|gemini|deepseek/.test(p.who()) && p.sent.length <= 1); }
+    p = load(ONLY, () => other(GOOD), { classClaude: 0 }); await p.tr(); assert.equal(p.who(), 'deepseek', '开关表里关掉：只剩 DeepSeek');
+  }
+  console.log('OK 「只用 Claude Haiku」：一句一翻、慢了自己再发一份、忙和没额度都由 DeepSeek 接上；没填 Claude key 时和「只用 DeepSeek」一字不差');
+
+  // 10b. 真的 live.js：课上到一半没额度、又没人顶。句子留着不判失败，提醒只弹一次；填了 key（或者额度回来了）接着翻，横幅收起来
+  for (const [s, fix, tip] of [[{ ...ONLY, deepseekKey: '' }, { deepseekKey: 'd' }, /填一个 DeepSeek key，或者/], [{ ...ONLY, blockClassDeepSeek: true }, { translateProvider: 'pool' }, /关掉「课堂翻译不用 DeepSeek」（重新开始录音后生效），或者把翻译方式改成模型池/], [ON, { groqKey: 'g' }, /或者填一个免费翻译服务的 key/]]) {
+    const many = Array.from({ length: 8 }, (_, i) => `<s${i}> 资产等于负债。`).join('\n') + '\n###\n{"items":[],"terms":[]}';
+    let n = 0; const p = load(s, w => (w === 'haiku' ? (++n <= 2 ? haiku(many) : LOW()) : other(many))), Live = vm.runInContext('LiveSession', p.box), said = [], st = [];
+    const L = Object.create(Live.prototype); Object.assign(L, { segments: [], tq: [], glossary: {}, vocab: [], pace: 'fast', mode: 'VERBATIM', emit() {}, scheduleSave() {}, speakFinal() {}, blockDeepSeek: s.blockClassDeepSeek, onError: (m, kind) => said.push([m, kind]), onStatus: x => st.push([x, !!L.goneSaid]) });
+    const speak = async k => { for (let i = 0; i < k; i++) { const g = { id: 'g' + L.segments.length, t: 0, en: 'Assets equal liabilities.', status: 'pending', queuedAt: p.now() }; L.segments.push(g); L.tq.push(g); L.pump(); await p.advance(3000); } };
+    await speak(12); const sent = p.sent.length;
+    assert.equal(said.length, 1, '提醒只弹一次：' + said.length); assert.equal(said[0][1], 'tr'); assert.match(said[0][0], /额度用完了.*去设置/); assert.match(said[0][0], tip);
+    assert.equal(L.segments.filter(g => g.status === 'done').length, 2); assert.equal(L.segments.filter(g => g.status === 'failed').length, 0, '没翻的留在队列里'); assert.equal(n, 3, '只撞一次');
+    Object.assign(p.S, fix); st.length = 0; await p.advance(30e3);
+    assert.ok(L.segments.every(g => g.status === 'done') && p.sent.length > sent, '填好以后前面落下的也翻出来'); assert.deepEqual(st[0], ['live', false], '报一次状态，让界面收起横幅'); assert.equal(said.length, 1);
+    // 一直没弄好就下课：剩下的算没翻成，课后能补
+    const q = load(s, LOW), L2 = Object.create(vm.runInContext('LiveSession', q.box).prototype); Object.assign(L2, { segments: [], tq: [], glossary: {}, vocab: [], pace: 'fast', emit() {}, scheduleSave() {}, onError() {} });
+    for (let i = 0; i < 3; i++) { const g = { id: 'x' + i, t: 0, en: 'A b c.', status: 'pending', queuedAt: 0 }; L2.segments.push(g); L2.tq.push(g); } L2.pump(); await q.advance(6000); L2.stopped = true; await q.advance(6000); assert.ok(L2.segments.every(g => g.status === 'failed') && !L2.tq.length);
+  }
+  console.log('OK 课上没额度又没人顶：只提醒一次、只撞一次，句子留着；弄好了接着翻，下课了留给课后补翻');
+
+  // 11. 草稿用 Haiku
+  {
+    const D = { ...ON, ...DS, draftMode: 'claude' }, say = (p, o) => p.go(p.AI.translateDraft({ classroom: true, text: 'The midterm is on', context: [{ zh: '上一句' }], glossary: { midterm: '期中考试' }, courseName: '会计', ...o }));
+    let p = load(D, () => haiku('期中考试在')), seen = []; assert.equal(await say(p, { onPartial: z => seen.push(z) }), '期中考试在'); assert.deepEqual(seen, ['期中考试在']);
+    const b = p.sent[0].body; assert.deepEqual([b.model, b.max_tokens, b.stream, b.thinking, b.output_config], ['claude-haiku-5-5', 200, true, { type: 'disabled' }, { effort: 'low' }]); assert.ok(!('temperature' in b)); assert.equal(p.costs().cl_draft.calls, 1, '单独记一项');
+    // 没填 key、没额度：照 DeepSeek 那一档走，提示词两家一样
+    const q = load({ ...D, claudeKey: '' }, () => other('期中')), z = load({ ...D, draftMode: 'deepseek' }, () => other('期中')); await say(q); await say(z); assert.deepEqual(q.sent.map(x => [x.url, x.body]), z.sent.map(x => [x.url, x.body])); assert.equal(q.sent[0].body.messages[0].content, b.messages[0].content);
+    assert.equal(await say(load({ ...D, claudeKey: '', blockClassDeepSeek: true }, () => other('x'))), '', '受「课堂翻译不用 DeepSeek」管'); assert.equal(await say(load({ ...D, blockClassDeepSeek: true }, () => haiku('期中'))), '期中', 'Haiku 不受它管');
+    p = load(D, w => (w === 'haiku' ? LOW() : other('期中'))); await fails(say(p)); assert.equal(p.AI.draftBy(), 'deepseek'); assert.equal(await say(p), '期中'); assert.equal(p.who(), 'haiku deepseek');
+    // 没额度也可能报 429：那不算忙，点了「再试」马上又用 Haiku，不用再等 60 秒
+    p = load(D, () => no(429, 'rate_limit_error', 'x', {}, { error_code: 'enforced_spend_limit_reached' })); await fails(say(p)); assert.equal(p.AI.draftBy(), 'deepseek'); p.Claude.retryNow(); assert.equal(p.AI.draftBy(), 'claude');
+    // 限流、忙：草稿停 60 秒，不重试；正式翻译照常找 Haiku
+    for (const st of [429, 529]) {
+      p = load({ ...D, translateProvider: 'claude' }, (w, o, n) => (n === 1 ? no(st, 'x', 'busy', { 'retry-after': '5' }) : haiku(GOOD))); await fails(say(p)); assert.equal(p.sent.length, 1, st + ' 不重试'); assert.equal(p.AI.draftBy(), 'rest'); assert.equal(await say(p), ''); assert.equal(p.sent.length, 1, '歇着时不发');
+      assert.ok(!p.row().cooling && p.Claude.lastError() === null, '不连累正式翻译，也不算「最近一次出错」'); assert.match((await p.tr({ hedge: true })).provider, /Haiku/); await p.advance(59e3); assert.equal(p.AI.draftBy(), 'rest'); await p.advance(1100); assert.equal(p.AI.draftBy(), 'claude');
+    }
+    // 5 秒没写完就不等了
+    p = load(D, hang); const t0 = p.now(), e = await fails(say(p)); assert.equal(e.name, 'AbortError'); assert.ok(p.now() - t0 <= 5100);
+
+    // 真的 live.js：一直在说话，两次草稿之间隔多久；出错不影响录音那边
+    const run = async (settings, reply, ms = 9000) => {
+      const p = load(settings, reply), Live = vm.runInContext('LiveSession', p.box), at = [], f = p.box.fetch; p.box.fetch = (...a) => { at.push(p.now()); return f(...a); };
+      const L = Object.create(Live.prototype); Object.assign(L, { segments: [], glossary: {}, draftEn: 'one two three', draftZh: '', recent: () => [], onInterim() {} });
+      for (let i = 0; i < ms / 300; i++) { L.draftEn += ' word' + i; L.kickDraft(); await p.advance(300); }
+      return { p, L, at, gaps: at.slice(1).map((t, i) => t - at[i]) };
+    };
+    let r = await run(D, () => haiku('中文')); assert.ok(r.at.length >= 5 && Math.min(...r.gaps) >= 1500, 'Haiku 至少隔 1.5 秒：' + r.gaps); assert.equal(r.L.draftZh, '中文');
+    r = await run({ ...D, claudeKey: '' }, () => other('中文')); const old = await run({ ...D, draftMode: 'deepseek' }, () => other('中文')); assert.ok(Math.min(...r.gaps) >= 900 && Math.min(...r.gaps) < 1500); assert.deepEqual(r.gaps, old.gaps, '没填 Claude key：节奏和选 DeepSeek 时一样');
+    r = await run(D, () => no(529, 'overloaded_error')); assert.equal(r.at.length, 1, '忙：一分钟内不再发'); assert.equal(r.L.draftOn(), false); assert.ok(!r.L.draftBusy, '出错以后能接着来'); await r.p.advance(60e3); assert.equal(r.L.draftOn(), true);
+    r = await run(D, w => (w === 'haiku' ? LOW() : other('中文'))); assert.ok(r.p.who().startsWith('haiku deepseek deepseek'), '没额度：下一次草稿就换 DeepSeek'); assert.ok(!r.p.who().slice(5).includes('haiku'));
+    r = await run({ ...D, claudeKey: '', blockClassDeepSeek: true }, () => other('x')); assert.equal(r.at.length, 0);
+  }
+  console.log('OK 草稿：请求和记账、两次之间至少 1.5 秒、忙了停 60 秒不重试不连累正式翻译、没额度换 DeepSeek；没填 Claude key 时和选 DeepSeek 一样');
+
+  // 8. 默认开（没填 Claude key 等于没有）、不跟着搬到别的设备、别的标签页改了要跟上；花费页和提示里的字
   {
     const db = read('db.js'), sync = read('sync.js'), app = read('app.js');
-    assert.match(db, /classClaude: false,/); assert.match(db, /'claudeBudgetOff', 'classClaude'\]/); assert.ok(!sync.includes('classClaude'), 'sync.js 的两份名单里都不能有它');
+    assert.match(db, /classClaude: true,/); assert.match(db, /'claudeBudgetOff', 'claudeResetDay', 'classClaude'\]\) if \(all/); assert.ok(!sync.includes('classClaude'), 'sync.js 的两份名单里都不能有它');
     const piece = (a, b) => { const i = app.indexOf(a), j = app.indexOf(b, i); assert.ok(i >= 0 && j > i, a); return app.slice(i, j); };
     const p = load({ ...ON }, () => haiku(GOOD)); await p.tr();
     const html = vm.runInNewContext(piece('const PURPOSE', '\nfunction renderCosts') + `;claudeCosts(row)`, { Settings: { load: () => p.S }, Claude: p.Claude, AI: p.AI, row: p.costs() }); assert.match(html, /课堂翻译（Haiku）/); assert.match(html, /1 次/);
-    const hint = s => { const q = load({ ...ON, ...s }, () => 0); return vm.runInNewContext(piece('function classTranslationHint', '\n// split：') + ';classTranslationHint(S)', { AI: q.AI, S: q.S }); };
+    const hint = (s, days) => { const q = load({ ...ON, ...s }, () => 0); if (days) q.store.set('tingkeben.claudeDays', JSON.stringify(days)); return vm.runInNewContext(piece('function classTranslationHint', '\n// split：') + ';classTranslationHint(S)', { AI: q.AI, S: q.S, claudeEmpty: x => q.Claude.spent(x) }); };
     assert.match(hint({}), /已阻止.*Claude Haiku（付费/); assert.match(hint({ blockClassDeepSeek: false }), /Claude Haiku（付费.*DeepSeek.*按用量计费/); assert.match(hint({ claudeKey: '' }), /还没填 Claude key/); assert.ok(!/Haiku/.test(hint({ classClaude: false }))); assert.ok(!/Haiku/.test(hint({ classClaude: false, blockClassDeepSeek: false })));
     assert.ok(!/Haiku/.test(hint({ translateProvider: 'deepseek', blockClassDeepSeek: false })), '只用 DeepSeek 时不提 Haiku');
+    // 没额度：照样能录，别叫人改成仅听写；缺 key 才是要先改设置
+    assert.match(hint({ translateProvider: 'claude' }, { '2026-12-02': 100 }), /额度用完了（1 月 1 日恢复），DeepSeek 又被阻止了，现在翻不了。照样能录音.*课后可以补翻/); assert.match(hint({ translateProvider: 'claude', claudeKey: '' }), /现在翻不了。请先改用模型池或仅听写/);
   }
-  console.log('OK 默认关、只在本机；花费页有「课堂翻译」一项；开录页的提示写明会用付费的 Haiku');
+  console.log('OK 默认开、只在本机；花费页有「课堂翻译」一项；开录页的提示写明会用付费的 Haiku');
 })().catch(e => { console.error(e); process.exitCode = 1; });

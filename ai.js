@@ -32,7 +32,7 @@ const AI = (() => {
   /* ---------- 用量记账（按月，存在本机） ---------- */
   const COST_KEY = 'tingkeben.costs';
   const Costs = {
-    month: () => new Date().toISOString().slice(0, 7),
+    month: () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); },   // 本机日期，和 Claude 按天记的账同一个月；按 UTC 算的话，国内每月 1 号早上八点前花的会算进上个月
     all() { try { return JSON.parse(localStorage.getItem(COST_KEY) || '{}'); } catch (e) { return {}; } },
     add(kind, patch) {
       const all = this.all(), m = this.month();
@@ -59,21 +59,30 @@ const AI = (() => {
 
   /* ---------- 文字 AI 现在用哪家 ----------
      笔记、问 AI、重点和测验、速览、课上没跟上、课件翻译这些「写字」的功能，能不能用、用哪家，都问这一个函数，别再各自去看 deepseekKey。
-     设置里选了 Claude、而且填了 Claude key，才算用 Claude；其他情况一律是 DeepSeek，和以前一样。
+     设置里选了 Claude（默认）、而且填了 Claude key，才算用 Claude；其他情况一律是 DeepSeek，和以前一样。
+     Claude 这个月的额度用完了，就由 DeepSeek 顶着，到了新的一期自动换回来（见 claude.js 的 state）。
      课堂翻译、实时转写、手写识别不归这里管（看 translateBlocker 和 geminiKey）。
      返回 { id: 'claude' | 'deepseek', label: 给人看的名字, ready: 有没有 key 可用, need: 不能用时该怎么办（能用时是空的），
-            lack: 不能用时缺的是哪家的 key（给「还没填：…」这种短状态用；key 有了只是没切换时是空的） } */
+            lack: 不能用时缺的是哪家的 key（给「还没填：…」这种短状态用；key 有了只是没切换时是空的）,
+            spare: 现在是不是 DeepSeek 在顶替 Claude：'' 不是 | 'cap' Claude 花到每月上限了 | 'out' Claude 说没额度了 } */
   function textAI(s = Settings.load()) {
     const filled = k => !!String(s[k] || '').trim();
-    if (s.textProvider === 'claude' && filled('claudeKey')) return { id: 'claude', label: 'Claude', ready: true, need: '', lack: '' };
     const ready = filled('deepseekKey');
-    return { id: 'deepseek', label: 'DeepSeek', ready, lack: ready || filled('claudeKey') ? '' : s.textProvider === 'claude' ? 'Claude' : 'DeepSeek', need: ready ? '' : filled('claudeKey') ? '先去设置里把「文字 AI 用哪家」换成 Claude（key 已经填好了），或者填 DeepSeek key' : s.textProvider === 'claude' ? '先去设置里填 Claude key（填 DeepSeek key 也行）' : '先去设置里填 DeepSeek key' };
+    if (s.textProvider === 'claude' && filled('claudeKey')) {
+      const st = claudeState(s);
+      if (st === 'ok') return { id: 'claude', label: 'Claude', ready: true, need: '', lack: '', spare: '' };
+      if (!ready) return { id: 'claude', label: 'Claude', ready: false, need: `${Claude.spent(s)}，去设置里填一个 DeepSeek key 就能自动接上`, lack: 'DeepSeek', spare: '' };
+      return { id: 'deepseek', label: 'DeepSeek', ready: true, need: '', lack: '', spare: st };
+    }
+    return { id: 'deepseek', label: 'DeepSeek', ready, spare: '', lack: ready || filled('claudeKey') ? '' : s.textProvider === 'claude' ? 'Claude' : 'DeepSeek', need: ready ? '' : filled('claudeKey') ? '先去设置里把「文字 AI 用哪家」换成 Claude（key 已经填好了），或者填 DeepSeek key' : s.textProvider === 'claude' ? '先去设置里填 Claude key（填 DeepSeek key 也行）' : '先去设置里填 DeepSeek key' };
   }
 
+  const claudeState = s => (typeof Claude === 'undefined' ? 'ok' : Claude.state(s));
+
   // 长文现在由谁来写：「用 X 生成」「正在连接 X」和笔记记录里的 model 都看这里。name 是给人看的模型名
-  const writer = () => {
-    const { id, label } = textAI(), model = id === 'claude' ? Claude.modelOf('main') : notesProvider().model;
-    return { id, label, model, name: id === 'claude' ? Claude.nameOf(model) : model };
+  const writer = (id = textAI().id) => {
+    const model = id === 'claude' ? Claude.modelOf('main') : notesProvider().model;
+    return { id, label: id === 'claude' ? 'Claude' : 'DeepSeek', model, name: id === 'claude' ? Claude.nameOf(model) : model };
   };
 
   /* ---------- 分流 ----------
@@ -81,12 +90,28 @@ const AI = (() => {
      id      这件事在 prompts-claude.js 里的编号
      params  给 Claude 的材料，已经分好类。写成函数的话，只有真的用 Claude 时才会去拼
      ds      给 DeepSeek 的整份参数，原样交给 deepseekStream（选 DeepSeek 时和 2.9.0 一字不差）。
-             回调、signal、purpose 两家共用这里面的；提示词、json、maxTokens、thinking 是 DeepSeek 自己的，Claude 那边写在提示词文件里 */
+             回调、signal、purpose 两家共用这里面的；提示词、json、maxTokens、thinking 是 DeepSeek 自己的，Claude 那边写在提示词文件里
+     Claude 一个字还没写就说没额度了：这一次马上改由 DeepSeek 写，不用再点一遍。写到一半的不换（写好的字会突然没了）；别的出错照旧报出来，不换。
+     ds.onSwitch(现在写的是谁，同 writer())：DeepSeek 顶替 Claude 时，发请求之前叫一次，署名、进度文字、ds 里的字段都可以在里面改。
+     一开头就在顶替的也会叫：调用方先看了用哪家、过一会儿才发，这中间可能刚好换了 */
   async function write(id, params, ds) {
-    if (textAI().id !== 'claude') return AI.deepseekStream(ds);
+    const swap = () => {
+      if (ds.signal && ds.signal.aborted) throw Object.assign(new Error('已取消'), { name: 'AbortError' });
+      try { if (ds.onSwitch) ds.onSwitch(writer('deepseek')); } catch (e) {}   // 页面那边画界面出错，不能连累这次写作
+    };
+    const now = textAI();
+    if (now.id !== 'claude') { if (now.spare) swap(); return AI.deepseekStream(ds); }
     const { onText, onThinking, onAlive, onFinish, signal, purpose } = ds;
-    return Claude.run(id, typeof params === 'function' ? params() : params, { onText, onThinking, onAlive, onFinish, signal, purpose });
+    try { return await Claude.run(id, typeof params === 'function' ? params() : params, { onText, onThinking, onAlive, onFinish, signal, purpose }); }
+    catch (e) {
+      if (!(e.capped || e.out) || String(e.partial || '').trim() || !String(Settings.load().deepseekKey || '').trim()) throw e;
+      swap();
+    }
+    return AI.deepseekStream(ds);
   }
+
+  // 这次是不是因为 Claude 没额度、又没有 DeepSeek 顶着才没写成：是的话再点一次也没用，别叫人再点
+  const spentOut = e => !!(e && (e.out || e.capped)) && !textAI().ready;
 
   // 写到字数上限被掐断时，接在正文后面的那句话（DeepSeek 和 Claude 用同一句）
   const CUT_NOTE = '\n\n> ⚠️ 内容太长，写到这里被截断了（到了单次输出上限）。可以少选几份材料分开生成，或者让 AI「接着写」。';
@@ -213,6 +238,7 @@ const AI = (() => {
     }
     const doc = await Extract.pageImages(blob, name || 'file.pdf');
     const BATCH = 4, parts = [];
+    let swapped = false;   // 中途换成 DeepSeek 读了：它可能不收图片，这时也能整份交给 Gemini
     for (let from = 1; from <= doc.pages; from += BATCH) {
       const to = Math.min(doc.pages, from + BATCH - 1);
       onProgress && onProgress(`${from}–${to} / ${doc.pages} 页`);
@@ -225,13 +251,14 @@ const AI = (() => {
             { type: 'text', text: OCR_PROMPT + `\n这一批是第 ${from}–${to} 页（共 ${doc.pages} 页），页码从 ${from} 开始编。` },
             ...imgs.map(url => ({ type: 'image_url', image_url: { url } })),
           ] }],
-          thinking: false, maxTokens: 8000, purpose: 'ocr',
+          thinking: false, maxTokens: 8000, purpose: 'ocr', onSwitch: () => { swapped = true; },
         });
       } catch (e) {
         // 不收图片（400 / 422）且有 Gemini key：整份交给 Gemini，别直接报「读不了」。
-        // Claude 余额不够、账号没开权限也是 400：那是账号的事，直接告诉用户，别不声不响地换一家
-        if (from === 1 && [400, 404, 415, 422].includes(e.status) && s.geminiKey && !e.account) {
-          if (e.provider === 'claude' && typeof toast === 'function') toast(`Claude 没读成「${name || '这份课件'}」，这份改用 Gemini 识别。`, 6000);
+        // Claude 没额度了、DeepSeek 又没接上的，也整份交给 Gemini，不用再点一遍。账号没开权限这些也是 400：那是账号的事，直接告诉用户，别不声不响地换一家
+        const spent = !!(e.out || e.capped);
+        if (s.geminiKey && (spent || ((from === 1 || swapped) && [400, 404, 415, 422].includes(e.status) && !e.account))) {
+          if (e.provider === 'claude' && typeof toast === 'function') toast(`Claude ${spent ? '没额度了，' : '没读成'}「${name || '这份课件'}」${spent ? '' : '，这份'}改用 Gemini 识别。`, 6000);
           return { text: await geminiOcr(blob, mimeType), pages: null };
         }
         throw e;
@@ -291,8 +318,8 @@ const AI = (() => {
     { id: 'cerebras', label: 'Cerebras', keyField: 'cerebrasKey', modelField: 'cerebrasModel', defModel: '', oldModel: 'llama-3.3-70b', kind: 'openai', base: 'https://api.cerebras.ai/v1', rpm: 30, rpd: 14400, tpm: 60000, signup: 'https://cloud.cerebras.ai', note: '原来默认的型号已经下线，请填你账号里能用的型号；没填就跳过' },
     { id: 'mistral', label: 'Mistral', keyField: 'mistralKey', modelField: 'mistralModel', defModel: 'mistral-small-latest', kind: 'openai', base: 'https://api.mistral.ai/v1', rpm: 50, rpd: 50000, tpm: 500000, signup: 'https://console.mistral.ai/api-keys', note: '免费档要同意数据用于训练' },
     { id: 'gemini4', label: 'Gemini 3.6 Flash', keyField: 'geminiKey', modelField: 'gmPool4', defModel: 'gemini-3.6-flash', kind: 'gemini', rpm: 5, rpd: 20, tpm: 250000, shareKey: 'Gemini', note: '翻得好但每天只有 20 次，放最后' },
-    // 付费，默认关（设置「课堂翻译」里的开关）。免费的都轮不上时才用它，只管课堂翻译。型号写死：Claude「快的」那一档用户可能换成关不掉思考的型号，字幕等不起
-    { id: 'claude', label: 'Claude Haiku 5.5（付费）', keyField: 'claudeKey', modelField: '', defModel: 'claude-haiku-5-5', kind: 'claude', rpm: 600, rpd: 1e9, tpm: 1e9, paid: true, note: '免费的忙不过来时用，算进 Claude 的花费上限' },
+    // 付费，归设置「课堂翻译」里的开关管。免费的都轮不上时才用它，只管课堂翻译；翻译方式选了「只用 Claude Haiku」时它排第一。型号写死：Claude「快的」那一档用户可能换成关不掉思考的型号，字幕等不起
+    { id: 'claude', label: 'Claude Haiku 5.5（付费）', keyField: 'claudeKey', modelField: '', defModel: 'claude-haiku-5-5', kind: 'claude', rpm: 600, rpd: 1e9, tpm: 1e9, paid: true, note: '免费的忙不过来时用，算进 Claude 的每月上限' },
     { id: 'deepseek', label: 'DeepSeek（付费）', keyField: 'deepseekKey', modelField: 'deepseekModel', defModel: 'deepseek-flash', kind: 'openai', base: DEEPSEEK, rpm: 300, rpd: 1e9, tpm: 1e9, paid: true, extra: { thinking: { type: 'disabled' } }, note: '' },
   ];
   const USAGE_KEY = 'tingkeben.usage';
@@ -361,15 +388,16 @@ const AI = (() => {
     (recent[id] = recent[id] || []).push(Date.now());
     if (tokens) (recentTok[id] = recentTok[id] || []).push({ t: Date.now(), n: tokens });
   }
-  /* 课堂翻译能不能用 Claude Haiku：'' 没打开开关 | 'key' 打开了但没填 Claude key | 'cap' Claude 花到上限了（当它不存在） | 'ok' 能用 */
+  /* 课堂翻译能不能用 Claude Haiku：'' 没打开开关 | 'key' 打开了但没填 Claude key | 'cap' Claude 花到每月上限了 | 'out' Claude 说没额度了（这两种都当它不存在） | 'ok' 能用。
+     翻译方式选了「只用 Claude Haiku」的，不看那个开关 */
   function classClaude(s = Settings.load()) {
-    if (!flag('classClaude') || s.classClaude !== true || typeof Claude === 'undefined') return '';
-    if (!String(s.claudeKey || '').trim()) return 'key';
-    const b = Claude.budget(s);
-    return b.on && b.spent >= b.cap ? 'cap' : 'ok';
+    if (!flag('classClaude') || (s.classClaude !== true && s.translateProvider !== 'claude') || typeof Claude === 'undefined') return '';
+    const st = Claude.state(s);
+    return st === 'nokey' ? 'key' : st;
   }
   function enabled(p, s) {
     if (p.kind === 'claude') return classClaude(s) === 'ok';
+    if (p.id === 'deepseek' && s.translateProvider === 'claude') return !!s.deepseekKey?.trim();   // 这时 DeepSeek 是 Haiku 的备用，模型池里的开关不管它
     return !!s[p.keyField]?.trim() && !!modelOf(p, s) && !s.poolOff?.[p.id] && (!p.paid || (s.poolFallback || 'deepseek') === 'deepseek');
   }
   function canUse(p, tokens, s) {
@@ -386,10 +414,10 @@ const AI = (() => {
     return r.length < p.rpm * 0.9;
   }
   function poolStatus() {
-    const s = Settings.load(), u = usage();
+    const s = Settings.load(), u = usage(), cl = classClaude(s);
     return POOL.filter(p => p.kind !== 'claude' || flag('classClaude')).map(p => {
-      const cooling = resting(p, s);
-      return { ...p, model: modelOf(p, s), hasKey: !!s[p.keyField], off: p.kind === 'claude' ? s.classClaude !== true : !!(s.poolOff || {})[p.id], today: tally(u, p)[p.id] || 0, cooling, gone: cooling && !!gone[p.id], capped: p.kind === 'claude' && classClaude(s) === 'cap' };
+      const cooling = resting(p, s), mine = p.kind === 'claude';
+      return { ...p, model: modelOf(p, s), hasKey: !!s[p.keyField], off: mine ? !cl : !!(s.poolOff || {})[p.id], today: tally(u, p)[p.id] || 0, cooling, gone: cooling && !!gone[p.id], capped: mine && cl === 'cap', out: mine && cl === 'out' };
     });
   }
 
@@ -401,8 +429,9 @@ const AI = (() => {
   // 额度宽不宽裕：「均衡」节奏据此决定要不要等第二句（live.js 的 pumpLoop）。
   // 门槛 1000：只有 Gemini 的免费额度（三个型号一天共约 1450 次）时，原来的 500 会让一天三四节课的后半段提早走到付费的 DeepSeek
   function roomy() {
-    const s = Settings.load();
-    return s.translateProvider !== 'deepseek' && freeLeft(s) >= 1000 && POOL.filter(p => !p.paid && canUse(p, 900, s)).length >= 2;
+    const s = Settings.load(), mode = translateMode(s);
+    if (mode === 'claude') return canUse(POOL.find(p => p.kind === 'claude'), 900, s);
+    return mode === 'pool' && freeLeft(s) >= 1000 && POOL.filter(p => !p.paid && canUse(p, 900, s)).length >= 2;
   }
   // 网回来了：因为连不上才歇着的几家马上放出来。真限流（429）的不在这个名单里，照旧歇着
   function netBack() {
@@ -410,33 +439,46 @@ const AI = (() => {
     netCooled.clear(); netDownUntil = 0;
   }
 
-  /* 翻译模式：pool（免费模型池，默认）或 deepseek（只用 DeepSeek） */
-  function translateProvider() { return Settings.load().translateProvider === 'deepseek' ? 'deepseek' : 'pool'; }
+  /* 翻译现在实际按哪种方式走：pool（免费模型池，默认）、deepseek（只用 DeepSeek）、claude（先 Claude Haiku，它不行就 DeepSeek）。
+     设置里选了「只用 Claude Haiku」，但没填 Claude key、或者 Claude 没额度了：整个按「只用 DeepSeek」走，和以前选 DeepSeek 一样 */
+  const translateMode = s => (s.translateProvider === 'claude' ? (classClaude(s) === 'ok' ? 'claude' : 'deepseek') : s.translateProvider === 'deepseek' ? 'deepseek' : 'pool');
+  const translateProvider = () => translateMode(Settings.load());
   function blockClassDeepSeek(opts, settings) {
     return opts.classroom === true && (opts.blockDeepSeek === true || settings.blockClassDeepSeek === true);
   }
-  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上。Claude Haiku 只管课堂翻译，划词翻译这些不找它
-  const candidates = (onlyDs, blocked, classroom) => POOL.filter(p => p.id === 'deepseek' ? !blocked : !onlyDs && (p.kind !== 'claude' || classroom === true));
+  // 这一次翻译可以找哪几家。translateBatch 和下面的 translateBlocker 用同一份名单，两边不会对不上。模型池里的 Claude Haiku 只管课堂翻译，划词翻译这些不找它；选了「只用 Claude Haiku」时都归它
+  const candidates = (mode, blocked, classroom) => POOL.filter(p => p.id === 'deepseek' ? !blocked : p.kind === 'claude' ? mode === 'claude' || (mode === 'pool' && classroom === true) : mode === 'pool');
   /* 按现在的设置，这次翻译有没有一家能用（opts 和 translateBatch 的一样，只看 classroom / blockDeepSeek）。
      界面上先问这里，就不会「先弹确认框说大约 N 分钟，点了开始才报没有可用的翻译模型」。
      能翻 → ''；不能翻 → 原因：
        'ds-guard' 选了「只用 DeepSeek」，但课堂翻译不许用 DeepSeek      'ds-key' 选了「只用 DeepSeek」，没填 key
        'guard'    能用的只有 DeepSeek，但课堂翻译不许用它               'none'   一家能用的都没有（没填 key / 都关掉了）
-       'cap'      能用的只有 Claude Haiku，但 Claude 已经花到上限了 */
+       'cap'      能用的只有 Claude Haiku，但 Claude 已经花到每月上限了        'out'    同上，是 Claude 说没额度了
+     选了「只用 Claude Haiku」的，Haiku 和 DeepSeek 都用不了才算不能翻：DeepSeek 有 key 只是不许用是 'guard'，没 key 是 'none' */
   function translateBlocker(opts = {}) {
     const s = Settings.load();
-    const onlyDs = s.translateProvider === 'deepseek', blocked = blockClassDeepSeek(opts, s);
+    const onlyDs = s.translateProvider === 'deepseek', blocked = blockClassDeepSeek(opts, s), cl = classClaude(s);
     if (onlyDs) return blocked ? 'ds-guard' : s.deepseekKey?.trim() ? '' : 'ds-key';
-    if (candidates(onlyDs, blocked, opts.classroom).some(p => enabled(p, s))) return '';
-    if (s.poolFallback === 'local' && localT) return '';   // Chrome 内置翻译已经就绪
-    if (opts.classroom === true && classClaude(s) === 'cap') return 'cap';
+    if (candidates(translateMode(s), blocked, opts.classroom).some(p => enabled(p, s))) return '';
+    if (s.translateProvider !== 'claude' && s.poolFallback === 'local' && localT) return '';   // Chrome 内置翻译已经就绪
+    if ((opts.classroom === true || s.translateProvider === 'claude') && (cl === 'cap' || cl === 'out')) return cl;
     return blocked && enabled(POOL.find(p => p.id === 'deepseek'), s) ? 'guard' : 'none';
   }
   const canTranslate = opts => !translateBlocker(opts);
+  /* Claude 没额度（或者没填 key）、别家也顶不上：差什么说什么，填了的不再叫人填。报错和界面上的弹窗都用它。
+     正在录音时（只有录音页传 hedge）那个开关是开录时定下的，关掉了也要下一次录音才算数，见 live.js */
+  function noBackup(s = Settings.load(), opts = { classroom: true }) {
+    const ds = !!s.deepseekKey?.trim(), off = blockClassDeepSeek(opts, s), only = s.translateProvider === 'claude';
+    const why = !only ? '别的翻译服务也没有能用的' : ds ? 'DeepSeek 又被「课堂翻译不用 DeepSeek」挡住了' : '也没填 DeepSeek key' + (off ? '，「课堂翻译不用 DeepSeek」还开着' : '');
+    const fix = [ds ? '' : '填一个 DeepSeek key', off ? '关掉「课堂翻译不用 DeepSeek」' + (opts.hedge ? '（重新开始录音后生效）' : '') : ds ? '把模型池里的 DeepSeek 打开' : ''].filter(Boolean).join('、');
+    return { head: Claude.spent(s) || (only ? '翻译选了「只用 Claude Haiku」，但还没填 Claude 的 API key' : 'Claude 现在用不了'), why, fix: fix + (only ? '，或者把翻译方式改成模型池' : '，或者填一个免费翻译服务的 key（Gemini 的免费 key 就行）') };
+  }
+  // gone：等多久都没用，录音页把句子留在队列里、提醒只弹一次，改好设置（或者额度回来了）就接着翻，见 live.js 的 pumpLoop
+  const noBackupError = (s, opts, status) => { const b = noBackup(s, opts); return Object.assign(new AIError(`${b.head}，${b.why}。去设置${b.fix}。`, status), { gone: true }); };
 
   /* 某一家这次没翻成：记账、定它歇多久。run 是这一批的账，as 是发出去时用的「型号 + key」，others() 问此刻还有没有别家能用 */
   function fault(run, p, e, as, others) {
-    if (e.capped) return;            // Claude 到花费上限：当它不存在
+    if (e.capped || e.out) return;   // Claude 没额度了：当它不存在，马上轮到下一家。什么时候再找它归 claude.js 管
     run.lastErr = e;
     if (e.refusal) return;           // 拒答是这几句的事：换下一家，不歇它，也不算连不上
     run.tried++;
@@ -544,11 +586,14 @@ const AI = (() => {
   async function translateBatch(opts) {
     const s = Settings.load();
     if (opts.signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
-    const onlyDs = s.translateProvider === 'deepseek';
+    const mode = translateMode(s), onlyDs = mode === 'deepseek';
     const blocked = blockClassDeepSeek(opts, s);
+    if (onlyDs && s.translateProvider === 'claude' && (blocked || !s.deepseekKey?.trim())) {
+      throw noBackupError(s, opts, blocked || /cap|out/.test(classClaude(s)) ? 403 : 401);
+    }
     if (onlyDs && blocked) throw new AIError('课堂翻译已禁用 DeepSeek，但正式翻译选择了「只用 DeepSeek」。请先在设置中切换到模型池。', 403);
     if (onlyDs && !s.deepseekKey?.trim()) throw new AIError('已选择只用 DeepSeek，请在设置里填写 DeepSeek API key。', 401);
-    const list = candidates(onlyDs, blocked, opts.classroom);
+    const list = candidates(mode, blocked, opts.classroom);
     const run = { lastErr: null, tried: 0, netFails: 0, slowed: [], ids: new Set() };
     // 同一批复用提示词与等待预算，避免每换一家都重新等 20 秒。
     const prompt = translatePrompt(opts) + OUT_FORMAT;
@@ -556,8 +601,8 @@ const AI = (() => {
     // 免费模型等待期间也可能刚开启限制，每次要用 DeepSeek 之前都再检查一次。
     const can = p => !(p.id === 'deepseek' && blockClassDeepSeek(opts, Settings.load())) && canUse(p, tokens, Settings.load());
     if (opts.hedge && !onlyDs && flag('hedge')) {
-      // 等的时候用户改成了「只用 DeepSeek」：没发出去的不再发给别家，这一批按新设置重来
-      const switched = () => Settings.load().translateProvider === 'deepseek';
+      // 等的时候变成了「只用 DeepSeek」（用户改了设置，或者选的 Claude Haiku 没额度了）：没发出去的不再发给别家，这一批按新的来
+      const switched = () => translateProvider() === 'deepseek';
       const r = await race({ opts, list, prompt, tokens, until, run, can: p => !(p.id !== 'deepseek' && switched()) && can(p) });
       if (r) return r;
       if (switched()) return translateBatch(opts);
@@ -582,7 +627,7 @@ const AI = (() => {
     for (const p of slowed) { slow[p.id] = Math.max(0, (slow[p.id] || 1) - 1); cooldown[p.id] = Math.min(cooldown[p.id], Date.now() + 20e3); }
     if (tried && netFails === tried) netDownUntil = Date.now() + 20e3;
     // 免费额度都用完了
-    if (!onlyDs && s.poolFallback === 'local' && localT) {
+    if (mode === 'pool' && s.poolFallback === 'local' && localT) {
       const zh = {};
       for (const i of opts.items) {
         if (opts.signal?.aborted) throw new DOMException('已取消翻译', 'AbortError');
@@ -594,11 +639,11 @@ const AI = (() => {
     const on = list.filter(p => enabled(p, s));
     if (!onlyDs && on.length && on.every(p => gone[p.id] && resting(p, s))) {
       const fixed = on.every(p => p.kind === 'claude');   // Haiku 的型号是固定的，换不了
-      throw Object.assign(new AIError(fixed ? '这个 Claude 账号用不了 Claude Haiku（404），现在一句都翻不了。先到「设置 → 课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉，再填一个免费翻译服务的 key。'
+      throw Object.assign(new AIError(fixed ? '这个 Claude 账号用不了 Claude Haiku（404），现在一句都翻不了。先到「设置 → 课堂翻译」' + (mode === 'claude' ? '把翻译方式改成模型池' : '把「免费的忙不过来时用 Claude Haiku」关掉') + '，再填一个免费翻译服务的 key。'
         : '翻译服务说没有你选的型号（404，可能已经下架），现在一句都翻不了。去「设置 → 课堂翻译」换一个型号，换好马上生效。', 404), { gone: true });
     }
     if (lastErr && lastErr.status !== 429) throw lastErr;
-    if (!list.some(p => enabled(p, s)) && opts.classroom === true && classClaude(s) === 'cap') throw new AIError('Claude 已经花到你设的上限，别的翻译服务也没有能用的，翻译先停在这里。去「设置 → AI 和 API key」调高上限，或者填一个免费翻译服务的 key。', 403);
+    if (!list.some(p => enabled(p, s)) && list.some(p => p.kind === 'claude') && /cap|out/.test(classClaude(s))) throw noBackupError(s, opts, 403);
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
     // 刚才每一家都连不上、现在都在歇：不是额度的事。状态码照旧是 429（各处照旧「等一会儿再试」），多带一个 offline 记号，界面上才不会写成「限流」
     if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true });
@@ -693,7 +738,7 @@ const AI = (() => {
       if (e.name === 'AbortError' && !signal?.aborted) throw Object.assign(new AIError(`${p.label} 翻译超时，请稍后再试`, 0), { timeout: true });
       if (e.provider === 'claude' && !e.status) {
         if (e.net) throw Object.assign(new AIError(`${p.label} 连不上，请稍后再试`, 0), { timeout: true });   // 句子放回队列，和别家断网时一样
-        if (!e.refusal && !e.capped) e.status = 401;   // key 里混进了空格、中文：不是网络的事，照 key 不对来提示
+        if (!e.refusal && !e.capped && !e.out) e.status = 401;   // key 里混进了空格、中文：不是网络的事，照 key 不对来提示
       }
       throw e;
     } finally {
@@ -805,7 +850,10 @@ const AI = (() => {
   const localReady = () => !!localT;
 
   /* 草稿翻译：句子还没说完就先翻已经说出来的部分（灰色字幕）
-     免费模式用 Chrome 内置翻译；DeepSeek 模式更准 */
+     免费模式用 Chrome 内置翻译；Claude Haiku 和 DeepSeek 更准。选了 Claude Haiku 但没填 key、没额度时，按 DeepSeek 那一档走 */
+  let draftRest = 0;   // Haiku 说忙、限流：到这个时间之前不出草稿。只管草稿，正式翻译照常
+  // 选了 Claude Haiku 的草稿这会儿归谁：'claude' | 'rest' 先停一会儿 | 'deepseek'
+  const draftBy = (s = Settings.load()) => (!flag('classClaude') || typeof Claude === 'undefined' || Claude.state(s) !== 'ok' ? 'deepseek' : Date.now() < draftRest ? 'rest' : 'claude');
   async function translateDraft(opts) {
     const s = Settings.load();
     const mode = s.draftMode || 'free';
@@ -816,28 +864,44 @@ const AI = (() => {
       opts.onPartial && opts.onPartial(zh);
       return zh;
     }
-    if (mode !== 'deepseek' || blockClassDeepSeek(opts, s)) return '';
+    const by = mode === 'claude' ? draftBy(s) : mode;
+    if (by !== 'claude' && (by !== 'deepseek' || blockClassDeepSeek(opts, s))) return '';
     const ctl = new AbortController(), cancel = () => ctl.abort();
     if (opts.signal?.aborted) cancel();
     opts.signal?.addEventListener('abort', cancel);
     const timer = setTimeout(cancel, 5000);
-    try { return await translateDraftDeepseek({ ...opts, signal: ctl.signal }); }
+    try { return await (by === 'claude' ? translateDraftClaude : translateDraftDeepseek)({ ...opts, signal: ctl.signal }); }
     finally { clearTimeout(timer); opts.signal?.removeEventListener('abort', cancel); }
   }
-  async function translateDraftDeepseek({ text, context, glossary, courseName, signal, onPartial }) {
-    const key = needKey('deepseek');
+  function draftPrompt({ text, context, glossary, courseName }) {
     const gl = pickGlossary(glossary, text, 24).map(([en, zh]) => `${en}=${zh}`).join('；');
     const ctx = (context || []).slice(-2).map(c => c.zh).join(' ');
     // 固定的说明放在最前面，DeepSeek 会缓存这一段，重复请求更便宜更快
-    const prompt = `你在给大学课堂做实时中文字幕的“草稿”。讲者这句话还没说完，只把已经说出来的英文翻成通顺的中文，不要补全后半句，不要解释，不要加引号，只输出中文。数字、金额、人名、课程代码照抄。
+    return `你在给大学课堂做实时中文字幕的“草稿”。讲者这句话还没说完，只把已经说出来的英文翻成通顺的中文，不要补全后半句，不要解释，不要加引号，只输出中文。数字、金额、人名、课程代码照抄。
 课程：${courseName || ''}
 术语：${gl || '无'}
 上文：${ctx || '无'}
 英文（未说完）：${text}`;
+  }
+  // 忙就停一会儿，不排队重试：下一秒又有新的草稿了
+  async function translateDraftClaude(opts) {
+    try {
+      const out = await Claude.send({
+        model: 'claude-haiku-5-5', max_tokens: 200, stream: true, thinking: { type: 'disabled' }, output_config: { effort: 'low' },
+        messages: [{ role: 'user', content: draftPrompt(opts) }],
+      }, { purpose: 'draft', signal: opts.signal, retries: 0, emptyOk: true, onText: t => opts.onPartial?.(t.trim()) });
+      return out.trim();
+    } catch (e) {
+      if (!e.out && (e.status === 429 || e.status === 529)) draftRest = Date.now() + 60e3;
+      throw e;
+    }
+  }
+  async function translateDraftDeepseek(opts) {
+    const key = needKey('deepseek'), { signal, onPartial } = opts;
     const res = await fetch(DEEPSEEK + '/chat/completions', {
       method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-      body: JSON.stringify({ model: Settings.load().deepseekModel || 'deepseek-flash', messages: [{ role: 'user', content: prompt }], stream: true, stream_options: { include_usage: true }, temperature: 0.2, max_tokens: 200, thinking: { type: 'disabled' } }),
+      body: JSON.stringify({ model: Settings.load().deepseekModel || 'deepseek-flash', messages: [{ role: 'user', content: draftPrompt(opts) }], stream: true, stream_options: { include_usage: true }, temperature: 0.2, max_tokens: 200, thinking: { type: 'disabled' } }),
     });
     if (!res.ok) throw new AIError(friendly('DeepSeek', res.status, await res.text()), res.status);
     let out = '';
@@ -980,20 +1044,20 @@ ${!want.includes('points') && known && known.length ? `\n已有的知识点（po
 ${markdown ? `\n<笔记>\n${markdown}\n</笔记>` : ''}
 ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</课件原文>` : ''}`;
   }
-  // Claude 写满字数上限被掐断：原样再发一遍多半还是写不完，钱却要付两次，所以第二次要精简版（lean，写在提示词文件里），还不行就说清楚。DeepSeek 照旧原样再试
-  const overflow = (cut, e, lean) => (cut && textAI().id === 'claude' ? new AIError(`内容太多，${lean ? '换成精简版还是' : ''}一次写不完。少放几份课件，或者把课件拆开再试。`, 0) : e);
+  // Claude 写满字数上限被掐断：原样再发一遍多半还是写不完，钱却要付两次，所以第二次要精简版（lean，写在提示词文件里），还不行就说清楚。DeepSeek 照旧原样再试。byClaude：这一遍真是 Claude 写的（只有它写完时会多报一份用量，中途换成 DeepSeek 的没有）
+  const overflow = (cut, e, lean, byClaude) => (cut && byClaude ? new AIError(`内容太多，${lean ? '换成精简版还是' : ''}一次写不完。少放几份课件，或者把课件拆开再试。`, 0) : e);
   async function studyPack({ title, markdown, sources, signal, onText, parts = ['points', 'quiz'], points: known }) {
-    let j, cut = false;
+    let j, cut = false, claude = false;
     const want = Object.keys(STUDY_PARTS).filter(k => parts.includes(k));
     const maxTokens = 2000 + want.reduce((n, k) => n + ({ points: 4500, quiz: 8000 })[k], 0);
     for (let attempt = 0; ; attempt++) {
       const lean = cut; cut = false;
-      const text = await write('study', { title, markdown, sources, parts: want, points: known, lean }, { system: STUDY_SYSTEM, user: studyPrompt({ title, markdown, sources, parts: want, points: known }), signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens, purpose: 'study' });
+      const text = await write('study', { title, markdown, sources, parts: want, points: known, lean }, { system: STUDY_SYSTEM, user: studyPrompt({ title, markdown, sources, parts: want, points: known }), signal, onText, onFinish: (r, info) => { cut = r === 'length'; claude = !!info; }, thinking: false, json: true, maxTokens, purpose: 'study' });
       let out;
-      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); continue; } // 偶尔格式坏掉，自动再来一次
+      try { j = parseJSON(text); out = studyOut(j, want, known); } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean, claude); continue; } // 偶尔格式坏掉，自动再来一次
       const empty = want.filter(k => !out[k].length);
       if (!empty.length) return out;
-      if (attempt >= 1) throw overflow(cut, new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0), lean); // 格式对但内容是空的，也算没成功
+      if (attempt >= 1) throw overflow(cut, new AIError(`AI 没给出${empty.map(k => STUDY_PARTS[k].name).join('、')}`, 0), lean, claude); // 格式对但内容是空的，也算没成功
     }
   }
   // 模型有时把答案写成字母 "B"，当成数字就成了 0，判分全错
@@ -1041,11 +1105,11 @@ ${sources ? `\n<课件原文${markdown ? '（节选）' : ''}>\n${sources}\n</�
 <课件>
 ${String(text).slice(0, 60000)}
 </课件>`;
-    let j, cut = false;
+    let j, cut = false, claude = false;
     for (let attempt = 0; ; attempt++) {
       const lean = cut; cut = false;   // 见上面 overflow 的说明
-      const out = await write('prep_pack', { name, text, courseName, lean }, { system: '你是给英语不好的中国留学生做课前预习材料的助教。中英分开：中文解释，英文原词放括号里。只输出 JSON。', user, signal, onText, onFinish: r => { cut = r === 'length'; }, thinking: false, json: true, maxTokens: 8000, purpose: 'prep' });
-      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean); }
+      const out = await write('prep_pack', { name, text, courseName, lean }, { system: '你是给英语不好的中国留学生做课前预习材料的助教。中英分开：中文解释，英文原词放括号里。只输出 JSON。', user, signal, onText, onFinish: (r, info) => { cut = r === 'length'; claude = !!info; }, thinking: false, json: true, maxTokens: 8000, purpose: 'prep' });
+      try { j = parseJSON(out); break; } catch (e) { if (attempt >= 1) throw overflow(cut, e, lean, claude); }
     }
     const pv = j.preview || {};
     return {
@@ -1181,5 +1245,5 @@ ${context}
     }));
   }
 
-  return { Costs, textAI, writer, write, CUT_NOTE, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, canTranslate, classClaude, roomy, netBack, revive, translateDraft, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
+  return { Costs, textAI, writer, write, spentOut, CUT_NOTE, prepPack, confusedPrompt, studyPack, ipaFor, pagePoints, chatSystem, DOC_TR_SYSTEM, docTranslatePrompt, DOC_EX_SYSTEM, docExplainPrompt, parseJSON, deepseekStream, gemini, ocr, translateBatch, translateBlocker, noBackup, canTranslate, classClaude, roomy, netBack, revive, translateDraft, draftBy, translateProvider, POOL, poolStatus, translateWith, prepareLocalTranslator, localReady, localAvailability, localState: () => localState, notesPrompt, NOTES_SYSTEM, testGemini, testDeepseek, notesProvider, AIError, GEMINI };
 })();

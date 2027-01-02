@@ -907,6 +907,31 @@ def check2(browser, base):
     assert p.locator('#ak-go').count() == 0 and '大约要' in text('#modal-box') and 'DeepSeek' in text('#modal-box')
     click('#modal-box button[data-close]')
     assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    # 选了「只用 Claude Haiku」：写明用的是它、算进每月上限、额度用完换谁；用不了的时候说清楚差哪一步
+    run("Settings.save({ claudeKey: 'test-key-not-real', translateProvider: 'claude' })")
+    click('#s-fix')
+    wait('#tr-go')
+    assert 'Claude Haiku' in text('#modal-box') and '每月上限' in text('#modal-box') and '额度用完会自动换成 DeepSeek' in text('#modal-box') and '免费' not in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    run("Settings.save({ claudeKey: '', deepseekKey: '' })")
+    click('#s-fix')
+    wait('#ak-go')
+    assert 'Claude 的 key' in text('#modal-box h2') and '也没填 DeepSeek' in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    # 模型池：先免费的，再 Claude Haiku，再 DeepSeek，都写在前头；Claude 没额度了就不提它
+    run("Settings.save({ claudeKey: 'test-key-not-real', deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real', translateProvider: 'pool' })")
+    click('#s-fix')
+    wait('#tr-go')
+    said = text('#modal-box')
+    assert said.index('免费的翻译服务') < said.index('Claude Haiku（付费') < said.index('再改用 DeepSeek'), said
+    click('#modal-box button[data-close]')
+    run("localStorage.setItem('tingkeben.claudeOut', JSON.stringify({ at: Date.now() - 1000, why: 'balance', retryAt: Date.now() + 3600e3 }))")
+    click('#s-fix')
+    wait('#tr-go')
+    assert 'Haiku' not in text('#modal-box') and '自动改用 DeepSeek' in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    run("Claude.retryNow(); Settings.save({ claudeKey: '', geminiKey: '' })")
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
     run("Settings.save({ deepseekKey: '', translateProvider: 'pool' })")
     click('#s-caps .cap.gap [data-gapfix]')
     wait('#ak-go')

@@ -94,7 +94,7 @@ const DeskHome = (() => {
     </section>
     <div class="quick-start">
       <button id="welcome-cloud">${icon('sync')}<span><b>从其他设备恢复课程</b><small>登录已设置的云服务</small></span>${icon('arrow')}</button>
-      <button id="welcome-guide">${ICON.spark}<span><b>设置 AI 笔记和转写</b><small>按需配置 DeepSeek（或 Claude）、Gemini</small></span>${icon('arrow')}</button>
+      <button id="welcome-guide">${ICON.spark}<span><b>设置 AI 笔记和转写</b><small>按需配置 Claude（或 DeepSeek）、Gemini</small></span>${icon('arrow')}</button>
       <button id="welcome-ext">${icon('paper')}<span><b>连接 Moodle</b><small>查看听课本助手安装方法</small></span>${icon('arrow')}</button>
     </div>`;
   }

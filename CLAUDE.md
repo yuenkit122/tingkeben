@@ -6,7 +6,7 @@
 
 听课本是一个**纯前端 PWA**（没有构建步骤、没有 npm、没有框架），给留学生上课用：
 
-- 导入 Moodle 课件（PDF / PPTX / DOCX），用 DeepSeek 生成中英对照笔记
+- 导入 Moodle 课件（PDF / PPTX / DOCX），用 Claude 生成中英对照笔记（没填 Claude key、或这个月的额度用完时用 DeepSeek）
 - 上课实时转写 + 中文翻译（Gemini Live）
 - iPad 手写画板、重点 / 测验 / 生词本 / 思维导图、问 AI
 - Cloudflare R2 云同步（Mac ⇄ iPad）
@@ -26,16 +26,16 @@
 | `campus.svg` | 首页校园插画 |
 | `app.js` | 界面与流程主体（最大的文件，约 300KB）。定义 `$ $$ esc md toast modal State Settings` 等全局工具 |
 | `study.js` | 学习工具：课件顺序笔记 + 手写画板、重点/测验、词汇表、思维导图、问 AI、录音总结、课件翻译 |
-| `ai.js` | AI 调用：DeepSeek（笔记）、Gemini（翻译、扫描件识别）。**文字类功能用哪家只看 `AI.textAI()`，发请求只走 `AI.write()`**（选 DeepSeek 时原样走老接口），别的文件不要自己判断 |
+| `ai.js` | AI 调用：默认 Claude，额度用完自动换 DeepSeek；Gemini 管翻译和扫描件识别。**文字类功能用哪家只看 `AI.textAI()`，发请求只走 `AI.write()`**（轮到 DeepSeek 时原样走老接口；Claude 一个字没写就说没额度，同一次请求在这里改由 DeepSeek 写），别的文件不要自己判断 |
 | `prompts-claude.js` | 给 Claude 用的全部提示词：每条任务用哪一档模型、想多深、写多长、缓存断点、JSON 格式定义。只拼请求体，不联网。DeepSeek 的提示词还在原处，不受它影响 |
-| `claude.js` | Claude 接口：浏览器直连、流式读取、报错说人话、记账、花费上限和并发占位。报错和日志里不许带出 key |
+| `claude.js` | Claude 接口：浏览器直连、流式读取、报错说人话、记账、每月上限（默认 100 美元，几号重新算可以设）、「没额度」的记号和并发占位。报错和日志里不许带出 key |
 | `interpreter.js` | 可选本机普通话播报，仅在麦克风录音期间手动开启 |
 | `live.js` | 课堂实时转写 + 翻译（麦克风 → 16kHz PCM → Gemini Live，9 分钟自动换连接）。顶部的 `LIVE_FLAGS` 是 2.11.0 起各项提速 / 保险的开关表，哪条出问题把 1 改成 0 就退回老做法。`onChunk` 里「计数 → 存块」永远排最前 |
 | `timeline.js` | 时间轴小工具：认出文字里的录音时间（12:30）并换成可点的按钮、按时间找句子 / 章节 |
 | `brief.js` | 课后速览：下课后把转写整理成总结、分段、重点、老师交代的事、术语（存在录音记录的 `brief` 字段） |
 | `todos.js` | 老师交代的事 → 待办和截止日期总表：勾选、确认日期、改文字（存在录音记录的 `todoEdits` 字段，不改速览原文），首页「即将截止」混排、课程页「交代的事」标签、存成日历文件（.ics）。不调 AI |
 | `retranscribe.js` | 用本机存着的录音补转断网漏掉的段落（切出那一段交给 Gemini 重听） |
-| `catchup.js` | 课上没跟上：上课点「没听懂」，在字幕下面的卡片里马上出刚才一两分钟的中文要点（DeepSeek，旁路，不碰录音；结果存在 `confused[i].catchup`） |
+| `catchup.js` | 课上没跟上：上课点「没听懂」，在字幕下面的卡片里马上出刚才一两分钟的中文要点（文字 AI，旁路，不碰录音；结果存在 `confused[i].catchup`） |
 | `db.js` | IndexedDB 本地数据库（v2：课件原文件放在单独的 blobs 表） |
 | `sync.js` | Cloudflare R2 云同步（浏览器直连，整条记录最后修改为准，被顶掉的那份存成「（冲突副本）」；录音里「老师交代的事」的勾选和日期 `todoEdits` 也跟着整条走，不单独合并） |
 | `extract.js` | 课件文字提取：PDF / PPTX / DOCX / TXT / MD / ZIP |
@@ -74,7 +74,7 @@ python3 -m http.server 8000
 
 然后浏览器打开 http://localhost:8000 。录音需要 https 或 localhost。
 
-开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。另有 `python3 tools/check_workflows.py` 测试检索回放及模考，`python3 tools/check_sync.py` 测试模拟云同步（前半是一台设备 + 预先摆好的假云端；后半是两台设备共用一个假云端来回同步，能拨钟，查取消掉的勾不会复活、两台都改过时先改的那份完整留在一份冲突副本里、不反复生成副本），`node tools/check_recording.cjs` 测试录音收尾。用 `node tools/check_dictation.cjs`、`node tools/check_stream.cjs` 和 `node tools/check_vocabulary.cjs` 验证草稿修订、重连、采样和专业词筛选。`node tools/check_translate.cjs`、`node tools/check_interpreter.cjs` 和 `python3 -B tools/check_simultaneous.py` 覆盖同传、限流、播报、续录和课后补翻。均使用模拟数据，不能换算成真实课堂字错率。`node tools/check_desk_recording.cjs` 验证录音关联不会覆盖待保存的手写笔迹。`node tools/check_timeline.cjs`、`node tools/check_brief.cjs`、`node tools/check_retranscribe.cjs`、`node tools/check_chat.cjs`、`node tools/check_session_translate.cjs` 覆盖时间识别、课后速览、录音补转、问 AI 的追问标签 / 材料裁剪，以及回看页课后翻译的分批落库。`python3 -B tools/check_after_class.py` 在无头浏览器里把课后这一套（速览、问这段录音、翻译成中文、补转、老数据）走一遍，AI 接口是本地假的。2.9.0 的四个新功能：`node tools/check_learnfix.cjs`（改一处、学一处：哪些改动会问、规则怎么记、批量套用和撤回）、`node tools/check_recall.cjs`（翻原话：按问题搜逐句转写、出处校验）、`node tools/check_todos.cjs`（老师交代的事：认日期、勾选和日期在重新整理速览后对回去、日历文件）、`node tools/check_catchup.cjs`（课上没跟上：取最近 90 秒、连点不重复请求、超时退回、收起成细条），`python3 -B tools/check_features.py` 在无头浏览器里把这四个功能各走一遍（三种屏宽、深浅色，AI 接口是本地假的；另有一段专查翻原话的出处「能不能点」在页面上是怎么接的）。2.10.0 接入 Claude：`node tools/check_claude.cjs`（请求长什么样、流式事件、各种停止原因和报错、价格记账、上限和并发、现在用哪家）、`node tools/check_claude_prompts.cjs`（每条提示词拼得出来、缓存前缀不变、JSON 格式和读它的函数对得上）、`python3 -B tools/check_claude_features.py`（在无头浏览器里选 Claude 把各功能走一遍，假接口按官方规则挑请求的错；可以带函数名只跑一段，比如 `check_chat`）。2.11.0：`python3 -B tools/check_chat_ui.py`（问 AI 的样子和手感：滚动不被拽、拼音回车、分析过程、停止和断线、分析范围每一项真的改变发出去的材料、时间核对、离开再回来，340 到 1440 宽、深浅色；可以带函数名只跑一段）、`python3 -B tools/check_ui.py`（回看页三个标签、上课页字幕、工作台两栏、笔记阅读 / 手写）、`node tools/check_live_guard.cjs`（录音存失败再存、断网后的时间、不出字换线、收不到声音的提示、记号）、`node tools/check_hedge.cjs`（翻译抢跑、额度表、网回来补翻、只剩一家时）、`node tools/check_class_claude.cjs`（课堂翻译用 Claude Haiku 的开关、花费、出错）。这些测试都用本地假接口和假 key，**绝不能拿真 key、真接口来跑**。`node tools/check_echo.cjs` 验证识别词表回声会被摘掉且不误删正常讲课内容，`node tools/check_pace.cjs` 用虚拟时钟验证翻译组批、限流恢复、重连和模型池冷却的节奏。用 `node tools/bench_audio.cjs` 对比 2.6 和当前版本的合成音频处理 CPU 时间。源码包无 Git 历史时，传入受信任的 2.6 版 live.js 文件路径。
+开发回归测试可运行 `python3 tools/check_app.py`。测试环境需要 Python Playwright 和 Chromium，使用独立临时上下文及本地数据，阻止外部请求。应用本身不需要安装依赖。另有 `python3 tools/check_workflows.py` 测试检索回放及模考，`python3 tools/check_sync.py` 测试模拟云同步（前半是一台设备 + 预先摆好的假云端；后半是两台设备共用一个假云端来回同步，能拨钟，查取消掉的勾不会复活、两台都改过时先改的那份完整留在一份冲突副本里、不反复生成副本），`node tools/check_recording.cjs` 测试录音收尾。用 `node tools/check_dictation.cjs`、`node tools/check_stream.cjs` 和 `node tools/check_vocabulary.cjs` 验证草稿修订、重连、采样和专业词筛选。`node tools/check_translate.cjs`、`node tools/check_interpreter.cjs` 和 `python3 -B tools/check_simultaneous.py` 覆盖同传、限流、播报、续录和课后补翻。均使用模拟数据，不能换算成真实课堂字错率。`node tools/check_desk_recording.cjs` 验证录音关联不会覆盖待保存的手写笔迹。`node tools/check_timeline.cjs`、`node tools/check_brief.cjs`、`node tools/check_retranscribe.cjs`、`node tools/check_chat.cjs`、`node tools/check_session_translate.cjs` 覆盖时间识别、课后速览、录音补转、问 AI 的追问标签 / 材料裁剪，以及回看页课后翻译的分批落库。`python3 -B tools/check_after_class.py` 在无头浏览器里把课后这一套（速览、问这段录音、翻译成中文、补转、老数据）走一遍，AI 接口是本地假的。2.9.0 的四个新功能：`node tools/check_learnfix.cjs`（改一处、学一处：哪些改动会问、规则怎么记、批量套用和撤回）、`node tools/check_recall.cjs`（翻原话：按问题搜逐句转写、出处校验）、`node tools/check_todos.cjs`（老师交代的事：认日期、勾选和日期在重新整理速览后对回去、日历文件）、`node tools/check_catchup.cjs`（课上没跟上：取最近 90 秒、连点不重复请求、超时退回、收起成细条），`python3 -B tools/check_features.py` 在无头浏览器里把这四个功能各走一遍（三种屏宽、深浅色，AI 接口是本地假的；另有一段专查翻原话的出处「能不能点」在页面上是怎么接的）。2.10.0 接入 Claude：`node tools/check_claude.cjs`（请求长什么样、流式事件、各种停止原因和报错、价格记账、上限和并发、现在用哪家）、`node tools/check_claude_prompts.cjs`（每条提示词拼得出来、缓存前缀不变、JSON 格式和读它的函数对得上）、`python3 -B tools/check_claude_features.py`（在无头浏览器里选 Claude 把各功能走一遍，含额度用完自动换 DeepSeek，假接口按官方规则挑请求的错；可以带函数名只跑一段，比如 `check_chat`）。2.11.0：`python3 -B tools/check_chat_ui.py`（问 AI 的样子和手感：滚动不被拽、拼音回车、分析过程、停止和断线、分析范围每一项真的改变发出去的材料、时间核对、离开再回来，340 到 1440 宽、深浅色；可以带函数名只跑一段）、`python3 -B tools/check_ui.py`（回看页三个标签、上课页字幕、工作台两栏、笔记阅读 / 手写）、`node tools/check_live_guard.cjs`（录音存失败再存、断网后的时间、不出字换线、收不到声音的提示、记号）、`node tools/check_hedge.cjs`（翻译抢跑、额度表、网回来补翻、只剩一家时）、`node tools/check_class_claude.cjs`（课堂翻译用 Claude Haiku 的开关、花费、出错）。这些测试都用本地假接口和假 key，**绝不能拿真 key、真接口来跑**。`node tools/check_echo.cjs` 验证识别词表回声会被摘掉且不误删正常讲课内容，`node tools/check_pace.cjs` 用虚拟时钟验证翻译组批、限流恢复、重连和模型池冷却的节奏。用 `node tools/bench_audio.cjs` 对比 2.6 和当前版本的合成音频处理 CPU 时间。源码包无 Git 历史时，传入受信任的 2.6 版 live.js 文件路径。
 
 ## 5. 每次开工 / 收工（重要，多个 Claude 在同时开发）
 

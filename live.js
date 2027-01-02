@@ -1481,13 +1481,14 @@ class LiveSession {
     const s = Settings.load(), mode = s.draftMode || 'free';
     if (mode === 'off') return false;
     if (mode === 'free') return AI.localReady();
+    if (mode === 'claude' && AI.draftBy(s) !== 'deepseek') return AI.draftBy(s) === 'claude';   // 没填 key、没额度时按下面 DeepSeek 的规矩来
     return !this.blockDeepSeek && !s.blockClassDeepSeek && !!s.deepseekKey;
   }
   async kickDraft() {
     if (!this.draftOn() || this.draftBusy || this.stopped) return;
     const en = this.draftEn;
     if (!en || splitWords(en).length < 3 || en === this.draftFor) return;
-    const gap = (Settings.load().draftMode || 'free') === 'free' ? 300 : 900;
+    const mode = Settings.load().draftMode || 'free', gap = mode === 'free' ? 300 : mode === 'claude' && AI.draftBy() === 'claude' ? 1500 : 900;
     const wait = (this.draftLast || 0) + gap - Date.now();
     if (wait > 0) { clearTimeout(this.draftTimer); this.draftTimer = setTimeout(() => this.kickDraft(), wait); return; }
     this.draftBusy = true; this.draftLast = Date.now(); this.draftFor = en;
@@ -1609,8 +1610,9 @@ class LiveSession {
           if (!this.turn || (seg.voiceToken && this.segments.indexOf(seg) < this.turn.first)) this.speakFinal(seg);
         });
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
+        const held = this.rateLimited || this.netDown || this.goneSaid;   // 刚才翻不了、挂着提示：报一次状态，让界面把它收起来
         this.netHeld = this.goneSaid = false;
-        if (this.rateLimited || this.netDown) { this.rateLimited = this.netDown = false; this.report(this.connectionStatus || 'live'); }
+        if (held) { this.rateLimited = this.netDown = false; this.report(this.connectionStatus || 'live'); }
         // 限流过去了就尽快回到正常节奏。以前成功一次只降一成，歇过 60 秒要七八分钟才追平；
         // 模型池自己已经按每家的次数和冷却限速，这里不需要再慢慢恢复。
         this.gap = this.gap > 3000 ? 3000 : Math.max(minGap, this.gap < 400 ? 0 : this.gap * 0.5);
@@ -1632,11 +1634,11 @@ class LiveSession {
             this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow');   // slow：翻译恢复了，界面自己收起这条
           }
         } else if (e.gone && !this.closed && !this.stopped) {
-          // 开着的几家型号全没了（404）：不是这几句的问题。留在队列里，隔几秒看一眼（不发请求），换好型号就接着翻；提醒只弹一次
+          // 开着的几家型号全没了（404），或者 Claude 没额度、别家也顶不上：不是这几句的问题。留在队列里，隔几秒看一眼（不发请求），改好设置就接着翻；提醒只弹一次
           batch.forEach(g => { g.status = 'pending'; });
           this.tq.unshift(...batch.filter(g => !g.superseded));
           this.gap = 5000;
-          if (!this.goneSaid) { this.goneSaid = true; this.onError && this.onError(e.message); }
+          if (!this.goneSaid) { this.goneSaid = true; this.onError && this.onError(e.message, 'tr'); }
         } else if (cut && !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
           // 连不上（断网、超时）：不是这几句的问题。放回队列过几秒再试，同一句最多试 3 次。
           // 网「卡住」时 ai.js 抛的是带 timeout 记号的超时错误（名字不是 AbortError），也算在这里；

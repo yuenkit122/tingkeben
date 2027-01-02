@@ -132,7 +132,8 @@ const CatchUp = (() => {
   /* 报错说人话（卡片地方小，只说一句原因；后面统一接「已经记下位置…」） */
   function why(e) {
     const st = e && e.status, ai = e && e.provider === 'claude' ? 'Claude' : 'DeepSeek';
-    if (e && e.capped) return 'Claude 快到、或者已经到你设的花费上限了，下课后去「设置」调高，或者换回 DeepSeek。';
+    if (e && e.out && e.partial && /DeepSeek 顶着/.test(e.message || '')) return 'Claude 写到一半没额度了，再点一次就由 DeepSeek 来写。';
+    if (e && (e.capped || e.out)) return 'Claude 这个月的额度用完了，下课后去「设置」填一个 DeepSeek key，以后就能自动接上。';   // 填了的早就换过去了，走不到这里
     if (st === 403 && ai === 'Claude') return '现在的网络或账号用不了 Claude，下课后去「设置」看看，或者换回 DeepSeek。';
     if (st === 401 || st === 403) return ai + ' 不认现在这个 key，下课后去「设置」检查一下。';
     if (st === 402) return ai + ' 账户余额不足，充值以后才能用。';
@@ -282,6 +283,8 @@ const CatchUp = (() => {
       onFinish: r => { cut = r === 'length'; },
       // 「快的」那一档换成了会先想再写的模型：连接有动静、只是还没出字，不能算网络慢，多等到 totalMs（默认的 Haiku 5.5 不想，走不到这里）
       onThinking: () => { if (over || c.thinking || c.status !== 'wait') return; c.thinking = true; toTotal(); paint(); },
+      // Claude 没额度，换 DeepSeek 从头写：等第一个字的时间也重新算
+      onSwitch: () => { if (over) return; c.thinking = false; clearTimeout(timer); timer = setTimeout(giveUp, cfg.firstMs); paint(); },
       onText: t => {
         if (over) return;
         const shown = tidy(t);

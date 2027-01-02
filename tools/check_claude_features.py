@@ -182,6 +182,9 @@ USE = """async () => {
   Settings.save({ deepseekKey: '', claudeKey: '%s', textProvider: 'claude', autoBrief: false });
   window.ids = []; const run = Claude.run; Claude.run = (id, ...a) => { ids.push(id); return run(id, ...a); };
 }""" % KEY
+# 把这一期的花费写成正好这么多美元（claude.js 按天记的那本账），顺便设上限
+SPEND = """([usd, cap]) => { const d = new Date(), p = n => String(n).padStart(2, '0');
+  localStorage.setItem('tingkeben.claudeDays', JSON.stringify({ [d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())]: usd })); Settings.save({ claudeBudget: cap }); }"""
 IDLE = "n => document.querySelectorAll('#chat-log .msg').length === n && !document.querySelector('.msg.busy')"
 
 
@@ -238,46 +241,59 @@ MD = '# Week 1 商誉\n\n**商誉 (goodwill)** 是收购价超过净资产公允
 
 
 # ======================================================================
-# 新手引导：DeepSeek 和 Claude 二选一
+# 新手引导：Claude 在前、默认选中；DeepSeek 是备用
 # ======================================================================
 def check_guide(browser, base):
     w = Page(browser, base, 390, 844, touch=True)
     p, run = w.p, w.p.evaluate
     run('setupGuide(0)')
     p.wait_for_selector('#modal-box [data-via="claude"]')
-    assert '有一个就行' in w.text('#modal-box') or '二选一' in w.text('#modal-box')
-    p.click('#modal-box [data-via="claude"]')
+    assert '有一个就行' in w.text('#modal-box')
+    assert run("[...document.querySelectorAll('#modal-box [data-via]')].map(b => b.dataset.via + b.getAttribute('aria-pressed'))") == ['claudetrue', 'deepseekfalse'], 'Claude 排前面、默认选中'
     F.no_overflow(p, '#modal-box')
     Cl.status = (401, 'authentication_error', 'invalid x-api-key')
     p.fill('#sg-cl', KEY)
     p.click('#sg-ok')
     p.wait_for_function("document.querySelector('#modal-box').textContent.includes('Claude 不认这个 API key')")
-    assert run('Settings.load().textProvider') != 'claude' and KEY not in w.text('#modal-box'), '没测通就不换过去，报错里不带 key'
+    assert '第 1 步' in w.text('#modal-box h3') and KEY not in w.text('#modal-box'), '没测通就停在这一步，报错里不带 key'
     Cl.reset()
     p.click('#sg-ok')
-    until(p, "() => Settings.load().textProvider === 'claude'")
-    assert run('AI.textAI().ready && keysReady().notes') and Cl.log[-1]['max_tokens'] == 64
-    # 反过来：现在用的是 Claude，回到引导里改选 DeepSeek 并且测通（余额是 0 也算通），就换回 DeepSeek；没测通不动
+    p.wait_for_function("document.querySelector('#modal-box h3').textContent.includes('第 2 步')")
+    assert run("AI.textAI().id === 'claude' && AI.textAI().ready && keysReady().notes") and Cl.log[-1]['max_tokens'] == 64
+    # 每月最多花多少，说的是他自己设的数
+    for patch, want in (('{}', '每月最多花 100 美元'), ('{ claudeBudget: 30 }', '每月最多花 30 美元'), ('{ claudeBudgetOff: true }', '没有设每月上限')):
+        run("Settings.save(%s); setupGuide(0)" % patch)
+        assert want in w.text('#modal-box'), w.text('#modal-box')
+    run("Settings.save({ claudeBudget: 100, claudeBudgetOff: false })")
+    # key 对、账户里没余额：先说去哪充，同一句话不再弹一遍
+    Cl.status = (400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API.')
+    run("document.querySelector('#toast').textContent = ''")
+    p.click('#sg-ok')
+    p.wait_for_function("document.querySelector('#sg-msg').textContent.includes('再点一次测试')")
+    assert w.text('#sg-msg').startswith('✗ key 是对的') and 'Billing' in w.text('#sg-msg') and not p.text_content('#toast'), w.text('#sg-msg')
+    F.no_overflow(p, '#modal-box')
+    Cl.reset()
+    run('Claude.retryNow()')
+    # 有了 Claude key 再来填 DeepSeek：是填备用的，测通了（余额是 0 也算通）不把 Claude 停掉，并且当场写明
     for balance, name in (("{ total_balance: '10' }", '有余额'), ("{ total_balance: '0' }", '余额是 0')):
-        run("Settings.save({ textProvider: 'claude', deepseekKey: '' }); AI.testDeepseek = async () => { throw new Error('DeepSeek 没测通'); }; setupGuide(0)")
+        run("Settings.save({ deepseekKey: '' }); AI.testDeepseek = async () => ({ balance: %s }); setupGuide(0)" % balance)
+        assert p.get_attribute('#modal-box [data-via="claude"]', 'aria-pressed') == 'true'
         p.click('#modal-box [data-via="deepseek"]')
+        assert '当备用' in w.text('#modal-box') and '只用' not in w.text('#modal-box h3')
         p.fill('#sg-ds', KEY)
         p.click('#sg-ok')
-        p.wait_for_function("document.querySelector('#modal-box').textContent.includes('DeepSeek 没测通')")
-        assert run('Settings.load().textProvider') == 'claude', '没测通就不动'
-        run("AI.testDeepseek = async () => ({ balance: %s })" % balance)
-        p.click('#sg-ok')
-        until(p, "() => Settings.load().textProvider === 'deepseek'")
-        assert run('AI.textAI().id') == 'deepseek', name
-    # 本来就是 DeepSeek 的：不多写设置
-    run("const o = Settings.save; window.saved = []; Settings.save = v => { saved.push(Object.keys(v)); return o.call(Settings, v); }; Settings.load().textProvider = 'deepseek'; setupGuide(0)")
-    p.click('#modal-box [data-via="deepseek"]')
-    p.fill('#sg-ds', KEY)
+        p.wait_for_function("document.querySelector('#modal-box').textContent.includes('%s')" % ('第 2 步 ·' if name == '有余额' else '余额是 0'))
+        assert run("Settings.load().textProvider === 'claude' && AI.textAI().id === 'claude'"), name
+    # 自己选了「只用 DeepSeek」的：照旧先显示 DeepSeek，测通以后也不动
+    run("Settings.save({ textProvider: 'deepseek' }); AI.testDeepseek = async () => ({}); setupGuide(0)")
+    assert p.get_attribute('#modal-box [data-via="deepseek"]', 'aria-pressed') == 'true' and '当备用' not in w.text('#modal-box')
     p.click('#sg-ok')
-    until(p, "() => saved.length > 0")
-    p.wait_for_timeout(300)
-    assert not [k for v in run('saved') for k in v if k == 'textProvider'], run('saved')
-    w.close('新手引导：只填 Claude key 也行，测通了才换过去；测不通说得清楚，不带出 key；改选 DeepSeek 测通了会换回去')
+    p.wait_for_function("document.querySelector('#modal-box h3').textContent.includes('第 2 步')")
+    assert run("Settings.load().textProvider") == 'deepseek'
+    # 只有 DeepSeek key、没填 Claude key：写字就用 DeepSeek
+    run("Settings.save({ textProvider: 'claude', claudeKey: '' })")
+    assert run("AI.textAI().id === 'deepseek' && AI.textAI().ready && !AI.textAI().spare")
+    w.close('新手引导：Claude 在前、默认选中；测不通说得清楚，不带出 key；再填 DeepSeek 是当备用，不会把 Claude 停掉')
 
 
 # ======================================================================
@@ -343,7 +359,7 @@ def check_notes(browser, base):
     # 到上限：一个请求都不发；调高以后接着能用
     Cl.reset()
     Cl.answer = MD
-    run("AI.Costs.add('claude', { usd: 5 }); Settings.save({ claudeBudget: 5 })")
+    run(SPEND, [5, 5])
     n0 = len(Cl.log)
     run(regen)
     p.wait_for_function("!State.gens.has('n')")
@@ -356,7 +372,8 @@ def check_notes(browser, base):
     # 设置里看得到花了多少、上限、最近一次出错
     run("location.hash = 'settings'")
     p.wait_for_selector('#cl-spent', state='attached')
-    assert '已经花了' in p.text_content('#cl-spent') and '上限 $50' in p.text_content('#cl-spent')
+    spent = p.text_content('#cl-spent')
+    assert '这一期花了约 $5.' in spent and '上限 $50' in spent and run('Claude.budget().nextText') + '重新算' in spent, spent
     assert '最近一次出错' in p.text_content('#cl-last') and KEY not in p.text_content('#cl-last')
     w.close('到了花费上限：不发请求，说清楚怎么办；调高以后照常能用，设置里看得到花费和最近一次出错')
 
@@ -471,6 +488,13 @@ def check_chat(browser, base):
         w.ask('报错试试', n)
         said = p.locator('#chat-log .msg.assistant').last.inner_text()
         assert want in said and KEY not in said, said
+    # 没额度、又没填 DeepSeek key：接着问的先不发，字留在框里，说清楚几号恢复、填哪个 key 能接上
+    n0, back = len(Cl.log), run('Claude.budget().nextText')
+    p.fill('#chat-text', '还能问吗')
+    p.click('#chat-send')
+    p.wait_for_function("t => { const x = document.querySelector('#toast').textContent; return x.includes(t) && x.includes('DeepSeek key'); }", arg=back)
+    assert len(Cl.log) == n0 and p.input_value('#chat-text') == '还能问吗'
+    run('Claude.retryNow()')
     # 材料太长：自动缩减再问一次，并且说明
     Cl.status, Cl.once, Cl.answer = (400, 'invalid_request_error', 'prompt is too long: 1200000 tokens > 1000000 maximum'), True, '缩减以后答出来了。'
     n0 = len(Cl.log)
@@ -478,11 +502,14 @@ def check_chat(browser, base):
     assert len(Cl.log) == n0 + 2 and len(Cl.log[-1]['messages']) <= 5
     assert '已自动缩减' in run("DB.get('courses','c').then(c => c.chat.at(-1).note)") and '已自动缩到三分之一' in p.locator('#chat-log .msg.assistant .think-steps').last.text_content()
     # 到上限：不发请求
-    run("AI.Costs.add('claude', { usd: 5 }); Settings.save({ claudeBudget: 5 })")
+    run(SPEND, [5, 5])
+    run("document.querySelector('#toast').textContent = ''")
     n0 = len(Cl.log)
-    w.ask('还能问吗', p.locator('#chat-log .msg').count() + 2)
-    said = p.locator('#chat-log .msg.assistant').last.inner_text()
-    assert len(Cl.log) == n0 and '上限' in said and '调高' in said, said
+    p.fill('#chat-text', '到上限还能问吗')
+    p.click('#chat-send')
+    p.wait_for_function("t => { const x = document.querySelector('#toast').textContent; return x.includes('额度用完了') && x.includes(t); }", arg=back)
+    assert len(Cl.log) == n0 and p.input_value('#chat-text') == '到上限还能问吗'
+    p.fill('#chat-text', '')
     print('OK 停止、写到一半出错、断线、key 不对、余额不够、材料太长、到花费上限：每种都有着落，说得清下一步')
 
     # 切回 DeepSeek：请求走原来的接口，形状和以前一样；没有「深入回答」
@@ -634,17 +661,26 @@ def check_catchup(browser, base):
         if width != 1280:
             w.close(f'课上没跟上 {width}：Haiku 5.5 出要点，卡片不挡字幕')
             continue
-        # 到了上限：卡片说得清楚，录音不受影响（同一分钟里连着点不会重发，所以先等过 10 秒）
+        # 上着课 Claude 说没额度了：这一次由 DeepSeek 接着出要点，不用再点；录音不受影响（同一分钟里连着点不会重发，所以先等过 10 秒）
         Cl.reset()
         # 等的时候假麦克风要像真的一样一直交声音：8 秒一块都没有，收音看门狗会如实改报「收不到声音」
         run("window.mic = setInterval(() => rec.capture.onChunk(new Int16Array(1600), .01), 100)")
         p.wait_for_timeout(10500)
-        run("AI.Costs.add('claude', { usd: 5 }); Settings.save({ claudeBudget: 5 }); rec.newSamples += 16000 * 60; say('A brand new sentence about residual value.', 3);")
-        n0 = len(Cl.log)
+        Cl.status = (400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API.')
+        run("Settings.save({ deepseekKey: '%s' }); rec.newSamples += 16000 * 60; say('A brand new sentence about residual value.', 3);" % KEY)
+        n0, ds = len(Cl.log), len(Fake.of('deepseek'))
         p.click('#l-confused')
-        p.wait_for_function("document.querySelector('#l-catchup').textContent.includes('上限')")
-        assert len(Cl.log) == n0 and '实时转写中' in w.text('#l-status')
-        w.close(f'课上没跟上 {width}：Haiku 5.5 出要点，卡片不挡字幕；到上限说得清楚，录音照常')
+        until(p, "() => !!(State.live.record.confused[1] && State.live.record.confused[1].catchup)")
+        assert len(Cl.log) == n0 + 1 and len(Fake.of('deepseek')) == ds + 1 and run('AI.textAI().spare') == 'out'
+        # 到了上限、又没有 DeepSeek 顶：只记位置，不发请求，录音照常
+        Cl.reset()
+        run(SPEND, [5, 5])
+        run("Claude.retryNow(); Settings.save({ deepseekKey: '' }); rec.newSamples += 16000 * 60; say('One more sentence about disposal.', 3);")
+        p.click('#l-confused')
+        until(p, "() => State.live.record.confused.length === 3")
+        p.wait_for_timeout(300)
+        assert len(Cl.log) == n0 + 1 and len(Fake.of('deepseek')) == ds + 1 and not run('State.live.record.confused[2].catchup') and '实时转写中' in w.text('#l-status')
+        w.close(f'课上没跟上 {width}：Haiku 5.5 出要点，卡片不挡字幕；没额度了同一次改由 DeepSeek 出；没人顶时只记位置，录音照常')
 
 
 # ======================================================================
@@ -654,23 +690,25 @@ def check_settings(browser, base):
     w = Page(browser, base)
     p, run = w.p, w.p.evaluate
     run(NOTE_SEED)
-    # 状态文字：设置首页和开屏检查说的是同一件事。两家都没填时和 2.9.0 一字不差
+    # 状态文字：设置首页和开屏检查说的是同一件事
     for st, tile, splash in (
-        ("{}", '还没填：Gemini、DeepSeek', '还没填 DeepSeek / Gemini 的 key'),
-        ("{ textProvider: 'claude' }", '还没填：Gemini、Claude', '还没填 Claude / Gemini 的 key'),
-        ("{ claudeKey: 'x' }", '还没填：Gemini · Claude 已填，还没切换', '还没填 Gemini 的 key · Claude 已填，还没切换'),
-        ("{ claudeKey: 'x', geminiKey: 'x' }", 'Claude 已填，还没切换', 'Claude 已填，还没切换'),
+        ("{}", '还没填：Gemini、Claude', '还没填 Claude / Gemini 的 key'),
+        ("{ textProvider: 'deepseek' }", '还没填：Gemini、DeepSeek', '还没填 DeepSeek / Gemini 的 key'),
+        ("{ claudeKey: 'x' }", '还没填：Gemini', '还没填 Gemini 的 key'),
+        ("{ claudeKey: 'x', geminiKey: 'x' }", '✓ Claude 和 Gemini 都填了', 'Claude · Gemini 都已配置'),
+        ("{ claudeKey: 'x', geminiKey: 'x', textProvider: 'deepseek' }", '选了只用 DeepSeek，还没填它的 key', '选了只用 DeepSeek，还没填它的 key'),
         ("{ deepseekKey: 'x' }", '还没填：Gemini', '还没填 Gemini 的 key'),
+        ("{ deepseekKey: 'x', geminiKey: 'x' }", '✓ DeepSeek 和 Gemini 都填了', 'DeepSeek · Gemini 都已配置'),
     ):
-        run("st => { Settings.save({ deepseekKey: '', claudeKey: '', geminiKey: '', textProvider: 'deepseek', ...st }); location.hash = 'home'; }", run('() => (%s)' % st))
+        run("st => { Settings.save({ deepseekKey: '', claudeKey: '', geminiKey: '', textProvider: 'claude', ...st }); location.hash = 'home'; }", run('() => (%s)' % st))
         p.wait_for_timeout(120)
         run("location.hash = 'settings'")
         p.wait_for_function("t => [...document.querySelectorAll('#view *')].some(x => !x.children.length && x.textContent.trim() === t)", arg=tile)
         got = run(SPLASH_KEYS)
         assert got == splash, (st, got)
 
-    # 生成窗口：差一步（填了没切换 / 选了没填）就在原地说，窗口不关，不建笔记
-    for st, want in (("{ claudeKey: 'x', textProvider: 'deepseek' }", '换成 Claude'), ("{ textProvider: 'claude' }", '填 Claude key')):
+    # 生成窗口：差一步（选了只用 DeepSeek 却没填 / 两家都没填）就在原地说，窗口不关，不建笔记
+    for st, want in (("{ claudeKey: 'x', textProvider: 'deepseek' }", 'Claude'), ("{ textProvider: 'claude' }", '填 Claude key')):
         run("st => { Settings.save({ deepseekKey: '', claudeKey: '', ...st }); generateModal({ course: State.courses.find(c => c.id === 'c'), preselect: ['f'] }); }", run('() => (%s)' % st))
         p.wait_for_selector('#g-go')
         p.click('#g-go')
@@ -689,7 +727,15 @@ def check_settings(browser, base):
         p.press('#cl-cap', 'Tab')
         p.wait_for_timeout(60)
         assert run('Settings.load().claudeBudget') == want and float(p.input_value('#cl-cap')) == want, (typed, run('Settings.load().claudeBudget'))
-        assert ('最低 1 美元' in p.text_content('#toast') and '换回 DeepSeek' in p.text_content('#toast')) == said, (typed, p.text_content('#toast'))
+        assert ('最低 1 美元' in p.text_content('#toast') and 'key 清空' in p.text_content('#toast')) == said, (typed, p.text_content('#toast'))
+    # 每月几号重新算：1 到 31，填歪了按最近的算；「几号重新算」跟着变
+    for typed, want in (('0', 1), ('40', 31), ('', 1), ('15', 15)):
+        p.fill('#cl-day', typed)
+        p.press('#cl-day', 'Tab')
+        p.wait_for_timeout(60)
+        assert run('Settings.load().claudeResetDay') == want and p.input_value('#cl-day') == str(want), (typed, run('Settings.load().claudeResetDay'))
+    assert ' 月 15 日重新算' in p.text_content('#cl-spent'), p.text_content('#cl-spent')
+    run("Settings.save({ claudeResetDay: 1 })")
     # 换一家：同一页上两个开关的说明马上跟着变
     lab = lambda: w.p.text_content('#s-autobrief-ai') + '｜' + w.p.text_content('#s-catchup-ai')
     assert '用 Claude，一节课' in lab() and '用 Claude 里「快的」' in lab() and 'DeepSeek' not in lab()
@@ -719,6 +765,273 @@ def check_settings(browser, base):
     p.wait_for_function("!document.querySelector('.lv-wait')")
     assert len(Cl.log) == n0 + 2
     w.close('难度没判断成：说没判断成，点一下重来；不点不会自己一遍遍地发')
+
+
+# ======================================================================
+# 额度用完：自动换 DeepSeek，说清楚是谁在写、几号换回来
+# ======================================================================
+def check_spare(browser, base):
+    w = Page(browser, base)
+    p, run = w.p, w.p.evaluate
+    run(RECALL_SEED)
+    run("Settings.save({ claudeKey: '%s', deepseekKey: '%s', geminiKey: 'x', textProvider: 'claude', autoBrief: false })" % (KEY, KEY))
+    who = lambda: run("(({ id, ready, spare }) => [id, ready, spare || ''])(AI.textAI())")
+    assert who() == ['claude', True, '']
+
+    # 1. 本机记的花费到了上限：设置页、设置首页、开屏检查、用量页、问 AI 都说 DeepSeek 顶着、几号换回来
+    run(SPEND, [20, 20])
+    back = run('Claude.budget().nextText')
+    assert who() == ['deepseek', True, 'cap']
+    run("location.hash = 'settings~ai'")
+    p.wait_for_selector('#t-text-st')
+    st = w.text('#t-text-st')
+    assert 'DeepSeek 顶着' in st and back + '恢复' in st and p.input_value('#t-text') == 'claude' and p.is_hidden('#t-text-retry'), st
+    assert '上限 $20' in w.text('#cl-spent') and back + '重新算' in w.text('#cl-spent')
+    run("location.hash = 'settings'")
+    p.wait_for_selector('.set-cats')
+    assert f'Claude 这个月的额度用完了（{back}恢复），DeepSeek 顶着' in w.text('.set-cats')
+    # 「课堂翻译」那一格写的是现在真正在翻的那家
+    tile = lambda: w.text('.set-cat[href="#settings~translate"] .pill')
+    for patch, want in (("{ translateProvider: 'claude' }", 'Claude 没额度了，用 DeepSeek'), ("{ translateProvider: 'claude', deepseekKey: '' }", 'Claude 没额度了'), ("{ translateProvider: 'claude', claudeKey: '' }", '没填 Claude key，用 DeepSeek'), ("{ translateProvider: 'claude', claudeBudget: 50 }", 'Claude Haiku'), ("{ translateProvider: 'pool' }", '模型池')):
+        run("s => { Settings.save({ claudeKey: '%s', deepseekKey: '%s', claudeBudget: 20, ...s }); location.hash = 'home'; }" % (KEY, KEY), run('() => (%s)' % patch))
+        p.wait_for_selector('.study-home')
+        run("location.hash = 'settings'")
+        p.wait_for_selector('.set-cats')
+        assert tile() == want, (patch, tile())
+    run("Settings.save({ claudeKey: '%s', deepseekKey: '%s', claudeBudget: 20, translateProvider: 'pool' })" % (KEY, KEY))
+    assert 'DeepSeek 顶着' in run(SPLASH_KEYS)
+    run("location.hash = 'settings~usage'")
+    p.wait_for_selector('#cl-costs')
+    assert '到上限 $20 了，先用 DeepSeek' in w.text('#cl-costs') and back + '重新算' in w.text('#cl-costs')
+    run("location.hash = 'ask-c'")
+    p.wait_for_selector('#chat-log .chat-empty')
+    n, ds = len(Cl.log), len(Fake.of('deepseek'))
+    p.fill('#chat-text', '现在谁在答')
+    p.click('#chat-send')
+    p.wait_for_function(IDLE, arg=2)
+    assert len(Cl.log) == n and len(Fake.of('deepseek')) == ds + 1, '到上限以后一个请求都不发给 Claude'
+    assert 'by' not in run("DB.get('courses','c').then(c => c.chat.at(-1))")
+
+    # 2. 把上限调高：马上换回 Claude
+    run("Settings.save({ claudeBudget: 50 })")
+    assert who() == ['claude', True, '']
+
+    # 3. 上限没到，可是 Claude 说余额不够：同一次问答由 DeepSeek 写完，不让人再点一次，署名不是 Claude
+    Cl.status = (400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.')
+    n, ds = len(Cl.log), len(Fake.of('deepseek'))
+    p.fill('#chat-text', '写到这一句没额度了')
+    p.click('#chat-send')
+    p.wait_for_function(IDLE, arg=4)
+    last = run("DB.get('courses','c').then(c => c.chat.at(-1))")
+    assert len(Cl.log) == n + 1 and len(Fake.of('deepseek')) == ds + 1, (len(Cl.log) - n, len(Fake.of('deepseek')) - ds)
+    assert '这是本地假接口的回答' in last['content'] and 'by' not in last and not last.get('err'), last
+    assert '出错' not in p.locator('#chat-log .msg.assistant').last.inner_text()
+    assert who() == ['deepseek', True, 'out'] and KEY not in run("JSON.stringify(localStorage.getItem('tingkeben.claudeOut'))")
+    # 接着问：不再去撞 Claude
+    p.fill('#chat-text', '再问一句')
+    p.click('#chat-send')
+    p.wait_for_function(IDLE, arg=6)
+    assert len(Cl.log) == n + 1 and len(Fake.of('deepseek')) == ds + 2
+
+    # 生成笔记也一样：同一次接着写完，笔记上记的是 DeepSeek 写的
+    run("async () => { Claude.retryNow(); await DB.put('files', { id: 'sf', courseId: 'c', name: 'Week 1.pdf', type: 'application/pdf', status: 'ready', text: 'Goodwill is an asset.', pages: 1, createdAt: 1, level: { level: 'easy', why: 'x' } });"
+        " const n = await DB.get('notes', 'n'); await startGeneration({ course: await DB.get('courses', 'c'), fileIds: ['sf'], title: n.title, style: 'brief', extra: '', noteId: 'n' }); }")
+    p.wait_for_function("!State.gens.has('n')")
+    note = run("DB.get('notes', 'n')")
+    assert len(Cl.log) == n + 2 and '这是本地假接口的回答' in note['markdown'] and note['model'].startswith('DeepSeek') and not note.get('error'), (note['model'], note['markdown'][:60])
+
+    # 4. 设置里写明原因和什么时候再试；点「现在就试试 Claude」就换回来
+    Cl.reset()
+    run("location.hash = 'settings~ai'")
+    p.wait_for_selector('#t-text-retry:not([hidden])')
+    st = w.text('#t-text-st')
+    assert 'Claude 说额度用完了' in st and '自动再试' in st and 'DeepSeek 顶着' in st, st
+    run("location.hash = 'settings~translate'")
+    p.wait_for_selector('#pool .prow[data-id="claude"] .pill')
+    assert w.text('#pool .prow[data-id="claude"] .pill') == '没额度了' and 'Claude 说额度用完了' in w.text('#haiku-row') and 'Claude 说额度用完了' in w.text('#set-policy'), w.text('#haiku-row')
+    run("location.hash = 'settings~ai'")
+    p.click('#t-text-retry')
+    p.wait_for_function("document.querySelector('#t-text-st').textContent.startsWith('现在写字的功能都用 Claude')")
+    assert p.is_hidden('#t-text-retry') and who() == ['claude', True, '']
+
+    # 5. 没填 DeepSeek key：不说「已经换成」，说清楚几号恢复、填哪个 key 能接上；主页也提示
+    run("Settings.save({ deepseekKey: '' })")
+    run(SPEND, [20, 20])
+    assert who()[:2] == ['claude', False] and back in run('AI.textAI().need') and 'DeepSeek' in run('AI.textAI().need')
+    run("location.hash = 'home'")
+    p.wait_for_selector('.hint-strip')
+    assert back + '恢复' in w.text('.hint-strip') and 'DeepSeek key' in w.text('.hint-strip'), w.text('.hint-strip')
+    run("location.hash = 'settings~ai'")
+    p.wait_for_selector('#t-text-st')
+    st = w.text('#t-text-st')
+    assert '没有人能顶上' in st and '填一个 DeepSeek key' in st and '顶着' not in st, st
+    # 就在这一页填上：马上改口
+    p.fill('#k-deepseek', KEY)
+    p.press('#k-deepseek', 'Tab')
+    p.wait_for_function("document.querySelector('#t-text-st').textContent.includes('DeepSeek 顶着')")
+    w.close('额度用完：到上限、Claude 说余额不够，都自动换 DeepSeek；同一次问答接着写完，说得清谁在写、几号换回来')
+
+
+# 问 AI 页面上也要写明：现在是 DeepSeek 顶着、几号换回来。没事时不写
+def check_spare_chat(browser, base):
+    w = Page(browser, base, 390, 844, touch=True)
+    p, run = w.p, w.p.evaluate
+    run(RECALL_SEED)
+    run("Settings.save({ claudeKey: '%s', deepseekKey: '%s', autoBrief: false })" % (KEY, KEY))
+    def opened():
+        run("location.hash = 'home'")
+        p.wait_for_selector('.study-home')
+        run("location.hash = 'ask-c'")
+        p.wait_for_selector('#chat-log .chat-empty')
+        return w.text('.chat')
+    assert 'DeepSeek' not in opened()
+    run(SPEND, [20, 20])
+    said, back = opened(), run('Claude.budget().nextText')
+    assert 'DeepSeek' in said and back in said, said
+    assert said.count('额度用完了') == 1 and '现在由 DeepSeek 顶着' in said and '「深入」先用不了' in said, said
+    assert not run(OVER, '.chat'), run(OVER, '.chat')
+    run("Settings.save({ claudeKey: '' })")
+    assert '顶着' not in opened(), '没填 Claude key 的本来就用 DeepSeek，不提'
+    w.close('额度用完时，问 AI 页面写明 DeepSeek 顶着、几号换回来；手机宽度放得下')
+
+
+# 没额度时各处的进度和提示：换谁写说一声；没人能顶的时候不叫人「再点一次」
+LOW = (400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API.')
+
+
+def check_spent(browser, base):
+    w = Page(browser, base)
+    p, run = w.p, w.p.evaluate
+    run(RECALL_SEED)
+    run("Settings.save({ claudeKey: '%s', deepseekKey: '%s', geminiKey: 'x', autoBrief: false })" % (KEY, KEY))
+    run("""async () => { await DB.patch('sessions', 'w3', s => { delete s.brief; });
+      await DB.put('files', { id: 'f', courseId: 'c', name: 'Week 1.pdf', type: 'application/pdf', status: 'ready', pages: 1, text: 'Goodwill and impairment.', level: { level: 'easy', why: 'x' }, createdAt: Date.now() });
+      window.phases = {}; const start = Jobs.start; Jobs.start = (id, label) => { const j = start(id, label), phase = j.phase; j.phase = (t, ...a) => { (phases[label.split('：')[0]] = phases[label.split('：')[0]] || []).push(t); return phase(t, ...a); }; return j; }; }""")
+    # 补进笔记、优化笔记、复盘：刚好撞上没额度，进度条写明改由 DeepSeek 写，接着从头走到「正在写」
+    Cl.status = LOW
+    run("""async () => { const course = State.courses.find(c => c.id === 'c');
+      await insertFromClass(await DB.get('notes', 'n'), course, { files: [], sessions: ['w3'], ink: false, extra: '我补一句', ai: new Set() }, () => {}); Claude.retryNow();
+      await appendFromFiles(await DB.get('notes', 'n'), course, ['f'], () => {}); Claude.retryNow(); }""")
+    run("location.hash = 'note-n~text'")
+    p.click('#rc-go')
+    until(p, "async () => !!(await DB.get('notes', 'n')).recap")
+    for label, writing in (('优化笔记', '正在把课堂内容插进笔记'), ('补进笔记', '正在写笔记'), ('复盘', '正在写复盘')):
+        got = run('k => phases[k] || []', label)
+        assert 'Claude 没额度了，改由 DeepSeek 来写' in got and writing in got[got.index('Claude 没额度了，改由 DeepSeek 来写'):], (label, got)
+    print('OK 补进笔记、优化笔记、复盘：换成 DeepSeek 时进度条说一声')
+
+    # 「重新回答」撞上没额度、又没人顶：原来的回答放回去，也不叫人再点一次
+    Cl.reset()
+    run("Claude.retryNow(); Settings.save({ deepseekKey: '' })")
+    run("location.hash = 'ask-c'")
+    p.wait_for_selector('#chat-log .chat-empty')
+    w.ask('什么是商誉', 2)
+    was = run("DB.get('courses','c').then(c => c.chat.at(-1).content)")
+    Cl.status = LOW
+    p.click('#chat-log [data-act="redo"]')
+    p.wait_for_function("document.querySelector('#toast').textContent.includes('重新回答没成功')")
+    said = p.text_content('#toast')
+    assert said.endswith('原来的回答还在。') and '填一个 DeepSeek key' in said and run("DB.get('courses','c').then(c => c.chat.at(-1).content)") == was, said
+
+    # 没有 DeepSeek key：速览卡片说清楚为什么、填什么；撞上时的提示不叫人再点
+    run("Claude.retryNow(); Settings.save({ deepseekKey: '' })")
+    run("location.hash = 'session-w3'")
+    p.click('#s-tab-brief')
+    p.click('#bf-go')
+    p.wait_for_selector('.brief-error')
+    said = p.text_content('#toast')
+    assert '速览没整理成：Claude 说额度用完了' in said and '填一个 DeepSeek key' in said and '再点一次' not in said, said
+    empty = w.text('.brief-empty')
+    assert '额度用完了' in empty and '填一个 DeepSeek key' in empty and '约花' not in empty and '去设置填 DeepSeek key' in empty and p.locator('.brief-empty a[href="#settings~ai"]').count() == 1, empty
+    # 别的出错照旧说可以再点
+    run('Claude.retryNow()')
+    Cl.status = (500, 'api_error', 'x')
+    run('Claude.cfg.backoff = [10, 10]')
+    run("location.hash = 'home'")
+    p.wait_for_selector('.study-home')
+    run("location.hash = 'session-w3'")
+    p.click('#s-tab-brief')
+    p.click('#bf-go')
+    p.wait_for_function("document.querySelector('#toast').textContent.includes('可以再点一次「整理速览」')")
+    # 课后翻译：只有 Haiku 能用、它又没额度，说清楚差哪一步，填过的不再叫人填
+    Cl.reset()
+    run(SPEND, [20, 20])
+    for patch, want, no, to in (("{ translateProvider: 'claude' }", '也没填 DeepSeek key', '挡住', 'ai'), ("{ translateProvider: 'claude', deepseekKey: 'x', blockClassDeepSeek: true }", '关掉「课堂翻译不用 DeepSeek」，或者把翻译方式改成模型池', '填一个', 'translate'),
+                                ("{ translateProvider: 'pool', geminiKey: '', deepseekKey: 'x', blockClassDeepSeek: true }", '关掉「课堂翻译不用 DeepSeek」，或者填一个免费翻译服务的 key', '填一个 DeepSeek', 'translate')):
+        run("s => { Settings.save({ deepseekKey: '', geminiKey: 'x', blockClassDeepSeek: false, ...s }); document.querySelector('#toast').hidden = true; }", run('() => (%s)' % patch))
+        run("async () => { await DB.patch('sessions', 'w3', s => { s.segments.forEach(g => { g.zh = ''; g.status = 'done'; }); }); location.hash = 'home'; }")
+        p.wait_for_selector('.study-home')
+        run("location.hash = 'session-w3'")
+        p.click('#s-tab-text')
+        p.click('#s-fix')
+        p.wait_for_selector('#ak-go')
+        box = w.text('#modal-box')
+        assert 'Claude 的额度用完了' in box and want in box and no not in box and p.get_attribute('#ak-go', 'href') == '#settings~' + to, box
+        p.click('#modal-box button[data-close]')
+    w.close('没额度又没人顶：速览卡片、提示条、课后翻译都说清楚差什么，不叫人再点一次')
+
+
+# ======================================================================
+# 课堂翻译的几种选法：说的和实际用的对得上
+# ======================================================================
+def check_class_choice(browser, base):
+    w = Page(browser, base)
+    p, run = w.p, w.p.evaluate
+    run(NOTE_SEED)
+    hint = lambda **s: run("s => { Settings.save({ claudeKey: '', deepseekKey: '', geminiKey: 'x', blockClassDeepSeek: false, translateProvider: 'pool', draftMode: 'free', translatePace: 'fast', ...s }); return [classTranslationHint(Settings.load()), AI.translateBlocker({ classroom: true })]; }", s)
+    # 没填 Claude key 的：和以前一样，不提 Haiku
+    said, why = hint(deepseekKey='x')
+    assert 'Haiku' not in said and 'Claude' not in said and 'DeepSeek' in said and not why, said
+    said, why = hint(claudeKey='x', deepseekKey='x')
+    assert said.index('Claude Haiku（付费') < said.index('DeepSeek') and not why, said
+    # 只用 Claude Haiku
+    said, why = hint(claudeKey='x', deepseekKey='x', translateProvider='claude', draftMode='claude')
+    assert '草稿使用 Claude Haiku' in said and '正式翻译使用 Claude Haiku' in said and '额度用完会换成 DeepSeek' in said and not why, said
+    said, why = hint(deepseekKey='x', translateProvider='claude', draftMode='claude')
+    assert '还没填 Claude key' in said and '现在用 DeepSeek 翻译' in said and '草稿使用 DeepSeek' in said and not why, said
+    said, why = hint(claudeKey='x', deepseekKey='x', translateProvider='claude', blockClassDeepSeek=True)
+    assert '已阻止使用 DeepSeek' in said and not why, said
+    said, why = hint(deepseekKey='x', translateProvider='claude', blockClassDeepSeek=True)
+    assert '现在翻不了' in said and why, (said, why)
+    # 额度用完
+    run(SPEND, [20, 20])
+    said, why = hint(claudeKey='x', deepseekKey='x', translateProvider='claude')
+    assert '额度用完了' in said and '现在用 DeepSeek 翻译' in said and not why, said
+    said, why = hint(claudeKey='x', translateProvider='claude')
+    assert '额度用完了' in said and '现在翻不了。照样能录音' in said and why, (said, why)
+    # 点「开始录音」：只是没额度的照样开录，说一声课后能补翻；设置没弄好的才拦下
+    record = lambda: run("""async () => { let n = 0; Settings.save({ liveEnglishOnly: false }); const ask = micState; micState = async () => "granted"; document.querySelector('#toast').textContent = '';
+      const b = document.body.appendChild(document.createElement('button')); bindRecordingStart(b, async () => { n++; }); await b.onclick(); b.remove(); micState = ask; return [n, document.querySelector('#toast').textContent]; }""")
+    n, said = record()
+    assert n == 1 and '额度用完了' in said and '录音照常' in said and '课后可以补翻' in said, (n, said)
+    for patch, want in ((dict(translateProvider='claude'), '还没填 Claude key'), (dict(deepseekKey='x', translateProvider='deepseek', blockClassDeepSeek=True), '冲突')):
+        hint(**patch)
+        n, said = record()
+        assert n == 0 and want in said, (n, said)
+    # 录音页那条「翻译翻不了」的横幅：又翻出来了才收，连接状态变了不收；别的横幅不受它影响
+    shown = run("""() => { const box = document.body.appendChild(document.createElement('div')); box.innerHTML = '<span id="l-status"></span><div id="l-err"></div>'; const err = box.lastChild, out = [], was = State.live;
+      State.live = { goneSaid: true }; liveUI.error('翻不了', 'tr'); for (const st of ['live', 'reconnecting', 'live']) liveUI.status(st); out.push(err.hidden);
+      State.live = { goneSaid: false }; liveUI.status('live'); out.push(err.hidden); liveUI.error('存不进本机'); liveUI.status('live'); out.push(err.hidden); State.live = was; box.remove(); return out; }""")
+    assert shown == [False, True, False], shown
+    said, why = hint(claudeKey='x', deepseekKey='x')
+    assert '额度用完了（' in said and '恢复），现在不会用 Haiku' in said and not why, said
+    # 设置页：两个新选项选得上、存得住；Haiku 开关默认开
+    run("Settings.save({ claudeKey: 'x', claudeBudget: 100 })")
+    run("location.hash = 'settings~translate'")
+    p.wait_for_selector('#t-prov')
+    assert p.is_checked('#s-classclaude') and run('Settings.defaults.classClaude') is True
+    p.select_option('#t-prov', 'claude')
+    p.wait_for_function("document.querySelector('#set-policy').textContent.includes('正式翻译使用 Claude Haiku')")
+    assert p.is_disabled('#p-fb') and '不起作用' in w.text('#s-classclaude-st')
+    run("location.hash = 'settings~ai'")
+    p.wait_for_selector('#d-mode')
+    p.select_option('#d-mode', 'claude')
+    assert run("(({ translateProvider, draftMode }) => [translateProvider, draftMode])(Settings.load())") == ['claude', 'claude']
+    # 用量页：草稿翻译有中文名
+    run("AI.Costs.add('cl_draft', { calls: 3, usd: .02 }); AI.Costs.add('claude', { calls: 3, usd: .02 }); location.hash = 'settings~usage'")
+    p.wait_for_selector('#cl-costs .bars')
+    assert '草稿翻译（Haiku）' in w.text('#cl-costs')
+    w.close('课堂翻译：只用 Haiku、草稿用 Haiku、没填 key、额度用完、不许用 DeepSeek，每种说的都和实际一致')
 
 
 # AI 写的字里夹着网页代码：不能改页面、不能让人填表、不能自己去外面取图
@@ -765,7 +1078,7 @@ OVER = """sel => {
 
 
 def check_layout(browser, base):
-    for width, height, touch in ((390, 844, True), (820, 1180, True), (1280, 900, False)):
+    for width, height, touch in ((340, 740, True), (390, 844, True), (820, 1180, True), (1440, 900, False)):
         for scheme in ('light', 'dark'):
             w = Page(browser, base, width, height, scheme, touch)
             p, run = w.p, w.p.evaluate
@@ -817,9 +1130,18 @@ def check_layout(browser, base):
             p.wait_for_timeout(150)
             bad += run(OVER, '#view')
             SHOT and p.screenshot(path=f'{SHOT}/settings-{width}-{scheme}.png', full_page=True)
+            # 话最长的时候：额度用完、DeepSeek 顶着
+            run(SPEND, [20, 20])
+            run("Settings.save({ deepseekKey: 'x' })")
+            for page in ('settings~translate', 'settings~usage', 'settings', 'settings~ai'):
+                run("h => { location.hash = h; }", page)
+                p.wait_for_timeout(150)
+                bad += run(OVER, '#view')
+                SHOT and p.screenshot(path=f'{SHOT}/{page.replace("~", "-")}-spare-{width}-{scheme}.png', full_page=True)
             run('setupGuide(0)')
             p.wait_for_selector('#modal-box [data-via="claude"]')
-            p.click('#modal-box [data-via="claude"]')
+            bad += run(OVER, '#modal-box')
+            p.click('#modal-box [data-via="deepseek"]')
             bad += run(OVER, '#modal-box')
             bad += run("[...document.querySelectorAll('#modal-box [data-via]')].filter(b => b.getBoundingClientRect().bottom > b.parentElement.getBoundingClientRect().bottom + 1).map(b => '二选一的按钮被切掉了一截')")
             SHOT and p.screenshot(path=f'{SHOT}/guide-{width}-{scheme}.png')
@@ -830,7 +1152,7 @@ def check_layout(browser, base):
 import os
 SHOT = os.environ.get('TKB_SHOTS', '')   # 想看截图时给一个文件夹路径
 DS0 = 0
-CHECKS = [check_guide, check_notes, check_chat, check_rest, check_catchup, check_settings, check_markdown, check_layout]
+CHECKS = [check_guide, check_notes, check_chat, check_rest, check_catchup, check_settings, check_spare, check_class_choice, check_markdown, check_layout, check_spare_chat, check_spent]
 
 
 if __name__ == '__main__':
