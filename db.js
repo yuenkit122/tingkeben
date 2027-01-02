@@ -237,10 +237,11 @@ const Settings = (() => {
     deepseekKey: '',
     deepseekModel: 'deepseek-flash',
     deepseekThinking: true,
-    textProvider: 'deepseek',   // 文字 AI 用哪家：deepseek | claude。选了 claude 但没填 key 时照旧用 DeepSeek（见 ai.js 的 textAI）
+    textProvider: 'claude',     // 文字 AI 用哪家：claude | deepseek。选了 claude 但没填 key、或者这个月额度用完时用 DeepSeek（见 ai.js 的 textAI）
     claudeKey: '',
     claudeMain: '', claudeFast: '', claudeDeep: '',   // 三档模型；空着 = 用默认的（prompts-claude.js 的 MODELS），以后换默认不用搬数据
-    claudeBudget: 100, claudeBudgetOff: false,        // 花费上限（美元，这台设备的累计数），到了就不再发新请求
+    claudeBudget: 100, claudeBudgetOff: false,        // 每月花费上限（美元，只算这台设备的），到了就换 DeepSeek
+    claudeResetDay: 1,                                // 每月几号重新算（1–31，那个月没有这一天就算最后一天）
     geminiFastModel: 'gemini-3.1-flash-lite',
     geminiSmartModel: 'gemini-3.8-flash',
     liveModel: 'gemini-3.5-transcribe-live',
@@ -249,15 +250,15 @@ const Settings = (() => {
     saveAudio: true,
     micRaw: false,   // true = 关掉浏览器降噪（老师离得远时可能更准，要在教室实测）
     translateGap: 6000,
-    translateProvider: 'pool',
+    translateProvider: 'pool', // pool 免费模型池 | claude 先 Claude Haiku，没填 key、没额度时换 DeepSeek | deepseek 只用 DeepSeek
     groqKey: '', groqModel: 'qwen/qwen3.8-27b', groqModel2: 'openai/gpt-oss-120b',
     cerebrasKey: '', cerebrasModel: '',   // 原来默认的 llama-3.3-70b 已经下线，型号要用户自己填
     mistralKey: '', mistralModel: 'mistral-small-latest',
     poolOff: {},
     blockClassDeepSeek: false, // 本机课堂翻译保护，不跟随密钥同步，也不影响整理笔记和问 AI
-    classClaude: false,        // 免费的忙不过来时，课堂翻译用 Claude Haiku（付费）。只在本机，不跟着设置搬到别的设备，不然另一台会跟着花钱
+    classClaude: true,         // 免费的忙不过来时，课堂翻译用 Claude Haiku（付费，填了 Claude key 才算数）。只在本机，不跟着设置搬到别的设备
     poolFallback: 'deepseek',
-    draftMode: 'free',
+    draftMode: 'free',         // free Chrome 内置 | claude 先 Claude Haiku，用不了时换 DeepSeek | deepseek | off
     maxWaitSec: 6,
     translatePace: 'balanced',
     autoStudy: false,
@@ -272,6 +273,15 @@ const Settings = (() => {
     captionSize: 20,
   };
   let cache = null;
+  /* 「用哪家」这四项另存一份。升级时还开着的旧版页面一存设置，就会拿它手上的老值整份盖掉（连 migrated6 记号一起没了）：
+     照着盖过的搬，自己后来选的「只用 DeepSeek」会被改掉；不搬，又退回升级前。有这一份就按它还原 */
+  const PICKS = 'tingkeben.picks6', PICK_KEYS = ['textProvider', 'classClaude', 'translateProvider', 'draftMode'];
+  function store() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(cache));
+      localStorage.setItem(PICKS, JSON.stringify(Object.fromEntries(PICK_KEYS.map(k => [k, cache[k]]))));
+    } catch (e) { /* 存不了就只留在内存 */ }
+  }
   function load() {
     if (cache) return cache;
     let saved = {};
@@ -296,11 +306,24 @@ const Settings = (() => {
       cache.migrated5 = true;
       try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) {}
     }
+    // 原来用 DeepSeek 的地方都改成先用 Claude，额度用完再自动换 DeepSeek。没填 Claude key 的，实际还是一直用 DeepSeek，和以前一样
+    if (!cache.migrated6) {
+      let mine = null; try { mine = JSON.parse(localStorage.getItem(PICKS)); } catch (e) {}
+      if (mine) Object.assign(cache, mine);
+      else {
+        cache.textProvider = 'claude'; cache.classClaude = true;
+        for (const k of ['translateProvider', 'draftMode']) if (cache[k] === 'deepseek') cache[k] = 'claude';
+      }
+      cache.migrated6 = true;
+      store();
+    }
     return cache;
   }
   function save(patch) {
+    const key = load().claudeKey;
     cache = Object.assign(load(), patch);
-    try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) { /* 存不了就只留在内存 */ }
+    store();
+    if (cache.claudeKey !== key && typeof Claude !== 'undefined') Claude.retryNow();   // 换了 key：上一个 key 说的「没额度了」不算数
     if (typeof Sync !== 'undefined') Sync.onSettings(patch);
     return cache;
   }
@@ -309,8 +332,9 @@ const Settings = (() => {
     if (e.key !== KEY || !cache || !e.newValue) return;
     let all, next;
     try { all = JSON.parse(e.newValue); next = all?.blockClassDeepSeek; } catch { return; }
-    // 在另一个标签页换了文字 AI 或模型、删了 Claude key、调低了花费上限：这一页也要马上照做（不跟的话，这一页下次存设置会把旧的写回去）
-    for (const k of ['textProvider', 'claudeKey', 'claudeMain', 'claudeFast', 'claudeDeep', 'claudeBudget', 'claudeBudgetOff', 'classClaude']) if (all && k in all) cache[k] = all[k];
+    // 在另一个标签页换了用哪家或模型、填了或删了 key、调低了花费上限：这一页也要马上照做（不跟的话，这一页下次存设置会把旧的写回去）。
+    // 没带 migrated6 的是还没更新的旧版页面存的：「用哪家」是升级前的老值，不跟
+    for (const k of ['textProvider', 'translateProvider', 'draftMode', 'deepseekKey', 'claudeKey', 'claudeMain', 'claudeFast', 'claudeDeep', 'claudeBudget', 'claudeBudgetOff', 'claudeResetDay', 'classClaude']) if (all && k in all && (all.migrated6 || !PICK_KEYS.includes(k))) cache[k] = all[k];
     if (typeof next !== 'boolean' || next === cache.blockClassDeepSeek) return;
     cache.blockClassDeepSeek = next;
     window.dispatchEvent(new Event('class-policy-change'));

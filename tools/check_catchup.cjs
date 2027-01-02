@@ -199,10 +199,11 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   assert.ok(CatchUp.why({ status: 401 }).includes('key')); assert.ok(CatchUp.why({ status: 402 }).includes('余额'));
   assert.ok(CatchUp.why({ status: 429 }).includes('太忙')); assert.ok(CatchUp.why({ net: true }).includes('连不上'));
   for (const e of [{ status: 401 }, { status: 403 }, { status: 402 }, { status: 429 }, { net: true }, new Error('Load failed'), null]) assert.ok(/[\u4e00-\u9fff]/.test(CatchUp.why(e)) && !/Load failed/.test(CatchUp.why(e)));
-  // 用 Claude 时说的是 Claude，到自己设的上限要说得出来
+  // 用 Claude 时说的是 Claude；没额度了（自己设的每月上限、或者 Claude 那边说没了）要说清楚下一步：填 DeepSeek key
   const cl = o => CatchUp.why({ provider: 'claude', ...o });
-  for (const o of [{ status: 401 }, { status: 402 }, { status: 403 }, { status: 429 }, { status: 529 }, { net: true }, { capped: true, status: 0 }]) assert.ok(cl(o).includes('Claude') && !/DeepSeek (不认|账户|这会儿)/.test(cl(o)), cl(o));
-  assert.match(cl({ capped: true }), /上限/); assert.match(cl({ status: 529 }), /太忙/);
+  for (const o of [{ status: 401 }, { status: 402 }, { status: 403 }, { status: 429 }, { status: 529 }, { net: true }, { capped: true, status: 0 }, { out: true, status: 402 }]) assert.ok(cl(o).includes('Claude') && !/DeepSeek (不认|账户|这会儿)/.test(cl(o)), cl(o));
+  for (const o of [{ capped: true }, { out: true, status: 400 }, { out: true, status: 402 }, { out: true, status: 429 }]) assert.match(cl(o), /额度用完了.*填一个 DeepSeek key/); assert.match(cl({ status: 529 }), /太忙/);
+  assert.equal(cl({ out: true, status: 402, partial: '- 在讲', message: 'Claude 写到一半说额度用完了，这次没写完。现在由 DeepSeek 顶着，再试一次就由它来写。' }), 'Claude 写到一半没额度了，再点一次就由 DeepSeek 来写。', 'DeepSeek key 填了的，不能又叫人去填');
   console.log('OK 取最近 90 秒的句子、术语、提示词、收拾回答、要不要新发请求、报错说人话');
 
   /* ====================================================================
@@ -357,7 +358,14 @@ const tap = (env, sess) => { const t = sess.confused(); return env.CatchUp.after
   sess.sec = 200; sess.segments.push({ id: 'r', t: 198, en: 'Yet another sentence.' }); tap(env, sess); call = env.calls[2];
   call.onThinking(''); await env.advance(28000); call.onText('在讲：半截'); await env.advance(2001);
   assert.equal(env.host.parts['.cu-msg'].textContent, '时间到了，只写到这里。已经记下位置，下课后可以在回看页用中文重讲。');
-  console.log('OK 会先想再写的模型：说「正在想」、多等到 30 秒，超时不怪网络');
+  // 等到一半 Claude 说没额度、换 DeepSeek 从头写：等第一个字的 15 秒重新算，不说「正在想」
+  {
+    const env = makeEnv(), sess = makeSess(); tap(env, sess); env.calls[0].onThinking(''); await env.advance(14000);
+    env.calls[0].onSwitch(); assert.ok(env.host._html.includes('正在看老师刚才') && !env.host._html.includes('正在想')); await env.advance(14000); assert.ok(!env.calls[0].signal.aborted, '换了以后还在等');
+    env.calls[0].onText('重点是折旧。'); env.calls[0].resolve('重点是折旧。'); await env.advance(10); assert.equal(sess.record.confused[0].catchup, '重点是折旧。');
+    const e2 = makeEnv(); tap(e2, makeSess()); await e2.advance(1000); e2.calls[0].onSwitch(); await e2.advance(15100); assert.ok(e2.calls[0].signal.aborted, '换了也不无限等');
+  }
+  console.log('OK 会先想再写的模型：说「正在想」、多等到 30 秒，超时不怪网络；中途换成 DeepSeek 时间重新算');
 
   // ---- 接口报错 / 中途断了 / 返回空的 ----
   for (const [err, want] of [[{ status: 401 }, 'DeepSeek 不认现在这个 key'], [{ status: 402 }, '余额不足'], [Object.assign(new Error('Load failed'), { net: true }), '连不上 DeepSeek'], [new TypeError('boom'), '这次没能写出中文要点。']]) {

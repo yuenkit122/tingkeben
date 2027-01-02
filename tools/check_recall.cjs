@@ -439,8 +439,8 @@ assert.match(src, /\(cite \? \(cite\.full \? Recall\.RULE_FULL : Recall\.RULE\) 
 // 2.9.0 审查后补的几处接线
 assert.ok(src.includes("if (!hit.searched) cite = null;"), '这门课没有带转写的录音：不加引用规则（R3-03）');
 assert.ok(/numberedRecs = async \(\) => Recall\.number\(\(await DB\.byIndex\('sessions', 'courseId', course\.id\)\)\.filter\(s => !\(typeof Todos !== 'undefined' && Todos\.isCopy && Todos\.isCopy\(s\)\)\)/.test(src), '云同步的冲突副本不参加编号和搜索（R3-06）');
-assert.ok(src.includes('cite.given = Recall.givenWith(cite.given, past, nowOf)'), '追问时把上文里核对过的出处并进这次的 given');
-assert.match(src, /cite = r\.cite \|\| null;[\s\S]{0,200}withPast\(\);\s*\n\s*\};[\s\S]{0,4000}await gather\(1 \/ 3\);/, '材料太长、缩减后重问：换了新材料以后要再并一次上文里的出处（页面上的走法在 check_features.py 里）');
+assert.ok(src.includes('cite.given = Recall.givenWith(cite.given, turns, nowOf)'), '追问时把上文里核对过的出处并进这次的 given');
+assert.match(src, /cite = r\.cite \|\| null;[\s\S]{0,260}withPast\(\);\s*\n\s*\};[\s\S]{0,4000}await gather\(1 \/ 3\);/, '材料太长、缩减后重问：换了新材料以后要再并一次上文里的出处（页面上的走法在 check_features.py 里）');
 assert.ok(src.includes('Recall.resolver(m.cites, citeIdx, m.citeT, !!m.pr)') && src.includes('m.citeT = Recall.citedTimes(m.content, cite.given)') && src.includes("cite.given = Recall.given(recTxt + '\\n' + tail)"), '回答里核对过的时间跟着回答存、显示时用它校验（D4）');
 assert.ok(src.includes('prev: prevs && prevs.length ? prevs : prev') && src.includes('before = asked.slice(0, -1)') && src.includes('prevs: before.slice(-3).reverse()'), '追问往回找最近 3 个问题（R3-08）');
 assert.match(src, /tail: `## 今天\\n\$\{new Date\(\)\.toLocaleString\('zh-CN'\)\}/, '「今天几点」每次都变，也放在最后');

@@ -305,7 +305,7 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
   /* ---------- 覆盖：写字的功能都走 AI.write，每一处都带着自己的编号 ---------- */
   const all = fs.readdirSync(REPO).filter(f => /\.js$/.test(f));
   const calls = all.flatMap(f => repo(f).split('\n').map((l, i) => [f, i + 1, l]).filter(x => (f === 'ai.js' ? /await write\('/ : /AI\.write\((?:'|deeper)/).test(x[2])));
-  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (textAI().id !== 'claude') return AI.deepseekStream(ds);", "return g.ds ? AI.deepseekStream(ds) : AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
+  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (now.id !== 'claude') { if (now.spare) swap(); return AI.deepseekStream(ds); }", 'return AI.deepseekStream(ds);', "return g.ds ? AI.deepseekStream(ds) : AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
   // 唯一的例外：Claude 出错时学生自己点「用 DeepSeek 重答」。只有那个按钮会带 ds，而且配了 DeepSeek 的 key 才有这个按钮
   ok((repo('study.js').match(/ds: true/g) || []).length === 2 && repo('study.js').includes("else if (act === 'redo-ds') redoLast({ ds: true });") && /dsReady\(\) \? '<button[^>]*data-act="redo-ds"/.test(repo('study.js')), '除了「用 DeepSeek 重答」，别处不许带 ds');
   // 按出现顺序写明每一处归哪条管；多一处、少一处都会报错

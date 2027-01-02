@@ -275,6 +275,7 @@ const Brief = (() => {
           system: p.system, user: p.user, json: true, thinking: false, maxTokens: MAX_OUT, purpose: 'brief', signal: dog.signal,
           onText: t => { dog.feed(); job.len(String(t || '').length); },
           onAlive: dog.feed,
+          onSwitch: dog.arm,   // Claude 没额度，换 DeepSeek 从头写：时间也从头算
           onFinish: why => { cut = why === 'length'; },
         }), dog.lost]).catch(e => { if (dog.timedOut()) throw new Error(TIMED_OUT); throw e; });
       };
@@ -317,7 +318,8 @@ const Brief = (() => {
         // net：没连上、连接中途断了、或者等太久没回应——对方没有明确回一个出错的状态码。下课自动整理时切到后台 / 断网的失败就是这一类，
         // 页面据此决定回到前台后要不要自己再整理一次；key 不对、余额不足、服务出错这些明确的报错，再试也是白花一次钱，不带这个记号
         const net = !aborted && !!e && (e.net === true || e.message === TIMED_OUT);
-        emit({ id, error: aborted ? '已经停下来了，没有改动原来的速览' : String((e && e.message) || e || '出错了，再点一次试试'), aborted, net });
+        // spent：Claude 没额度、又没有 DeepSeek 顶着，再点一次也没用
+        emit({ id, error: aborted ? '已经停下来了，没有改动原来的速览' : String((e && e.message) || e || '出错了，再点一次试试'), aborted, net, spent: !!(e && (e.out || e.capped)) && !hasKey() });
         throw e;
       });
     if (id != null) running.set(id, p);
@@ -385,8 +387,9 @@ const Brief = (() => {
     const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，一般十几秒。可以先看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
     if (!b) {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
-      const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${/Claude/.test(who().need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
-      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">✨ 课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${who().id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
+      const ai = who(), spent = !key && ai.id === 'claude';   // Claude 填了 key、只是没额度，又没有 DeepSeek 顶：说清楚为什么、填什么
+      const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${spent ? '去设置填 DeepSeek key' : /Claude/.test(ai.need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
+      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">✨ 课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${spent ? E(ai.need) : ai.id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';

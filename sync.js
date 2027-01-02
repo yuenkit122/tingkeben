@@ -658,16 +658,26 @@ const Sync = (() => {
 
   /* 两台设备之间搬设置（API key 等），通过剪贴板 / 隔空投送 */
   const MOVE_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'r2Account', 'r2KeyId', 'r2Secret', 'r2Bucket', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'translatePace', 'draftMode'];
-  function exportSettings() { const s = Settings.load(); const o = {}; MOVE_KEYS.forEach(k => { if (s[k]) o[k] = s[k]; }); return 'TKB1:' + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); }
+  /* 还没更新的设备不认「claude」这个值（翻译会变成模型池、草稿会没有），所以给它们看的写成 DeepSeek，没填 DeepSeek key 就写免费的那种；
+     真正的选择另放在 picks 里，新版先看它 */
+  function forOld(o, s) {
+    const picks = {};
+    for (const [k, free] of [['translateProvider', 'pool'], ['draftMode', 'free']]) if (o[k] === 'claude') { picks[k] = o[k]; o[k] = String(s.deepseekKey || '').trim() ? 'deepseek' : free; }
+    return picks;
+  }
+  function exportSettings() { const s = Settings.load(); const o = { migrated6: true }; MOVE_KEYS.forEach(k => { if (s[k]) o[k] = s[k]; }); o.picks = forOld(o, s); return 'TKB1:' + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); }
+  /* 旧版设备存的「DeepSeek」（翻译方式、草稿）：那时付费的只有它，放到现在就是「先 Claude，没额度再换 DeepSeek」。
+     新版存的带着 migrated6 记号，是自己选的，照收；本机自己选了 DeepSeek 的也不动 */
+  const fromOld = (k, value, marked) => (!marked && value === 'deepseek' && /^(translateProvider|draftMode)$/.test(k) && Settings.load()[k] !== 'deepseek' ? 'claude' : value);
   function importSettings(code) {
     const t = String(code).trim().replace(/^TKB1:/, '');
     const o = JSON.parse(decodeURIComponent(escape(atob(t))));
-    const patch = {}; MOVE_KEYS.forEach(k => { if (o[k]) patch[k] = o[k]; });
+    const patch = {}; MOVE_KEYS.forEach(k => { if (o[k]) patch[k] = (o.picks && o.picks[k]) || fromOld(k, o[k], o.migrated6); });
     Settings.save(patch); return Object.keys(patch).length;
   }
 
   /* ---------- 听课本云服务：密码登录 + 云端保管 API key ---------- */
-  // Claude 只带 key。用哪家、哪个模型、花费上限每台设备各自定，不然一台换了 Claude，另一台会跟着开始花钱
+  // Claude 只带 key。用哪家、哪个模型、每月上限和哪天重新算，每台设备各自定：花费本来就是每台各记各的
   const VAULT_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'liveMode', 'translatePace', 'draftMode', 'translateProvider', 'poolFallback', 'maxWaitSec', 'dsPriceIn', 'dsPriceHit', 'dsPriceOut'];
   /* 账号：云服务的主人只用密码；朋友用邀请码注册自己的用户名和密码，数据各存各的 */
   const login = (url, password, name) => enter(url, '/login', { password, name: String(name || '').trim().toLowerCase() });
@@ -729,7 +739,7 @@ const Sync = (() => {
     if (!v || !v.settings) return false;
     const s = Settings.load(), patch = {};
     VAULT_KEYS.forEach(k => {
-      const value = v.settings[k];
+      const value = (v.picks && v.picks[k]) || fromOld(k, v.settings[k], v.migrated6);
       if (value !== undefined && value !== '' && value !== s[k]) patch[k] = value;
     });
     vaultMute = true;
@@ -740,7 +750,7 @@ const Sync = (() => {
   async function uploadSettings() {
     const s = Settings.load(), data = {};
     for (const k of VAULT_KEYS) if (s[k] !== undefined) data[k] = s[k];
-    await putJSON('tingkeben/vault.json', { at: Date.now(), settings: data });
+    await putJSON('tingkeben/vault.json', { at: Date.now(), migrated6: true, picks: forOld(data, s), settings: data });
   }
   // 第一次由用户选定覆盖方向，下载不到配置时不能擅自改成上传。
   async function enableVault(direction) {

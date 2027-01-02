@@ -79,6 +79,9 @@ def check(browser, device, width, height, snapshot=None):
       Settings.save({deepseekKey:'simulated'});
       $('#l-start').click();
       if (State.startingCapture || State.live) throw Error('只用 DeepSeek 与本机限制冲突');
+      Settings.save({translateProvider:'claude'});
+      $('#l-start').click();
+      if (State.startingCapture || State.live) throw Error('只用 Claude Haiku，但没填 Claude key、DeepSeek 又被限制，仍开录');
       Settings.save({translateProvider:'pool'});
       window.starts=0;
       AudioCapture.prototype.start=async function(){starts++;this.stop=()=>{}};

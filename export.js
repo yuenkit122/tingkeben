@@ -351,8 +351,10 @@ const ExportPack = (() => {
     const src = m.files.reduce((n, f) => n + (f.text || '').length, 0) + m.notes.reduce((n, x) => n + (x.markdown || '').length, 0);
     // 材料特别多时先提醒一句：可能超过 AI 一次能读的量（真超了会报错），也更贵、更慢
     try { const all = handoutPrompt(m, opts).length; if (all > 400000) toast(`这次选的材料很多（约 ${Math.round(all / 10000)} 万字），会比较慢、比较贵；如果失败，少选几份分开做。`, 8000); } catch (e) {}
-    job.phase('正在连接 ' + AI.textAI().label, 0, .04, { expectSec: 3 });
     let phase = 0;
+    // p = 现在由谁来写。Claude 没额度、中途换成 DeepSeek 时再叫一次：进度从头来，存进笔记时的署名也跟着改
+    const by = p => { run.by = p.label + ' ' + p.name; run.think = ''; phase = 0; job.phase('正在连接 ' + p.label, 0, .04, { expectSec: 3 }).sub(''); };
+    by(AI.writer());
     (async () => {
       let text = '', err = null;
       try {
@@ -362,7 +364,7 @@ const ExportPack = (() => {
           sessions: m.sessions.map(x => ({ title: x.title, text: transcriptOf(x), marks: marksOf(x), confused: confusedOf(x) })),
           notes: m.notes.map(n => ({ title: n.title, text: noteBody(n) })),
         }), {
-          system: SYSTEM(opts.lang), user: handoutPrompt(m, opts), signal: ctl.signal, purpose: 'notes',
+          system: SYSTEM(opts.lang), user: handoutPrompt(m, opts), signal: ctl.signal, purpose: 'notes', onSwitch: by,
           onThinking: t => { if (!phase) { phase = 1; job.phase('正在对照课件、录音和笔记', .04, .3, { expectLen: 5000 }); } run.think = t; job.len(t.length).sub(`已思考 ${t.length} 字`); },
           onText: t => { if (phase < 2) { phase = 2; job.phase('正在写讲义', .3, .98, { expectLen: Math.max(5000, Math.min(16000, src * .7)) }); } run.text = t; job.len(t.length).sub(`已写 ${t.length} 字`); run.repaint && run.repaint(); },
         });
@@ -371,8 +373,8 @@ const ExportPack = (() => {
       if (running === run) running = null;
       const stopped = err && err.name === 'AbortError';
       if (!String(text).trim()) { toast(stopped ? '已停止' : '讲义没写成：' + (err ? err.message : '没有内容'), 6000); if (run.repaint) open({ course: m.course, fileIds: m.files.map(f => f.id), noteIds: m.notes.map(n => n.id) }); return; }
-      last = { kind: 'handout', title: opts.title, markdown: cleanMd(text), meta: metaLine(m), courseId: m.course.id, partial: !!err };
-      if (err && !stopped) toast('写到一半断了（' + String(err.message).slice(0, 60) + '），已写的部分保留着', 7000);
+      last = { kind: 'handout', title: opts.title, markdown: cleanMd(text), meta: metaLine(m), courseId: m.course.id, partial: !!err, model: run.by };
+      if (err && !stopped) toast('写到一半断了：' + String(err.message).slice(0, 200).replace(/。$/, '') + '。已写的部分保留着', 9000);
       // 窗口还开着就直接换成结果；关掉了就提示一声，再点「导出学习资料」能打开
       if (run.repaint || $('#modal').hidden) showResult();
       else toast('学习讲义写好了：' + opts.title + '。点「导出学习资料」打开', 6000);
@@ -428,7 +430,7 @@ const ExportPack = (() => {
       const pdf = $('#xp-pdf', box); if (pdf) pdf.onclick = () => printMd(r);
       const op = $('#xp-open', box); if (op) op.onclick = () => close();
       const sv = $('#xp-save', box); if (sv) sv.onclick = async () => {
-        const n = { id: DB.uid('n_'), courseId: r.courseId, createdAt: Date.now(), title: r.title, markdown: r.markdown, status: 'done', sourceFileIds: [], aiFiles: [], model: (p => p.label + ' ' + p.name)(AI.writer()), handout: true };
+        const n = { id: DB.uid('n_'), courseId: r.courseId, createdAt: Date.now(), title: r.title, markdown: r.markdown, status: 'done', sourceFileIds: [], aiFiles: [], model: r.model, handout: true };
         await DB.put('notes', n); r.savedId = n.id;
         toast('已存进这门课的笔记'); showResult();
       };

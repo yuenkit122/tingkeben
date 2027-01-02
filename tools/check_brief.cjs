@@ -555,6 +555,8 @@ const goodRaw = () => ({
     assert.ok(quiet1 && quiet1 !== quiet0, '来了心跳 / 思考内容：45 秒的表要重新算');
     assert.equal(timers.find(t => t.ms === 240000), hard0, '这次请求 4 分钟的表不因为心跳往后推');
     assert.equal(timers.length, 2);
+    live.opts.onSwitch();
+    assert.ok(timers.length === 2 && !timers.includes(hard0) && !timers.includes(quiet1), 'Claude 没额度、换 DeepSeek 从头写：两个表都从头算');
     live.res(JSON.stringify(goodRaw()));
     b = await p;
     assert.equal(b.chapters.length, 3, '排了一阵队以后照常整理出来'); assert.equal(timers.length, 0);
@@ -658,6 +660,10 @@ const goodRaw = () => ({
   await fail(e => { e.reply = () => { throw new Error('连不上 DeepSeek（Failed to fetch）。检查网络'); }; }, /连不上 DeepSeek/, 1);
   // 失败事件里的 net 记号：只有「没连上 / 连接中途断了 / 等太久」才带（ai.js 给这类错误标了 net）。页面靠它决定下课自动整理失败后要不要回到前台自己再试一次；
   // 接口明确报错（带状态码）、AI 回的东西不能用、录音没了这些，再试也是白花钱，都不带
+  // Claude 没额度、又没有 DeepSeek 顶着：带 spent，页面不再叫人「再点一次」；有 DeepSeek 顶着的（写到一半才没额度）再点就行，不带
+  for (const [more, want] of [[{ settings: { textProvider: 'deepseek', deepseekKey: '' } }, true], [{}, false]]) {
+    const { e } = await fail(x => { x.reply = () => { Object.assign(x.settings, more.settings); throw Object.assign(new Error('Claude 说额度用完了。'), { out: true, status: 402 }); }; }, /额度用完了/, 1); assert.equal(e.events[0].detail.spent, want);
+  }
   const netOf = async setup => (await fail(setup, /./, 1)).e.events[0].detail.net;
   assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('连不上 DeepSeek（Failed to fetch）。检查网络'), { status: 0, net: true }); }; }), true, '没连上要带 net');
   assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('和 DeepSeek 的连接中途断了（网络不稳？）。'), { status: 0, net: true }); }; }), true, '中途断了要带 net');
