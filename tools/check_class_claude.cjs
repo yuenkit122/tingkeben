@@ -114,8 +114,19 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
     p = load(ON, (w, o, n) => (n === 1 ? hang(w, o) : haiku(GOOD))); r = await p.tr({ hedge: true }); assert.equal(p.who(), 'haiku haiku'); assert.match(r.provider, /Haiku/); assert.ok(!p.row().cooling, '自己陪自己不罚');
     p = load(ON, hang); await fails(p.tr({ hedge: true })); assert.equal(p.sent.length, 2); await p.advance(1900); assert.ok(!p.row().cooling, '两份都没成只算一次：从头一份失败起歇 3 秒');
     p = load(ON, hang); await fails(p.tr()); assert.equal(p.sent.length, 1, '课后补翻不抢跑');
+    // 付费来陪跑的输了马上停（少花几个字的钱）；免费的陪跑要留到领跑的写完
+    const first = (t, all) => { let done = false; const s = stream([]); s.body.getReader = () => ({ read: () => new Promise(res => p.setTimeout(() => { if (done) return res({ done: true }); done = true; res({ value: new TextEncoder().encode(sse([{ choices: [{ delta: { content: all } }] }])[0]), done: false }); }, t)), cancel: async () => {}, releaseLock() {} }); return s; };
+    p = load({ ...ON, groqKey: 'g' }, (w, o) => (w === 'groq' ? first(1500, GOOD) : hang(w, o))); const job = p.AI.translateBatch(ask({ hedge: true })); await p.advance(1600); assert.equal(p.who(), 'groq haiku'); assert.ok(p.sent[1].signal.aborted, '第一家一出字，付费的就停'); assert.match((await p.go(job)).provider, /Groq/);
   }
-  console.log('OK 只剩 Haiku 时出错只歇 3 秒、key 不对不放宽；陪跑先找别家免费的，再找 Haiku，它自己慢就再发一份');
+  // 出错时给的办法要对得上：课堂翻译的 Haiku 归它自己的开关管，换「文字 AI」、换模型都没用
+  {
+    for (const [status, type, msg] of [[400, 'invalid_request_error', 'x'], [400, 'x', 'credit balance is too low'], [403, 'permission_error', 'x'], [403, 'x', 'region'], [404, 'not_found_error', 'model: claude-haiku-5-5'], [500, 'api_error', 'x'], [529, 'overloaded_error', 'x']]) {
+      const p = load(ON, () => no(status, type, msg)), e = await fails(p.tr()); assert.ok(!/文字 AI 用哪家|换一个模型/.test(e.message), status + '：' + e.message); assert.match(e.message, /课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉/); const last = p.Claude.lastError().message; assert.ok(!/文字 AI 用哪家|换一个模型/.test(last) && /关掉/.test(last), '设置里「最近一次出错」也一样：' + last);
+      const q = load(ON, () => no(status, type, msg)); q.Claude.cfg.backoff = [10, 10]; const t = await fails(q.go(q.Claude.send({ model: 'claude-haiku-5-5', max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'x' }] }, { purpose: 'chat' }))); assert.ok(!/课堂翻译/.test(t.message), '别的用途说法不变');
+    }
+    assert.ok(read('app.js').includes('免费的忙不过来时用 Claude Haiku'), '提示里说的开关名字要和设置里的一样');
+  }
+  console.log('OK 只剩 Haiku 时出错只歇 3 秒、key 不对不放宽；陪跑先找别家免费的，再找 Haiku，它自己慢就再发一份；输了马上停；报错时说的是它自己的开关');
 
   // 8. 默认关、不跟着搬到别的设备、别的标签页改了要跟上；花费页和提示里的字
   {

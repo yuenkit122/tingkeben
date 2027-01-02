@@ -219,11 +219,38 @@ def check(browser, device, width, height, snapshot=None):
     run("State.live.transcriber.onStatus('live')")
     assert p.is_hidden('#l-err')
     run("$('#toast').hidden=true")
-    click('#dk-stop')
-    p.wait_for_function("State.live===null")
+    # 停止时存储满了：说清楚还差多少秒，能再试；窗口关掉声音也还在，存上以后缺口划掉。工作台和录音页两个停止按钮都要有
+    def full_disk(stop):
+        run('''()=>{const real=DB.put;window.diskFull=true;
+          DB.put=(t,o,...r)=>t==='audio'&&diskFull?Promise.reject(Object.assign(Error('满了'),{name:'QuotaExceededError'})):real.call(DB,t,o,...r);
+          window.diskBack=()=>{DB.put=real};
+          const s=State.live;window.sid=s.record.id;s.newSamples+=16000*40;s.audioChunks.push(new Int16Array(16000*40).fill(500));}''')
+        click(stop)
+        p.wait_for_function("State.live===null", timeout=15000)
+        wait('#ua-try')
+        assert p.inner_text('#ua-n').startswith('40 秒') and '先别关这一页' in p.inner_text('#modal-box')
+        click('#ua-try')
+        p.wait_for_function("document.querySelector('#ua-msg').textContent.includes('还是存不进去')")
+        assert p.is_enabled('#ua-try') and run("dispatchEvent(new Event('beforeunload',{cancelable:true}))") is False
+        assert run("DB.get('sessions',sid).then(r=>r.audioHoles.length)") == 1
+        shot('unsaved')
+        run('diskFull=false')
+        click('#ua-try')
+        wait('#modal', state='hidden')
+        assert '都存好了' in p.inner_text('#toast') and run("dispatchEvent(new Event('beforeunload',{cancelable:true}))") is True
+        assert run("DB.get('sessions',sid).then(r=>!r.audioHoles)")
+        assert run("DB.all('audio').then(a=>a.filter(x=>x.sessionId===sid).reduce((n,x)=>n+(x.blob?.size||0),0))") == 16000 * 40 * 2
+        run("diskBack();document.querySelector('#toast').hidden=true")
+
+    full_disk('#dk-stop')
+    run("location.hash='live-c'")
+    wait('#l-start')
+    click('#l-start')
+    wait('#l-stop')
+    full_disk('#l-stop')
     assert not errors, errors
     ctx.close()
-    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻、断线横幅自动收起、麦克风失效后状态不回绿、工作台静音提醒')
+    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻、断线横幅自动收起、麦克风失效后状态不回绿、工作台静音提醒、停止时没存进去的录音能再存')
 
 
 if __name__ == '__main__':

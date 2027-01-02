@@ -32,7 +32,7 @@ const off = (...keep) => Object.fromEntries(['groq', 'groq2', 'gemini', 'gemini2
 const DONE = '\n###\n{"items":[],"terms":[]}';
 
 /* plan(家, 第几次请求) 说明这次请求怎么表现：
-   { at: [[毫秒, 文字], …] } 按时间吐字，吐完就结束 | { at, die: 毫秒 } 到点断掉 | { status, msg } 报错 | { hang: true } 一直不回 | { net: true } 连不上
+   { at: [[毫秒, 文字], …] } 按时间吐字，吐完就结束 | { at, die: 毫秒 } 到点断掉 | { status, msg, raw } 报错（raw：接口回的不是 JSON，比如网页） | { hang: true } 一直不回 | { net: true } 连不上
    deaf：被取消了也照样吐字（模拟取消不及时） */
 function world(plan, { settings = {}, flags, live = {}, realPerf } = {}) {
   const c = clockwork(START), store = new Map(), calls = [], notes = [];
@@ -53,7 +53,7 @@ function world(plan, { settings = {}, flags, live = {}, realPerf } = {}) {
         const fail = e => { if (over) return; over = true; if (ctrl) { try { ctrl.error(e); } catch (x) {} } else reject(e); };
         o.signal.addEventListener('abort', () => { call.aborted = true; if (!p.deaf) fail(abortErr()); });
         if (p.net) return fail(new TypeError('Load failed'));
-        if (p.status) return c.setTimeout(() => { if (!over) { over = true; resolve(new Response(JSON.stringify({ error: { message: p.msg || 'error' } }), { status: p.status })); } }, p.after || 100);
+        if (p.status) return c.setTimeout(() => { if (!over) { over = true; resolve(new Response(p.raw ?? JSON.stringify({ error: { message: p.msg || 'error' } }), { status: p.status })); } }, p.after || 100);
         if (p.hang) return;
         const enc = new TextEncoder(), line = t => enc.encode('data: ' + JSON.stringify(gem ? { candidates: [{ content: { parts: [{ text: t }] } }] } : { choices: [{ delta: { content: t } }] }) + '\n\n');
         const open = () => { if (!ctrl) resolve(new Response(new ReadableStream({ start(x) { ctrl = x; } }))); };
@@ -88,19 +88,34 @@ const slowGroq = (rest = {}) => id => (id === 'groq' ? { hang: true } : rest[id]
     const u = world(id => (/^gemini/.test(id) ? { hang: true } : say(300, id)), { settings: { poolOff: off('gemini', 'gemini2', 'gemini3') } });
     u.ask(); await u.advance(1300); assert.equal(u.ids(), 'gemini', '只剩同一家公司的：不抢');
   }
-  // 2. 谁先出字用谁：另一家马上停、之后吐的字不上屏、只交一次、两家各记一次
+  // 2. 谁先出字用谁：领跑的写完、核对过，另一家才停；它吐的字不上屏、只交一次、两家各记一次
   {
     const w = world(id => (id === 'groq' ? { deaf: true, at: [[2000, '<s0> 迟到的字'], [2500, '还在写' + DONE]] } : { at: [[300, '<s0> 先'], [600, '到的' + DONE]] }));
-    const j = w.ask(); await w.advance(1500); assert.ok(w.calls[0].aborted, '第二家一出字，第一家就停掉'); assert.ok(!w.calls[1].aborted);
-    await w.advance(5000); assert.equal(j.n, 1); assert.equal(j.r.items[0].zh, '先到的'); assert.deepEqual([...new Set(j.seen)], ['先', '先到的'], '停掉的那家之后吐的字一个都不上屏');
+    const j = w.ask(); await w.advance(1700); assert.ok(!w.calls[0].aborted, '领跑的还没写完：慢的那家先留着'); await w.advance(200); assert.ok(w.calls[0].aborted, '领跑的写完、没问题，另一家就停掉'); assert.ok(!w.calls[1].aborted);
+    await w.advance(5000); assert.equal(j.n, 1); assert.equal(j.r.items[0].zh, '先到的'); assert.deepEqual([...new Set(j.seen)], ['先', '先到的'], '慢的那家吐的字一个都不上屏');
     const u = JSON.parse(w.store.get('tingkeben.usage')); assert.equal(u.n.groq, 1); assert.equal(u.g.n.gemini, 1, '两家各记一次');
     assert.ok(!w.cooling('groq'), '输一次不罚');
-    // 取消得不及时的那家，在领跑的断了以后才吐字：照样不认，等新叫来的那家
+    // 领跑的半路断了，慢的那家还在写：直接接着用它的，不用重新叫
     const z = world((id, n) => (id === 'groq' ? (n === 1 ? { deaf: true, at: [[2000, '<s0> 迟到的字' + DONE]] } : say(1000, '重新找它')) : { at: [[300, '<s0> 先']], die: 500 }), { settings: { poolOff: off('groq', 'gemini') } });
-    const y = z.ask(); await z.advance(6000); assert.equal(z.ids(), 'groq gemini groq', '慢了一步被停掉的没出过错，还能再找它'); assert.ok(!y.seen.includes('迟到的字')); assert.equal(y.r.items[0].zh, '重新找它');
+    const y = z.ask(); await z.advance(6000); assert.equal(z.ids(), 'groq gemini'); assert.equal(y.r.items[0].zh, '迟到的字');
+    // 那家也还没出字：不干等，马上再叫第三家
+    const x = world(id => (id === 'groq' ? { hang: true } : id === 'gemini' ? { at: [[300, '<s0> 先']], die: 500 } : say(300, id)), { settings: { poolOff: off('groq', 'gemini', 'gemini2') } }), q = x.ask(); await x.advance(1750); assert.equal(x.ids(), 'groq gemini gemini2', '领跑的一断就叫'); await x.advance(1000); assert.equal(q.r.items[0].zh, 'gemini2');
     assert.deepEqual(w.notes.map(x => x[0]), ['hedge', 'first:gemini', 'hedgeWin']); assert.equal(w.notes[1][1], 300);
   }
-  console.log('OK 抢跑：1.2 秒没出字才叫另一家公司，先出字的用，另一家马上停、不再上屏，各记一次');
+  console.log('OK 抢跑：1.2 秒没出字才叫另一家公司，先出字的用，写完核对过才停另一家，它的字不上屏，各记一次');
+  {
+    // 先翻好的那家数字翻错了：慢的那家翻对了就用它的，不把整批作废
+    const items = [{ id: 's0', en: 'Worth 30 marks.' }], bad = say(300, '值 50 分'), w = world(id => (id === 'groq' ? say(2500, '值 30 分') : bad)), j = w.ask({ items }); await w.advance(4000);
+    assert.equal(w.ids(), 'groq gemini'); assert.equal(j.r?.items[0].zh, '值 30 分'); assert.match(j.r.provider, /Groq/);
+    const v = world(id => (id === 'groq' ? say(2500, '值 20 分') : bad)), k = v.ask({ items }); await v.advance(4000); assert.ok(k.e.invalidTranslation, '两家都翻错：照旧报出去'); assert.equal(v.ids(), 'groq gemini');
+    // 先翻好的漏了一句：只拿慢的那家来补漏的那句，已经上屏的不换、不消失；每句记着是谁翻的
+    const two = [{ id: 's0', en: 'First.' }, { id: 's1', en: 'Second.' }], seen = [], a = world(id => (id === 'groq' ? { at: [[2000, '<s0> 慢一'], [2500, '\n<s1> 慢二' + DONE]] } : say(300, '快一'))), b = a.ask({ items: two, onPartial: z => seen.push({ ...z }) }); await a.advance(4000);
+    assert.equal(a.ids(), 'groq gemini'); assert.equal(b.r.items.map(x => x.id + x.zh).join(), 's0快一,s1慢二'); assert.match(b.r.items[1].by, /Groq/); assert.ok(seen.every(z => z.s0 === '快一'), JSON.stringify(seen)); assert.ok(seen.some(z => z.s1 === '慢二'));
+    // 慢的那家不成了（断掉、翻错、一直不回），或者本来就没有另一家在翻：交出已经翻好的，不多等、不作废
+    for (const slow of [{ at: [[2000, '<s0> 慢']], die: 2500 }, { at: [[2500, '###']] }, { hang: true }]) { const c = world(id => (id === 'groq' ? slow : say(300, '快一')), { settings: { poolOff: off('groq', 'gemini') } }), d = c.ask({ items: two }); await c.advance(4200); assert.equal(d.r?.items.map(x => x.zh).join(), '快一'); assert.equal(d.n, 1); }
+    const e = world(() => say(300, '快一')), f = e.ask({ items: two }); await e.advance(400); assert.equal(f.r.items.length, 1); assert.equal(e.ids(), 'groq', '漏句不另外多花一次');
+  }
+  console.log('OK 先翻好的那家数字翻错、漏了句子：用慢的那家补上，已经上屏的不变；慢的也不成就交出翻好的');
 
   // 3. 领跑的半路断了：换一家接上，屏上的字不变短、不变空（真的 live.js）
   for (const flags of [undefined, { hedge: 0 }]) {
@@ -186,6 +201,14 @@ const slowGroq = (rest = {}) => id => (id === 'groq' ? { hang: true } : rest[id]
     w.S.gmPool1 = 'my-model'; assert.ok(!w.cooling('gemini') && !w.row('gemini').gone); w.ask(); await w.advance(1000); assert.match(w.ids(), /gemini2 my-model/, '改了型号马上能用');
     const k = world(() => ({ status: 404, msg: 'model not found' }), { settings: { poolOff: off('gemini', 'gemini2') } }); k.ask(); await k.advance(1000); await k.advance(30e3); assert.ok(k.cooling('gemini') && k.cooling('gemini2'), '整批都是下架：也不缩回 20 秒'); k.S.geminiKey = 'new'; assert.ok(!k.cooling('gemini') && !k.cooling('gemini2'), '换了 key 马上能用');
     const d = world(() => ({ status: 429, msg: 'Limit per day' }), { settings: { poolOff: off('gemini2') } }); d.ask(); await d.advance(3600e3); assert.ok(d.cooling('gemini2')); d.S.geminiKey = 'another'; assert.ok(!d.cooling('gemini2'), '今天的额度用完，换一个账号的 key 马上能用');
+    // 校园网登录页、网关吐的 404 网页：不是型号没了，照别的出错歇 20 秒就再试。接口没提型号的 404 也一样
+    for (const p of [{ raw: '<html><head><title>404 Not Found</title></head><body>no such model page</body></html>' }, { raw: '404 page not found' }, { msg: 'Requested entity was not found.' }]) { let n = 0; const h = world(id => (id === 'gemini' && !n++ ? { status: 404, ...p } : say(300, id)), { settings: { poolOff: off('gemini', 'gemini2') } }); h.ask(); await h.advance(1000); assert.ok(h.cooling('gemini') && !h.row('gemini').gone); await h.advance(21e3); assert.ok(!h.cooling('gemini')); h.ask(); await h.advance(1000); assert.equal(h.ids(), 'gemini gemini2 gemini'); }
+    // 设置里点「测试」翻通了：马上放出来
+    w.S.gmPool1 = ''; const t = world((id, n) => (n === 1 ? { status: 404, msg: 'model not found' } : say(300, id)), { settings: { poolOff: off('gemini2') } }); t.ask(); await t.advance(1000); assert.ok(t.row('gemini2').gone); t.AI.revive('gemini2'); assert.ok(!t.cooling('gemini2') && !t.row('gemini2').gone); const tt = t.ask(); await t.advance(1000); assert.ok(tt.r);
+    // 开着的几家型号全没了：说清楚要换型号，不说成「暂时受限」；换好以后自己接着翻
+    const errs = [], g = world(id => (/^mine/.test(id) ? say(300, 'mine\n<s1> mine') : { status: 404, msg: 'model not found' }), { settings: { poolOff: off('gemini', 'gemini2') }, live: { onError: m => errs.push(m) } }), s = g.begin(); s.onFinalText('First sentence here.'); await g.advance(3000);
+    assert.ok(errs.length && errs.every(m => /型号/.test(m) && /换一个/.test(m)), errs.join()); assert.equal(g.ids(), 'gemini gemini2', '不反复白撞'); g.S.gmPool1 = 'mine'; s.onFinalText('Second sentence here.'); await g.advance(8000); assert.equal(s.segments.map(x => x.zh).join(), 'mine,mine', '换好型号，前面没翻的也自己补上'); assert.equal(errs.length, 1, '提醒只弹一次');
+    g.S.gmPool1 = ''; s.onFinalText('Third sentence here.'); await g.advance(3000); s.stopped = true; await g.advance(6000); assert.equal(s.segments[2].status, 'failed', '停止录音：不干等，标成没翻成，课后能补翻'); s.closed = true;
     const o = world(id => (id === 'gemini' ? { status: 404, msg: 'model not found' } : say(300, id)), { flags: { quota: 0 }, settings: { poolOff: off('gemini', 'gemini2') } }); o.ask(); await o.advance(21e3); assert.ok(!o.cooling('gemini'), '开关关掉：照旧 20 秒');
   }
   {
@@ -194,14 +217,16 @@ const slowGroq = (rest = {}) => id => (id === 'groq' ? { hang: true } : rest[id]
     const old = world(id => say(100, id), { settings: { poolOff: off('groq', 'gemini2') } }); old.store.set('tingkeben.usage', JSON.stringify({ date: new old.Date().toDateString(), n: { groq: 970, gemini2: 485 } })); const e = old.ask(); await old.advance(1000); assert.equal(old.ids(), 'gemini2', '旧格式：Gemini 当成新的一天，Groq 照旧'); assert.ok(e.r);
     const z = world(id => say(100, id), { settings: { groqKey: '', geminiKey: '', cerebrasKey: 'k' } }), f = z.ask(); await z.advance(500); assert.equal(f.e.status, 401); assert.equal(z.calls.length, 0, 'Cerebras 没填型号：当没启用'); z.S.cerebrasModel = 'mine'; z.ask(); await z.advance(500); assert.equal(z.ids(), 'mine');
   }
-  console.log('OK 型号下架歇 6 小时、换型号或 key 马上能用；Gemini 按太平洋日期清零；Cerebras 没填型号就跳过');
+  console.log('OK 型号下架歇 6 小时、换型号或 key 马上能用、测试翻通就放出来、全没了会说清楚；网页式的 404 不算下架；Gemini 按太平洋日期清零；Cerebras 没填型号就跳过');
 
   // 8. 中途打开「课堂翻译不用 DeepSeek」；外面取消
   {
     const w = world(() => { w.S.blockClassDeepSeek = true; return { status: 503, msg: 'busy' }; }, { settings: { groqKey: '', poolOff: off('gemini2'), deepseekKey: 'k', poolFallback: 'deepseek' } }), j = w.ask(); await w.advance(3000); assert.equal(w.ids(), 'gemini2', '中途打开限制：不再发 DeepSeek'); assert.ok(j.e);
+    // 等第一家的时候改成「只用 DeepSeek」：不再叫别家陪跑、不再往下换别家，这一批转给 DeepSeek
+    for (const first of [{ hang: true }, { status: 503, msg: 'busy', after: 900 }]) { const x = world((id, n) => (id === 'groq' ? first : say(300, id)), { settings: { deepseekKey: 'k' } }), y = x.ask(); await x.advance(500); x.S.translateProvider = 'deepseek'; await x.advance(8000); assert.equal(x.ids(), 'groq deepseek'); assert.equal(y.r?.items[0].zh, 'deepseek'); }
     const v = world(() => ({ hang: true })), ctl = new AbortController(), k = v.ask({ signal: ctl.signal }); await v.advance(1500); assert.equal(v.calls.length, 2); ctl.abort(); await v.advance(10); assert.equal(k.e.name, 'AbortError'); assert.ok(v.calls.every(x => x.aborted), '两架都停'); await v.advance(20e3); assert.equal(v.calls.length, 2); assert.ok(!v.cooling('groq') && !v.cooling('gemini'), '取消不算出错');
   }
-  console.log('OK 中途打开「课堂翻译不用 DeepSeek」不再发 DeepSeek；外面取消时两架都停');
+  console.log('OK 中途打开「课堂翻译不用 DeepSeek」不再发 DeepSeek；中途改成只用 DeepSeek 不再发给别家；外面取消时两架都停');
 
   // 9. 网回来马上补翻
   {

@@ -3,10 +3,12 @@
      1. 全文保险：听写服务改成每次回全文时，不丢词、不重复；换连接从头认
      2. 存录音：存失败的块 5 秒后补存、拼起来和原声逐采样一致；真丢了的补静音，拼接 / 补转 / 接着录的时间都对得上
      3. 收音看门狗：只发现、唤醒、提示，不重开麦克风；有声音时不误报
-     4. 追赶时钟：断网 30 秒补听出来的句子，时间偏差九成不超过 3 秒
-     5. 有人声却不出字：15 秒换线，放音乐时越换越稀，安静教室和长停顿不误换；服务器只是卡了一阵，晚到的字放回原处
-     6. 「连接断开」记号、这节课的速度
-     7. 开关表关掉以后是 2.10.0 的老样子；新加的记录出错不影响录音
+     4. 追赶时钟：断网 30 秒补听出来的句子，时间偏差九成不超过 3 秒；老师不停口、越讲越慢、底噪很大时也会按时退出，不会一路记早
+     5. 有人声却不出字：15 秒换线，放音乐时越换越稀，安静教室和长停顿不误换；服务器只是卡了一阵（哪怕新开的连接也跟着卡），晚到的字放回原处；
+        服务端不许同时开这么多条时，先放掉旧的，不误报 key 不对
+     6. 「连接断开」记号长短准不准、说不准时怎么说、该留的不被删掉；这节课的速度
+     7. 同步回来的旧样子不冲掉录音缺口；停止时还没存进去的声音能再存
+     8. 开关表关掉以后是 2.10.0 的老样子；新加的记录出错不影响录音
    都是模拟数据（假麦克风、假听写服务），不能换算成真实课堂。 */
 'use strict';
 const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs'), path = require('node:path');
@@ -36,23 +38,25 @@ function clockwork(start) {
 }
 
 /* ---------- 一节课：每个词都不一样，方便数丢了哪个、重复了哪个。quiet = [[第几秒, 多少秒, 响的比例]] 没人讲课的时段 ---------- */
-function lecture(seed, minutes, quiet = []) {
+/* talk：pace(第几秒) = 每个词多少毫秒；still = 一直不停口（停顿最长 2.3 秒）；floor = 没人讲话时也有这么大比例的时间在响 */
+function lecture(seed, minutes, quiet = [], { pace = () => 340, still = false, floor = 0 } = {}) {
   const r = rng(seed * 7919), words = [], loud = new Uint8Array(minutes * 600 + 1200), rest = quiet.slice();
   let t = 3000, s = 0;
   while (t < minutes * 60000) {
     if (rest.length && t / 1000 >= rest[0][0]) { const [, len, rate] = rest.shift(); for (let i = Math.ceil(t / 100) + 2; i < (t / 100 | 0) + len * 10 - 2; i++) if (r() < rate) loud[i] = 1; t += len * 1000; }
     const n = 4 + (r() * 16 | 0);
-    for (let w = 0; w < n; w++) { const d = 340 * (.7 + r() * .6); words.push({ id: 'w' + s + 'x' + w, txt: 'w' + s + 'x' + w + (w === n - 1 ? '.' : ''), from: t, to: t + d }); t += d; }
-    const g = r(); t += g < .6 ? 120 + r() * 300 : g < .9 ? 800 + r() * 1200 : 3000 + r() * 3000; s++;
+    for (let w = 0; w < n; w++) { const d = pace(t / 1000) * (.7 + r() * .6); words.push({ id: 'w' + s + 'x' + w, txt: 'w' + s + 'x' + w + (w === n - 1 ? '.' : ''), from: t, to: t + d }); t += d; }
+    const g = r(); t += still ? (g < .7 ? 150 + r() * 400 : 800 + r() * 1500) : g < .6 ? 120 + r() * 300 : g < .9 ? 800 + r() * 1200 : 3000 + r() * 3000; s++;
   }
   const ends = new Map();
   for (const w of words) { for (let c = w.from / 100 | 0; c <= (w.to - 1) / 100 | 0; c++) loud[c] = 1; const e = (w.to - 1) / 100 | 0; if (!ends.has(e)) ends.set(e, []); ends.get(e).push(w); }
+  if (floor) for (let i = 0; i < loud.length; i++) if (r() < floor) loud[i] = 1;
   return { words, loud, ends, end: t };
 }
 
 /* ---------- 一次录音：真的 live.js + 假的麦克风、听写服务、数据库 ---------- */
-async function world({ seed = 1, minutes = 5, quiet, flags, settings, failPut, resume, store, ctxState, lag = 450, retranscribe } = {}) {
-  const T0 = 1.7e12, c = clockwork(T0), r = rng(seed * 104729), L = lecture(seed, minutes, quiet);
+async function world({ seed = 1, minutes = 5, quiet, flags, settings, failPut, resume, store, ctxState, lag = 450, retranscribe, talk, hold, shake = 250, room } = {}) {
+  const T0 = 1.7e12, c = clockwork(T0), r = rng(seed * 104729), L = lecture(seed, minutes, quiet, talk);
   const W = { c, L, T0, net: 'up', conns: [], errors: [], status: [], gum: 0, mics: [], resumes: 0, store: store || { sessions: new Map(), audio: new Map() }, puts: [], win: {} };
   W.sec = () => (c.now() - T0) / 1000;
   W.at = (sec, fn) => c.setTimeout(fn, T0 + sec * 1000 - c.now());
@@ -61,14 +65,16 @@ async function world({ seed = 1, minutes = 5, quiet, flags, settings, failPut, r
   class Socket {
     constructor() {
       Object.assign(this, { readyState: 0, bufferedAmount: 0, at: W.sec(), heard: new Set(), turn: [], quiet: 0, proc: 0, out: 0 }); W.conns.push(this);
+      // room：最多同时开几条。多出来的握手时被拒
+      if (room && W.conns.filter(x => x !== this && x.readyState < 2).length >= room.max) return void c.setTimeout(() => { W.refused = (W.refused || 0) + 1; this.readyState = 3; this.onclose?.({ code: room.code, reason: room.reason || '' }); }, 200);
       c.setTimeout(() => { if (this.readyState) return; if (W.net === 'down') return this.die(1006); this.readyState = 1; this.onopen?.(); }, W.net === 'down' ? 50 : 300);
     }
     die(code) { if (this.readyState === 3) return; this.readyState = 3; c.setTimeout(() => this.onclose?.({ code, reason: '' }), 1); }
     close() { this.die(1000); }
-    say(at, obj) { this.out = Math.max(this.out + 1, at); c.setTimeout(() => { if (this.readyState !== 1 || this.mute) return; const go = () => this.onmessage?.({ data: JSON.stringify(obj) }); if (this.late) this.late.push(go); else go(); }, this.out - c.now()); }
+    say(at, obj) { this.out = Math.max(this.out + 1, at); c.setTimeout(() => { if (this.readyState !== 1 || this.mute) return; const go = () => this.onmessage?.({ data: JSON.stringify(obj) }); if (this.late) this.late.push(go); else if (obj.serverContent && hold && W.sec() >= hold[0] && W.sec() < hold[1]) c.setTimeout(() => { if (this.readyState === 1) go(); }, T0 + hold[1] * 1000 + (this.held = (this.held || 0) + 1) - c.now()); else go(); }, this.out - c.now()); }   // hold：听写服务整个卡住（握手能成、不出字），到点一起补发
     send(text) {
       if (this.readyState !== 1) throw new Error('not open');
-      if (text.startsWith('{"setup"')) return this.say(c.now() + 250, { setupComplete: {} });
+      if (text.startsWith('{"setup"')) return this.say(c.now() + shake, { setupComplete: {} });
       if (text.includes('audioStreamEnd')) { this.ended = true; const last = Math.max(0, ...this.heard), w = L.words.find(w => (w.from / 100 | 0) <= last && ((w.to - 1) / 100 | 0) > last); if (w && this.cover(w)) this.turn.push(w); return this.final(400); }
       const i = Buffer.from(text.slice(text.indexOf('"data":"') + 8, text.indexOf('"data":"') + 12), 'base64').readInt16LE(0);
       this.heard.add(i); this.proc = Math.max(c.now(), this.proc + 10);   // 积压的声音按 10 倍速听
@@ -213,6 +219,21 @@ const checks = {
     console.log('OK 存录音：失败的块 5 秒后补存、逐采样一致；停止先补；超过 10 分钟才丢，缺口补静音，回放 / 补转 / 接着录的时间都不偏');
   },
 
+  async 缺口不被冲掉_停止后还能再存() {
+    // 还在用旧版的设备改了标题传上来：云端那份没有这几栏，本机的要留着；缺口永远以本机为准
+    const body = /const keep = \{\};[\s\S]*?Object\.assign\(cur, r, keep\);/.exec(read('sync.js'))[0], apply = (cur, r) => { new Function('o', 'r', 'cur', body)({ store: 'sessions' }, r, cur); return cur; };
+    const here = { id: 's', title: '旧', audioHoles: [{ idx: 1, secs: 20, t: 20 }], micLost: [{ t: 5, secs: 9 }], perf: { v: 1 } };
+    assert.deepEqual(apply({ ...here }, { id: 's', title: '新' }), { ...here, title: '新' }); assert.deepEqual(apply({ ...here }, { id: 's', audioHoles: [], perf: { v: 2 } }), { id: 's', audioHoles: here.audioHoles, micLost: here.micLost, perf: { v: 2 } });
+    // 停止时存储还满着：不吭声就丢的话，用户以为还能补。声音留在内存里，清出空间以后能再存，缺口跟着划掉
+    let full = true; const W = await world({ minutes: 2, settings: { saveAudio: true }, failPut: (t, o) => t === 'audio' && o.idx > 0 && full }); await W.to(50); const p = W.s.stop(); await W.to(60); await p;
+    const id = W.s.record.id; assert.equal(W.s.unsavedAudio(), 30); assert.equal(W.store.sessions.get(id).audioHoles.length, 2); assert.equal(await W.s.saveLeftAudio(), 30, '还满着：一秒都没少'); assert.equal(W.store.sessions.get(id).audioHoles.length, 2);
+    W.store.sessions.get(id).title = '停止以后改的标题'; full = false; assert.equal(await W.s.saveLeftAudio(), 0); const rec = W.store.sessions.get(id); assert.ok(!('audioHoles' in rec)); assert.equal(rec.title, '停止以后改的标题', '只动缺口，别的不碰');
+    assert.ok(Buffer.from(await (await W.box.T.sessionWav(id)).arrayBuffer()).subarray(44).equals(pcmOf(W.fed)), '补上以后逐采样一致');
+    // 这段录音已经删掉了：不能再把声音写回去
+    const X = await world({ minutes: 2, settings: { saveAudio: true }, failPut: (t, o) => t === 'audio' && full }); full = true; await X.to(50); const q = X.s.stop(); await X.to(60); await q; assert.ok(X.s.unsavedAudio() > 0); full = false; X.store.sessions.delete(X.s.record.id); assert.equal(await X.s.saveLeftAudio(), null); assert.equal(X.s.unsavedAudio(), 0); assert.equal(X.store.audio.size, 0);
+    console.log('OK 旧版设备同步回来不冲掉录音缺口；停止时没存进去的声音留着，清出空间以后能再存');
+  },
+
   async 收音看门狗() {
     // 一直有声音（哪怕很轻）：10 分钟不重开、不唤醒、不提示
     let W = await world({ minutes: 10, quiet: [[60, 300, 0]] }); await W.to(600);
@@ -254,6 +275,15 @@ const checks = {
     console.log(`OK 追赶时钟：断网 30 秒补出来的句子，时间偏差 中位 ${pick(abs(on), .5).toFixed(1)} / 九成 ${pick(abs(on), .9).toFixed(1)} 秒（关掉时 ${pick(abs(off), .5).toFixed(1)} / ${pick(abs(off), .9).toFixed(1)}）`);
   },
 
+  async 追赶时钟会退出() {
+    // 讲得慢、不停口，底噪一直超线：以前两个退出条件都等不到，整节课越记越早，能差一两百秒
+    const worst = async opt => { const W = await world({ seed: 3, minutes: 9, ...opt }); if (opt.cut) { W.at(opt.cut, () => W.cut(true)); W.at(opt.cut + 10, () => W.cut(false)); } await W.to(530);
+      const when = new Map(W.L.words.map(w => [w.id, w.from / 1000])); assert.equal(W.s.chase || null, null, '早该退出了'); return Math.max(...W.s.segments.map(g => Math.abs(g.t - when.get(g.en.split(' ')[0].replace('.', ''))))); };
+    const slow = await worst({ cut: 200, talk: { still: true, pace: t => (t < 200 ? 380 : 460) } }), noisy = await worst({ shake: 2500, talk: { still: true, pace: () => 420, floor: 1 } });
+    assert.ok(slow <= 8, '断网后讲慢两成，最多偏 ' + slow.toFixed(1)); assert.ok(noisy <= 8, '开录握手慢 + 底噪，最多偏 ' + noisy.toFixed(1));
+    console.log(`OK 追赶时钟按时退出：断网 10 秒后讲慢两成、一直不停口，最多偏 ${slow.toFixed(1)} 秒；开录握手 2.5 秒 + 底噪一直超线，最多偏 ${noisy.toFixed(1)} 秒`);
+  },
+
   async 不出字就换线() {
     const mute = W => { W.conns[W.conns.length - 1].mute = true; };
     // 真假死
@@ -280,7 +310,22 @@ const checks = {
       const order = W.s.segments.map(g => g.en.split(' ')[0].match(/\d+/g).map(Number)).map(([a, b]) => a * 100 + b); assert.ok(order.every((x, i) => !i || x > order[i - 1]), '句子顺序不乱'); assert.ok(W.s.segments.every((g, i, a) => !i || g.t >= a[i - 1].t));
       assert.ok(W.s.segments.slice(0, -1).every(g => g.status === 'done')); assert.equal(W.conns[0].readyState, 3, '听完就挂断');
     }
-    console.log(`OK 有人声却不出字：真假死 ${when.toFixed(0)} 秒换线、丢 ${quickLost.toFixed(0)} 秒（原来 ${slowLost.toFixed(0)}）；放音乐 5 分钟换 4 次；长停顿、安静教室 0 次；服务器卡 20 / 40 秒不丢不重`);
+    // 听写服务整个卡住：新开的连接也不出字，15 秒后还会再换一次。两条旧连接都留着听，恢复以后一个词不丢、不重、不乱，记号撤掉
+    for (const mode of [{ liveEnglishOnly: true }, { liveEnglishOnly: false }]) for (const len of [30, 40, 50]) {
+      W = await world({ seed: len / 10, minutes: 4, settings: mode, hold: [100, 100 + len] }); await W.to(225); got = W.score();
+      // 统计那一刻还在屏上草稿里、没定稿的不算丢
+      const shown = ' ' + (W.s.turn?.text || '').replace(/\./g, '') + ' ', gone = got.miss.filter(w => !shown.includes(' ' + w.id + ' '));
+      assert.equal(gone.length, 0, `整个卡 ${len} 秒：丢了 ${gone.map(w => w.id)}`); assert.equal(got.dup, 0); assert.equal(got.gaps.length, 0, JSON.stringify(got.gaps.map(x => [x.t, x.gapSecs])));
+      const order = W.s.segments.map(g => g.en.split(' ')[0].match(/\d+/g).map(Number)).map(([a, b]) => a * 100 + b); assert.ok(order.every((x, i) => !i || x > order[i - 1]), '句子顺序不乱'); assert.ok(W.s.segments.every((g, i, a) => !i || g.t >= a[i - 1].t));
+      assert.ok(Math.max(...W.conns.slice(1).map(x => W.conns.filter(y => y.at <= x.at && (y.readyState < 2 || y === x)).length)) <= 3); assert.ok(W.conns.slice(0, -1).every(x => x.readyState === 3), '听完都挂断');
+    }
+    // 服务端只许同时开一条 / 两条：新连接被拒时先放掉旧的再连，不当成 key 不对、额度用完
+    for (const room of [{ max: 1, code: 1008, reason: 'Too many concurrent sessions' }, { max: 1, code: 1011, reason: 'You exceeded your current quota' }, { max: 1, code: 1006 }, { max: 2, code: 1008, reason: 'Too many concurrent sessions' }]) {
+      W = await world({ seed: 4, minutes: 4, hold: [100, 140], room }); await W.to(225); got = W.score(); assert.ok(W.refused > 0, '要真的被拒过');
+      assert.ok(!W.s.transcriber.fatal && !W.errors.length, room.reason + '：不能停掉、也不吓人：' + W.errors.map(e => e[1])); assert.equal(W.s.connectionStatus, 'live'); assert.ok(W.L.words.filter(w => w.from > 145e3 && w.to < 215e3).every(w => !got.miss.includes(w)), '恢复以后照常出字');
+      assert.equal(got.dup, 0);
+    }
+    console.log(`OK 有人声却不出字：真假死 ${when.toFixed(0)} 秒换线、丢 ${quickLost.toFixed(0)} 秒（原来 ${slowLost.toFixed(0)}）；放音乐 5 分钟换 4 次；长停顿、安静教室 0 次；服务器卡 20 / 40 秒、整个服务卡 30–50 秒都不丢不重；不许多开时先放掉旧的`);
   },
 
   async 连接断开的记号() {
@@ -291,9 +336,37 @@ const checks = {
     const [g] = W.score().gaps; assert.ok(g && Math.abs(g.t - 60) <= 2 && g.gapSecs >= 6 && g.gapSecs <= 11, JSON.stringify(g)); assert.match(g.zh, /因为连接断开没有转写出文字，请回听本机录音/);
     const stop = W.s.stop(); await W.to(130); await stop; const saved = W.store.sessions.get(W.s.record.id);
     assert.deepEqual(plain(W.box.Retranscribe.gaps(saved)).map(x => [x.t, x.secs]), [[g.t, g.gapSecs]]); assert.ok(!('cut' in saved.segments.find(x => x.gap)));
-    // 停止的时候正假死着：也留
-    W = await world({ minutes: 4 }); W.at(60, () => { W.conns[0].mute = true; }); await W.to(70); const end = W.s.stop(); await W.to(80); await end; assert.equal(W.score().gaps.length, 1);
-    console.log('OK 「连接断开」记号：丢 3 秒以上才留，位置长短对得上，课后能补转');
+    // 停止的时候正假死着（刚换过两次线，还没到下一次）：也留，连着的并成一条
+    const dead = W => { const iv = () => { W.conns.forEach(x => { if (W.sec() >= 60) x.mute = x.at < 60 || x._said || (x.readyState === 1 && (x._said = W.s.transcriber.ws === x && W.s.transcriber.ready())); }); W.c.setTimeout(iv, 20); }; iv(); };
+    W = await world({ minutes: 4 }); dead(W); await W.to(120); const end = W.s.stop(); await W.to(130); await end; let got = W.score(); assert.equal(W.conns.length, 3); assert.equal(got.gaps.length, 1); assert.ok(Math.abs(got.gaps[0].t - 60) <= 2 && got.gaps[0].gapSecs >= 50, JSON.stringify(got.gaps));
+    // 连接一直好好的，讲完以后只是收拾东西的响动：十几秒就停止的不留；再久一点的说「没有听出字」，不说连接断开
+    for (const [rate, tail, want] of [[.5, 12, 0], [.8, 12, 0], [.5, 30, 1], [.8, 30, 1]]) for (const seed of [1, 2, 3]) {
+      W = await world({ seed, minutes: 3, quiet: [[120, 300, rate]] }); const last = W.L.words.filter(w => w.to < 200000).at(-1).to / 1000; await W.to(last + tail); const p = W.s.stop(); await W.to(last + tail + 30); await p; got = W.score();
+      assert.ok(got.gaps.length <= want, `响动 ${rate}，${tail} 秒后停：${got.gaps.length} 条`); for (const x of got.gaps) { assert.ok(!/连接断开/.test(x.zh) && /没有听出字/.test(x.zh) && x.unsure, x.zh); assert.equal(W.store.sessions.get(W.s.record.id).segments.find(y => y.gap).unsure, true, '要存下来，回看页靠它分辨'); }
+    }
+    // 换线时屏上还剩半截草稿（默认的「仅听写」）：记号的长短要和真丢的对得上，半截草稿的时间也不能晚十几秒
+    let n = 0, short = 0, out = 0, late = 0;
+    for (const seed of [1, 2, 3, 4]) {
+      W = await world({ seed, minutes: 12, talk: { still: true } }); const at = [60, 155, 250, 345, 440, 535, 630]; for (const t of at) W.at(t + seed * 1.7, () => { W.conns.at(-1).mute = true; }); await W.to(715); got = W.score();
+      const when = new Map(W.L.words.map(w => [w.id, w.from / 1000])); for (const g of W.s.segments) if (!g.gap) late = Math.max(late, g.t - when.get(g.en.split(' ')[0].replace('.', '')));
+      for (const t of at) { const lost = got.miss.filter(w => w.from / 1000 > t - 5 && w.from / 1000 < t + 45), marks = got.gaps.filter(g => g.t > t - 8 && g.t < t + 45), real = (lost.at(-1).to - lost[0].from) / 1000; n++; if (marks.reduce((a, g) => a + g.gapSecs, 0) < real / 2) short++; out += lost.filter(w => !marks.some(g => w.from / 1000 >= g.t - 3 && w.to / 1000 <= g.t + g.gapSecs + 3)).reduce((a, w) => a + (w.to - w.from) / 1000, 0); }
+    }
+    assert.equal(short, 0, `${n} 次里有 ${short} 次记号短了一半以上`); assert.ok(out < 5, '落在记号外面的 ' + out.toFixed(0) + ' 秒'); assert.ok(late < 6, '半截草稿的时间晚了 ' + late.toFixed(0) + ' 秒');
+    // 旧连接缓过来了，但第二条上丢的那段谁也补不了：记号要留着，只缩掉补上的部分
+    const open = x => { const h = x.late || []; x.late = null; h.forEach(f => f()); };
+    for (const seed of [5, 6, 7]) for (const how of ['又断开', '也假死']) {
+      W = await world({ seed, minutes: 4 }); W.at(100, () => { W.conns[0].late = []; });
+      const iv = () => { const x = W.conns[1]; if (!x) return void W.c.setTimeout(iv, 20); const real = x.onmessage; x.onmessage = ev => { if (/setupComplete/.test(ev.data)) real.call(x, ev); }; if (how === '又断开') W.c.setTimeout(() => x.die(1006), 9000); W.c.setTimeout(() => open(W.conns[0]), 14000); }; W.at(101, iv);
+      await W.to(230); got = W.score(); const lost = got.miss.filter(w => w.from > 99e3), a = lost[0].from / 1000, b = lost.at(-1).to / 1000; assert.equal(got.gaps.length, 1, how + ' 记号 ' + got.gaps.length); const m = got.gaps[0];
+      assert.ok(a > 108 && Math.abs(m.t - a) <= 3 && Math.abs(m.t + m.gapSecs - b) <= 3, `${how}：丢 ${a.toFixed(0)}–${b.toFixed(0)}，记号 ${m.t}–${m.t + m.gapSecs}`); assert.equal(got.dup, 0); assert.match(m.zh, /连接断开/);
+    }
+    // 断网 30 秒，连上没补听完又断：没听到的那截也要留记号，补听出来的不算
+    for (const up of [1, 2, 3]) {
+      W = await world({ seed: 7, minutes: 4 }); W.at(100, () => W.cut(true)); W.at(130, () => W.cut(false)); let armed = false;
+      const iv = () => { const x = W.conns.at(-1); if (!armed && x.heard.size > 50) { armed = true; W.c.setTimeout(() => x.die(1006), up * 1000); } if (!armed) W.c.setTimeout(iv, 50); }; W.at(130, iv); await W.to(220); got = W.score();
+      const out = got.miss.filter(w => !got.gaps.some(g => w.from / 1000 >= g.t - 3 && w.to / 1000 <= g.t + g.gapSecs + 3)).reduce((a, w) => a + (w.to - w.from) / 1000, 0); assert.ok(got.secs > 5 && got.gaps.length === 1 && out < got.secs / 2, `连上 ${up} 秒又断：丢 ${got.secs.toFixed(0)} 秒，记号外 ${out.toFixed(0)} 秒 ${JSON.stringify(got.gaps.map(g => [g.t, g.gapSecs]))}`);
+    }
+    console.log(`OK 「连接断开」记号：丢 3 秒以上才留，${n} 次假死长短都对得上，课后能补转；没人讲话时改说「没有听出字」；旧连接只补上一部分时记号留着`);
   },
 
   async 这节课的速度() {

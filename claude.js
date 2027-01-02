@@ -123,6 +123,7 @@ const Claude = (() => {
   const aborted = partial => Object.assign(new Error('已取消'), { name: 'AbortError', provider: 'claude', partial });
   const CONSOLE = 'platform.claude.com';
   const SWITCH = '先到设置里把「文字 AI 用哪家」换回 DeepSeek';
+  const CLASS_OFF = '先到「设置 → 课堂翻译」把「免费的忙不过来时用 Claude Haiku」关掉';
   const AGAIN = [429, 500, 502, 503, 504, 529];
   /* 先看状态码和 error_code，再用英文原文挑一句更具体的。原文官方说过会改，所以每一支都有认不出来时的说法 */
   function explain(status, err, model) {
@@ -269,6 +270,8 @@ const Claude = (() => {
   async function send(body, opts) {
     try { return await attempt(body, opts); }
     catch (e) {
+      // 课堂翻译用的 Haiku 只归它自己的开关管，型号也是固定的：换「文字 AI」、换模型都没用，给的办法要对得上
+      if (e && opts && opts.purpose === 'translate') e.message = String(e.message || e).replace(SWITCH, CLASS_OFF).replace(/去「设置 → AI 和 API key」的 Claude 那一栏换一个模型/, `请${CLASS_OFF}`);
       if (e && e.name !== 'AbortError') last = { at: Date.now(), message: String(e.message || e), detail: String(e.detail || '') };
       throw e;
     }

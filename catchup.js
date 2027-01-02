@@ -45,7 +45,7 @@ const CatchUp = (() => {
       if (!g) continue;
       const t = Number(g.t) || 0;
       if (t < from) break;
-      if (g.gap) { if (!lines.length || !lines[0].gap) lines.unshift({ t, en: GAP_NOTE, gap: true }); continue; }
+      if (g.gap) { if (!lines.length || !lines[0].gap) lines.unshift({ t, en: g.unsure ? '（这里有一段没有听出字，可能没人讲话）' : GAP_NOTE, gap: true }); continue; }
       let en = flat(g.en);
       if (!en) continue;
       if (size + en.length > MAX_CHARS) {

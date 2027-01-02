@@ -409,7 +409,9 @@ const Sync = (() => {
             // 所以：云端这份「没有这一栏」而本机有，就留本机的。清空聊天存的是空数组（不是没有这一栏），照常同步过来。
             // 保住的内容只在本机，要等本机下次改这段录音才会再传上云。
             const keep = {};
-            if (o.store === 'sessions') for (const k of ['brief', 'chat']) if (r[k] === undefined && cur[k] !== undefined) keep[k] = cur[k];
+            // 录音的缺口（audioHoles）、没收到声音的时段（micLost）、这节课的速度（perf）也一样：旧版设备不认识。
+            // 缺口说的是存在本机的声音，永远以本机为准，弄丢了的话回放时后面的声音会整段提前
+            if (o.store === 'sessions') for (const k of ['brief', 'chat', 'audioHoles', 'micLost', 'perf']) if (cur[k] !== undefined && (r[k] === undefined || k === 'audioHoles')) keep[k] = cur[k];
             for (const k of Object.keys(cur)) delete cur[k];
             Object.assign(cur, r, keep);
           }, { fromSync: true });
