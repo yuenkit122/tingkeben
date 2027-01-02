@@ -305,7 +305,11 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
     same(C.build('word', { en: 'asset' }).thinking, { type: 'disabled' }, 'Haiku 可以关思考');
     env.settings.claudeFast = 'claude-sonnet-5-6'; const b = C.build('word', { en: 'asset' });
     assert.ok(b.model === 'claude-sonnet-5-6' && !('thinking' in b) && b.max_tokens >= 4000, '换成关不掉思考的模型：不带那个参数，篇幅放宽');
+    const show = { type: 'adaptive', display: 'summarized' };
+    same([C.build('chat_deep', chat).thinking, C.build('chat_note', { ...chat, mode: 'deep' }).thinking, C.build('chat_note', { ...chat, mode: 'fast' }).thinking], [show, show, undefined], '问 AI 的「详细」「深入」要思考摘要，「快速」不要');
     env.settings.claudeDeep = 'claude-opus-5-5'; assert.equal(C.build('chat_deep', chat).model, 'claude-opus-5-5');
+    same(C.build('chat_deep', chat).thinking, show, '「深入」换成 Opus 5.5（账号没开 30 天数据保留的人只能用它）也看得到想的过程：官方文档写明它认 display: summarized');
+    env.settings.claudeDeep = 'claude-haiku-5-5'; assert.ok(!('thinking' in C.build('chat_deep', chat)), '没确认过的型号：不带，免得被拒收');
     for (const t of env.ClaudePrompts.TASKS) assert.ok(C.MODELS[env.ClaudePrompts.MODELS[t.tier]], '默认模型都要有单价');
 
     const T = makeEnv({ settings: { textProvider: 'deepseek' }, script: [[start({ input_tokens: 20, output_tokens: 1 }), open(0, 'thinking'), end('max_tokens', { output_tokens: 64 })]] });

@@ -318,6 +318,8 @@ const Claude = (() => {
     body.model = modelOf(ClaudePrompts.get(id).tier);
     // 只有 Haiku 5.5 允许关掉思考；换成别的模型还带着会被拒收。思考也占篇幅，所以上限要放宽
     if (body.thinking && body.thinking.type === 'disabled' && body.model !== 'claude-haiku-5-5') { delete body.thinking; body.max_tokens = Math.max(body.max_tokens, 4000); }
+    // 「把想的过程写成摘要」只对确认过认这个参数的型号带，换成别的型号就不带（照样能答，只是看不到思考内容）
+    if (body.thinking && body.thinking.display && !['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-opus-5-5'].includes(body.model)) delete body.thinking;
     return body;
   }
   const run = (id, params, opts) => send(build(id, params), opts);

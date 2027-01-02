@@ -56,7 +56,7 @@ function mdGuard() {
   mdGuard.on = P;
   P.addHook('uponSanitizeAttribute', (node, d) => {
     const n = d.attrName;
-    if (n === 'class') { d.attrValue = String(d.attrValue).split(/\s+/).filter(c => c === 'pref' || /^language-[\w+#-]+$/.test(c)).join(' '); if (!d.attrValue) d.keepAttr = false; }
+    if (n === 'class') { d.attrValue = String(d.attrValue).split(/\s+/).filter(c => c === 'pref' || /^language-(?:[\w+#-]+|公式)$/.test(c)).join(' '); if (!d.attrValue) d.keepAttr = false; }
     else if (n === 'id' || n === 'name' || (n.startsWith('data-') && n !== 'data-ref' && n !== 'data-pg')) d.keepAttr = false;
   });
 }
@@ -1957,7 +1957,7 @@ async function renderNote(id, tab = 'note', opt = {}) {
     </div>
     <div id="n-pane"></div>`;
   $$('[data-ntab]').forEach(b => b.onclick = () => noteTabGo(id, b.dataset.ntab));
-  $('#n-ask').onclick = () => chatDrawer({ note, course, scope: '这份笔记 + 它的课件 + 它关联的课堂录音' });
+  $('#n-ask').onclick = () => chatDrawer({ note, course });
   const pane = $('#n-pane');
   // 「笔记」= 课件顺序的笔记文字 + 手写画板（合在一页）；「纯文本」还是老式的文章视图
   if (tab === 'note') {
@@ -4284,7 +4284,6 @@ async function renderSession(id) {
     if (!onPage()) return;
     const opts = {
       session: s, course, note,
-      scope: (s.brief ? '这段录音的速览和全部转写' : '这段录音的全部转写') + (note ? ` + 关联笔记「${note.title}」和它的课件` : ''),
       onSeek: t => { if (sessionSeek && sessionSeek.id === id) sessionSeek.fn(t); },
     };
     if (ask) opts.ask = ask;
@@ -4660,7 +4659,7 @@ function renderSettings(cat = '') {
         <div class="two" style="margin-top:8px">
           ${claudeTier('main', '主力', '整理笔记、问 AI、重点和测验、速览')}
           ${claudeTier('fast', '快的', '课上没跟上、查单词，要马上出字。换成 Sonnet 或 Opus 会先想再写，课上可能等不及')}
-          ${claudeTier('deep', '深入回答', '只在问 AI 里打开「深入回答」时用。Opus 5.6 要求账号开着 30 天数据保留，没开会报错；Opus 5.5 没有这个要求')}
+          ${claudeTier('deep', '深入回答', '只在问 AI 的「回答方式」里选了「深入」时用。Opus 5.6 要求账号开着 30 天数据保留，没开会报错；Opus 5.5 没有这个要求')}
           <div class="field"><label for="cl-cap">花到多少就停（美元）</label><input id="cl-cap" type="number" inputmode="decimal" min="1" step="1" value="${Claude.budget(s).cap}" ${s.claudeBudgetOff ? 'disabled' : ''}>
             <label class="switch" style="font-size:13px"><input type="checkbox" id="cl-cap-on" ${s.claudeBudgetOff ? '' : 'checked'}>到上限就不再发新请求</label>
             <span class="hint">从第一次用算起的累计数，到 80% 提醒一次。这台设备自己记的估算，Mac 和 iPad 各算各的：两台都用，就把钱分开设，比如各 50。又充了钱，把上限往上加就行。刚发出去、Claude 还没开始回就停掉的，不知道收没收钱，也按材料长度估一笔算进来。</span></div>

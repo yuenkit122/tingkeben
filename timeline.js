@@ -126,8 +126,22 @@ const Timeline = (() => {
   const SKIP = { CODE: 1, PRE: 1, A: 1, BUTTON: 1, SCRIPT: 1, STYLE: 1, TEXTAREA: 1 };
   const CLOSE = { '[': ']', '【': '】', '(': ')', '（': '）', '［': '］', '〔': '〕' };
   // 时间自己被一对括号包着（[12:30]、【12:30】、(12:30)）：换成按钮以后把这对括号去掉，不然按钮两边各剩半个括号，换行时还会拆开。
-  // 括号里除了时间还有别的字（「（录音 12:30）」「(12:30 左右)」）的不动。
+  // 括号里只多了「录音」「第 2 段录音」这几个字的（（录音 12:30）、（录音 12:30、15:02））：整个括号换成按钮，不然会剩下「（录音 [12:30] ）」。
+  // 括号里还有别的字（「(12:30 左右)」），或者里面有一个时间没变成按钮的，不动。
+  const REC = /([\[【(（［〔])\s*(?:第\s*\d{1,2}\s*段\s*)?录音\s*(?:第\s*\d{1,2}\s*段)?\s*[:：·,，]?\s*$/;
   function dropBrackets(parts) {
+    for (let k = 1; k < parts.length - 1; k++) {
+      const open = parts[k].t != null && parts[k - 1].t == null ? REC.exec(parts[k - 1].text) : null;
+      if (!open) continue;
+      let e = k;
+      while (e + 2 < parts.length && parts[e + 1].t == null && parts[e + 2].t != null && /^\s*[、,，;；和及~～–—-]\s*(?:录音\s*)?$/.test(parts[e + 1].text)) e += 2;
+      const end = parts[e + 1], rest = end && end.t == null ? end.text.replace(/^\s+/, '') : '';
+      if (!rest || rest[0] !== CLOSE[open[1]]) continue;
+      parts[k - 1].text = parts[k - 1].text.slice(0, open.index);
+      end.text = rest.slice(1);
+      for (let j = k + 1; j < e; j += 2) parts[j].text = ' ';
+      k = e;
+    }
     for (let k = 1; k < parts.length - 1; k++) {
       const a = parts[k - 1], b = parts[k + 1];
       if (parts[k].t == null || a.t != null || b.t != null) continue;
@@ -140,6 +154,7 @@ const Timeline = (() => {
     }
     return parts;
   }
+  /* opts.ok(秒)：问 AI 的新回答传，时间要正好是某一句的开头才变成按钮，对不上的留成普通文字 */
   function linkify(root, opts) {
     if (!root || !root.childNodes) return 0;
     const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -158,7 +173,7 @@ const Timeline = (() => {
     })(root);
     let count = 0;
     for (const node of nodes) {
-      const parts = split(node.nodeValue, opts || {});
+      const parts = split(node.nodeValue, opts || {}).map(p => (p.t != null && opts && opts.ok && !opts.ok(p.t) ? { text: p.label } : p));
       if (!parts.some(p => p.t != null)) continue;
       const parent = node.parentNode; if (!parent) continue;
       for (const p of dropBrackets(parts)) {

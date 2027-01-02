@@ -136,6 +136,7 @@ def check_tabs(browser, w, h, device):
     click('#s-ask')
     wait('#drawer.open .msg.assistant .tref')
     p.locator('#drawer .msg.assistant .tref').first.click()
+    click('#drawer .quote-pop [data-hear]')   # 先看到这一句原话，再点「从这里听 / 跳到这句」
     p.wait_for_function("document.querySelector('#s-tabs').dataset.tab === 'text'")
     if p.is_visible('#drawer.open'): click('#dr-x')
     x.seen(38, '问 AI 抽屉里的时间')

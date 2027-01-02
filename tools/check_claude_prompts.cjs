@@ -105,6 +105,17 @@ for (const t of C.TASKS) {
   }
   table.push([t.id, t.tier, t.effort, t.maxTokens, sysOf(t.id, SAMPLE[t.id][0]).length, max, t.schema ? 'JSON' : '']);
 }
+// 问 AI 选了「详细」「深入」：要思考摘要（不加的话思考内容是空的）；快速和别的任务都不加
+for (const t of C.TASKS) for (const mode of ['fast', 'deep']) {
+  const want = t.id === 'chat_deep' || (/^chat_/.test(t.id) && mode === 'deep') ? { type: 'adaptive', display: 'summarized' } : t.thinking;
+  eq(C.request(t.id, { ...SAMPLE[t.id][0], mode }).thinking, want, `${t.id} · ${mode} 的思考参数不对`);
+}
+// 版式：两家说的是同一套（公式写成 ```公式、不写 LaTeX、表格最多 3 列、引用用 >）；只有「详细」可以用 ### 小标题
+for (const id of ['chat_free', 'chat_note', 'chat_session', 'chat_course', 'chat_deep']) {
+  const s = sysOf(id, { ...SAMPLE[id][0], mode: 'deep' }), f = sysOf(id, { ...SAMPLE[id][0], mode: 'fast' });
+  for (const w of ['```公式\n', '显示不了 LaTeX', '最多 3 列', '空一行（也以 > 开头）', '一两句话答完']) ok(s.includes(w) && f.includes(w), `${id} 的版式丢了「${w}」`);
+  ok(s.includes('「### 小标题」分段'), id + '：详细可以用小标题'); ok(id === 'chat_deep' || (f.includes('不用小标题') && !f.includes('「### 小标题」分段')), id + '：快速不用小标题');
+}
 pass.push(`${C.TASKS.length} 条全部拼得出来，缓存断点最多 ${Math.max(...table.map(x => x[5]))} 个`);
 
 /* ---------- ③ 缓存前缀 ---------- */
@@ -269,7 +280,7 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
     doc_explain: ['## 第N页', '不合并', '**这页在讲**', '**关键概念**', '**为什么重要 / 例子**', '公式单独一行', '不是逐句翻译', '没有新内容', '空一行'],
     ocr: ['[第N页]', '不翻译、不总结', '层级', 'LaTeX', 'Markdown 表格', '（图：'], my_notes: ['他没写的东西不要加', '中文（English）', '不写标题', '保留他写的每一条'],
     chat_note: ['先说答案', '中文（English）', '（材料里没有，补充）', '页码只用课件里', '不要说「课件里写了」「老师讲过」', '直接更正', '（不确定）', '一次 1–3 道', '一步一行', '不替他写全文', '列提纲', '录音时间照抄', '截止', '最多再补 3 点'],
-    chat_free: ['别装作看过', '可以切到『读资料』再问', '（不确定）', '一次 1–3 道', '一步一行', '不替他写全文'],
+    chat_free: ['别装作看过', '把分析范围换回「全部资料」再问', '（不确定）', '一次 1–3 道', '一步一行', '不替他写全文'],
     chat_course: ['照抄标题里的「录音N」', '一个括号只写一段录音', '录音原话里没搜到', '照常回答，不提没搜到', '只写在这种括号里', '用它的日期或标题', '都只能来自材料'],
     chat_deep: ['先给结论', '分步骤', '例子', '容易和它搞混'], confused: ['第一句话', '词和逻辑', '一步步', '中文（English）', '两三百字'],
     catchup: ['点了「没听懂」', '在讲：', '术语：', 'English（中文）', '要做的事：', '没有布置', '没听清：', '最多 4 行', '120 个字', '不逐句翻译', '最多 3 个', '只写转写里有的内容', '这段转写不清楚，看不出在讲什么', '截止时间不能省', '下周四'],
@@ -281,6 +292,12 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
     word: ['上下文', '大白话', '英文句子'], pick_words: ['15–30 个', '顺序', 'the、and', '大白话', '课件里的原句'], ipa: ['RP', '留空字符串', '照抄原词', '不漏'], hardest: ['最难的 3 页', '概念最密、公式最多', '一句中文', '2 条'], level: ['easy', 'medium', 'hard', '15 个字以内'],
   };
   eq(Object.keys(RULES).length, IDS.length - 1, '问这段录音和围绕笔记同一份规则，其他每条都要点名'); eq(sysOf('chat_session', chatP), sysOf('chat_note', chatP));
+  // 让学生换范围时，说的是这个聊天框菜单上真有的那一项（课程页叫「整门课」，没有「整节课」）
+  for (const home of ['整节课', '全部资料', '整门课']) ok(sysOf('chat_free', { ...chatP, home }).includes('把分析范围换回「' + home + '」再问'), 'chat_free 没按 ' + home + ' 说');
+  // 挑几节课细读：给的是逐句转写，不再说「搜到的片段」「录音原话里没搜到」；引用的写法照旧
+  { const full = sysOf('chat_course', { ...chatP, cite: 'full' }), hit = sysOf('chat_course', chatP);
+    ok(hit.includes('搜到的老师原话') && !hit.includes('挑了几节课要你细读')); ok(!/录音原话里没搜到|挑出来的片段/.test(full) && full.includes('挑了几节课要你细读') && full.includes('照抄标题里的「录音N」') && full.includes('一个括号只写一段录音'), '细读时的引用规则'); }
+  for (const id of ['chat_note', 'chat_course', 'chat_free']) ok(sysOf(id, chatP).includes('会计分录：用三列表格'), id + ' 没说会计分录用表格');
   let n = 0;
   for (const [id, list] of Object.entries(RULES)) { const s = sysOf(id, chatP); list.forEach(w => { n++; ok(w.split('|').some(x => s.includes(x)), `${id} 丢了「${w}」`); }); }
   pass.push(`产品规则：${n} 个要点逐个点名，都在`);
@@ -288,7 +305,9 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
   /* ---------- 覆盖：写字的功能都走 AI.write，每一处都带着自己的编号 ---------- */
   const all = fs.readdirSync(REPO).filter(f => /\.js$/.test(f));
   const calls = all.flatMap(f => repo(f).split('\n').map((l, i) => [f, i + 1, l]).filter(x => (f === 'ai.js' ? /await write\('/ : /AI\.write\((?:'|deeper)/).test(x[2])));
-  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (textAI().id !== 'claude') return AI.deepseekStream(ds);"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
+  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (textAI().id !== 'claude') return AI.deepseekStream(ds);", "return g.ds ? AI.deepseekStream(ds) : AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
+  // 唯一的例外：Claude 出错时学生自己点「用 DeepSeek 重答」。只有那个按钮会带 ds，而且配了 DeepSeek 的 key 才有这个按钮
+  ok((repo('study.js').match(/ds: true/g) || []).length === 2 && repo('study.js').includes("else if (act === 'redo-ds') redoLast({ ds: true });") && /dsReady\(\) \? '<button[^>]*data-act="redo-ds"/.test(repo('study.js')), '除了「用 DeepSeek 重答」，别处不许带 ds');
   // 按出现顺序写明每一处归哪条管；多一处、少一处都会报错
   const OWNER = { 'ai.js': ['ocr', 'study', 'prep_pack', 'ipa', 'page_points'], 'app.js': ['notes', 'notes', 'insert', 'recap', 'confused'], 'study.js': ['chat_*', 'my_notes', 'doc_translate', 'doc_explain', 'word', 'pick_words', 'hardest', 'level', 'confused_list', 'exam_marks', 'topics'], 'brief.js': ['brief'], 'catchup.js': ['catchup'], 'export.js': ['handout'] };
   for (const [f, ids] of Object.entries(OWNER)) { eq(calls.filter(x => x[0] === f).length, ids.length, f + ' 里的调用处数量变了，看看是不是多了新功能：' + calls.filter(x => x[0] === f).map(x => x[1]).join(' ')); 

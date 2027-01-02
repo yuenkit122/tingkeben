@@ -264,6 +264,21 @@ def run(browser):
         const up=JSON.parse(objects['db/sessions/s.json']);
         assert(up.title==='本机再改' && up.brief && up.brief.tldr==='另一台设备新整理的' && Array.isArray(up.chat),'本机改动后速览没有跟着传上云');
     """)
+    check(browser, "问 AI 的新字段（分析过程、范围、新对话）跟着聊天记录原样上云、原样下来；只认识老字段的设备改了名再传回来也不掉", """
+        const chat=[{role:'user',content:'商誉怎么测',t:1,scope:{k:'range',label:'22:05–46:30'},fresh:1},
+            {role:'assistant',content:'每年测一次（录音 24:10）',t:2,note:'读了：全部转写 · 详细思考',by:'Claude Sonnet 5.6',pr:{s:14,sum:'读了 1 段录音',st:[['录音','第 9 周 22:05–46:30，436 句，其余的没读',1]],th:'先找老师的原话',miss:[{sid:'s',label:'第 9 周',from:0,to:40,n:8}],end:'stop'}}];
+        await seed('notes',{id:'n',title:'笔记',updatedAt:10,chat},{id:'n',title:'笔记',updatedAt:10,chat});
+        await DB.patch('notes','n',x=>{x.title='笔记改名';});
+        await Sync.syncNow();
+        let up=JSON.parse(objects['db/notes/n.json']);
+        assert(JSON.stringify(up.chat)===JSON.stringify(chat),'新字段没有原样上云：'+JSON.stringify(up.chat));
+        // 老版本的设备：不认识 pr / scope / fresh，但整条记录原样存、原样传，只改了标题
+        up.title='老设备改的名字'; up.updatedAt=up.updatedAt+1000;
+        index.items['notes/n']={u:up.updatedAt}; objects['db/notes/n.json']=JSON.stringify(up);
+        await Sync.syncNow();
+        const got=await DB.get('notes','n');
+        assert(got.title==='老设备改的名字' && JSON.stringify(got.chat)===JSON.stringify(chat),'新字段没有原样下来');
+    """)
     check(browser, "「老师交代的事」跟着整段录音走：云端较新就整条以云端为准，本机也改过的那份完整留在冲突副本里", """
         const todo={kind:'作业',text:'Assignment 1 周五交',t:300}, K='300|assignment1周五交';
         const segs=[{id:'g1',t:300,en:'Assignment one is due on Friday.'}];

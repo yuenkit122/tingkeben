@@ -94,8 +94,9 @@ def check_request(body, headers):
         bad.append('多了字段：' + str(sorted(body)))
     if body.get('model') not in (SONNET, HAIKU, OPUS) or body.get('stream') is not True or not body.get('max_tokens'):
         bad.append('模型 / 流式 / 上限不对')
-    if 'thinking' in body and not (body['thinking'] == {'type': 'disabled'} and body['model'] == HAIKU):
-        bad.append('这个模型不让关思考')
+    # Haiku 可以关思考；Sonnet / Opus 不能关，只能要一份思考摘要（问 AI 的「详细」「深入」），别的写法都会被拒收
+    if 'thinking' in body and not (body['thinking'] == {'type': 'disabled'} and body['model'] == HAIKU) and not (body['thinking'] == {'type': 'adaptive', 'display': 'summarized'} and body['model'] in (SONNET, OPUS)):
+        bad.append('思考参数不对：' + str(body['thinking']))
     ms = body['messages']
     if ms[0]['role'] != 'user' or ms[-1]['role'] != 'user':
         bad.append('第一条和最后一条都得是用户说的')
@@ -181,7 +182,7 @@ USE = """async () => {
   Settings.save({ deepseekKey: '', claudeKey: '%s', textProvider: 'claude', autoBrief: false });
   window.ids = []; const run = Claude.run; Claude.run = (id, ...a) => { ids.push(id); return run(id, ...a); };
 }""" % KEY
-IDLE = "n => document.querySelectorAll('#chat-log > .msg').length === n && !document.querySelector('.msg.busy')"
+IDLE = "n => document.querySelectorAll('#chat-log .msg').length === n && !document.querySelector('.msg.busy')"
 
 
 class Page:
@@ -208,6 +209,14 @@ class Page:
         self.p.click('#chat-send')
         self.p.wait_for_function(IDLE, arg=n)
         return Cl.log[-1]
+
+    def how(self, pick=''):
+        """打开输入框里的「回答方式」菜单；pick：点其中一项"""
+        if self.p.is_hidden('#chat-pop-how'):
+            self.p.click('#chat-how')
+        if pick:
+            self.p.click('#chat-pop-how ' + pick)
+            self.p.wait_for_selector('#chat-pop-how', state='hidden')
 
     def close(self, what):
         assert not self.errors, self.errors
@@ -370,20 +379,23 @@ def check_chat(browser, base):
     run("Settings.save({ geminiKey: '%s' })" % KEY)
     run("location.hash = 'ask-c'")
     p.wait_for_selector('#chat-log .chat-empty')
-    assert p.is_visible('#chat-deeper-row') and not p.is_checked('#chat-deeper')
+    w.how()
+    assert p.is_visible('#chat-deeper-row') and p.get_attribute('#chat-deeper', 'aria-checked') == 'false'
     assert 'Opus 5.6' in w.text('#chat-deeper-why') and '更慢' in w.text('#chat-deeper-why') and '更贵' in w.text('#chat-deeper-why')
 
     Cl.answer = '老师说商誉每年都要做减值测试，不摊销（录音2 0:24）。这处是编的：（录音9 1:00）。\n\n| 项目 | 做法 |\n|---|---|\n| 商誉 | 减值测试 |\n\n<追问>减值损失怎么算？</追问>'
     Cl.think = '先找老师的原话。'
-    assert '不思考' not in p.get_attribute('#chat-mode [data-m="fast"]', 'title'), 'Claude 一直会想，不能说不思考'
+    assert '不思考' not in w.text('#chat-mode [data-m="fast"] small'), 'Claude 一直会想，不能说不思考'
+    w.how('[data-m="fast"]')
     one = w.ask('老师讲过商誉减值怎么算吗', 2)
     assert (one['output_config']['effort'], one['max_tokens']) == ('low', 6000)
     assert one['model'] == SONNET and run('ids') == ['chat_course']
     chips = p.locator('#chat-log .msg.assistant .cref')
-    assert chips.count() == 1 and chips.nth(0).inner_text().strip() == 'Week 3 Lecture · 0:24', chips.all_inner_texts()
+    assert chips.count() == 1 and chips.nth(0).inner_text().strip() == '9/28 · 0:24', chips.all_inner_texts()
     assert run("DB.get('courses','c').then(c => c.chat[1].content)").count('\n|') == 3 and '减值测试' in w.text('#chat-log .msg.assistant .msg-body'), '表格原样留着（画表格的库走 CDN，测试里拦掉了）'
-    assert '追问' not in w.text('#chat-log .msg.assistant .msg-body') and p.locator('#chat-log .msg-next .chip').all_inner_texts() == ['减值损失怎么算？']
-    assert 'Claude Sonnet 5.6' in w.text('#chat-log .msg.assistant .hint')
+    assert '追问' not in w.text('#chat-log .msg.assistant .msg-body') and p.locator('#chat-log .msg-next [data-next]').all_inner_texts() == ['减值损失怎么算？']
+    assert w.text('#chat-log .msg.assistant .by') == 'Claude Sonnet 5.6'
+    assert 'thinking' not in one, '「快速」不要思考摘要'
 
     Cl.answer = '在第 5 周说的（录音3 0:12）。'
     two = w.ask('哪节课说了期末不考第 3 章', 4)
@@ -400,26 +412,32 @@ def check_chat(browser, base):
 
     # 出处点得动：跳到那段录音那一句
     chips.nth(0).click()
+    p.wait_for_selector('#chat-log .quote-pop')
+    assert 'Every year we test goodwill for impairment' in w.text('#chat-log .quote-pop') and run('location.hash') == '#ask-c', '先看原话，不马上跳走'
+    p.click('#chat-log .quote-pop [data-hear]')
     p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '2'
     run("location.hash = 'ask-c'")
     p.wait_for_function(IDLE, arg=6)
 
     # 「详细思考」：还是主力那一档，但真的想得更细、写得更长
-    p.click('#chat-mode [data-m="deep"]')
+    w.how('[data-m="deep"]')
     more = run("() => Claude.build('chat_course', { mode: ChatOpt.get().mode, context: 'x', tail: '', q: 'q', history: [] })")
     assert (more['model'], more['output_config']['effort'], more['max_tokens']) == (SONNET, 'medium', 12000), more['output_config']
-    p.click('#chat-mode [data-m="fast"]')
+    assert more['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
+    w.how('[data-m="fast"]')
     # 深入回答：换 Opus，只管这一次打开期间；写着是深入回答
-    p.check('#chat-deeper')
+    w.how('#chat-deeper')
+    assert w.text('#chat-how') == '深入'
     Cl.answer = '想透了再答的内容。'
     deep = w.ask('把减值测试的道理讲透', 8)
     assert deep['model'] == OPUS and run('ids')[-1] == 'chat_deep'
-    hint = p.locator('#chat-log .msg.assistant .hint').last.inner_text()
-    assert '深入回答' in hint and 'Claude Opus 5.6' in hint, hint
+    assert deep['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
+    assert p.locator('#chat-log .msg.assistant .by').last.inner_text().strip() == 'Claude Opus 5.6'
     saved = run("DB.get('courses','c').then(c => c.chat)")
-    assert saved[1]['by'] == 'Claude Sonnet 5.6' and saved[7]['by'] == 'Claude Opus 5.6'
-    p.uncheck('#chat-deeper')
+    assert saved[1]['by'] == 'Claude Sonnet 5.6' and saved[7]['by'] == 'Claude Opus 5.6' and '深入回答' in saved[7]['note']
+    w.how('[data-m="fast"]')
+    assert p.get_attribute('#chat-deeper', 'aria-checked') == 'false'
     print('OK 出处能点回原话；「深入回答」用 Opus 5.6，回答下面标明')
 
     # 停止：写出来的留着，标一下没写完
@@ -429,13 +447,15 @@ def check_chat(browser, base):
     p.wait_for_function("(document.querySelector('.msg.busy') || {}).textContent?.includes('第一段已经写出来了')")
     p.click('#chat-send')
     p.wait_for_function(IDLE, arg=10)
-    assert '已停止，没写完' in p.locator('#chat-log .msg.assistant .hint').last.inner_text()
+    half = p.locator('#chat-log .msg.assistant').last
+    assert '第一段已经写出来了' in half.inner_text() and '你点了停止，没写完。' in half.inner_text()
+    assert '已停止，没写完' in run("DB.get('courses','c').then(c => c.chat.at(-1).note)")
     # 写到一半对方出错：留着写出来的，写明原因，英文原文收着放
     Cl.reset()
     Cl.answer, Cl.cut, Cl.mid = '前半截回答在这里，后面没了。' * 3, 20, ('overloaded_error', 'Overloaded for org-secret-0001')
     w.ask('再来一次', 12)
     bad = p.locator('#chat-log .msg.assistant').last
-    assert '前半截回答在这里' in bad.inner_text() and '用的人太多' in bad.inner_text() and '没写完' in bad.inner_text()
+    assert '前半截回答在这里' in bad.inner_text() and '用的人太多' in bad.inner_text() and '写到一半断了' in bad.inner_text()
     # 详情里只有错误类型和请求编号；英文原文可能带账号编号，只留在内存里，不能进聊天记录（会跟着云同步和备份走）
     assert bad.locator('details').count() == 1 and not bad.locator('details').evaluate('d => d.open') and 'overloaded_error · req_fake' in bad.locator('details').text_content()
     assert 'org-secret-0001' not in run("DB.get('courses','c').then(c => JSON.stringify(c.chat))") and 'org-secret-0001' in run('Claude.lastError().detail')
@@ -447,20 +467,20 @@ def check_chat(browser, base):
     Cl.reset()
     for status, kind, msg, want in ((401, 'authentication_error', 'invalid x-api-key', '不认这个 API key'), (400, 'invalid_request_error', 'Your credit balance is too low', '余额不够')):
         Cl.status = (status, kind, msg)
-        n = p.locator('#chat-log > .msg').count() + 2
+        n = p.locator('#chat-log .msg').count() + 2
         w.ask('报错试试', n)
         said = p.locator('#chat-log .msg.assistant').last.inner_text()
         assert want in said and KEY not in said, said
     # 材料太长：自动缩减再问一次，并且说明
     Cl.status, Cl.once, Cl.answer = (400, 'invalid_request_error', 'prompt is too long: 1200000 tokens > 1000000 maximum'), True, '缩减以后答出来了。'
     n0 = len(Cl.log)
-    w.ask('材料太长会怎样', p.locator('#chat-log > .msg').count() + 2)
+    w.ask('材料太长会怎样', p.locator('#chat-log .msg').count() + 2)
     assert len(Cl.log) == n0 + 2 and len(Cl.log[-1]['messages']) <= 5
-    assert '已自动缩减' in p.locator('#chat-log .msg.assistant .hint').last.inner_text()
+    assert '已自动缩减' in run("DB.get('courses','c').then(c => c.chat.at(-1).note)") and '已自动缩到三分之一' in p.locator('#chat-log .msg.assistant .think-steps').last.text_content()
     # 到上限：不发请求
     run("AI.Costs.add('claude', { usd: 5 }); Settings.save({ claudeBudget: 5 })")
     n0 = len(Cl.log)
-    w.ask('还能问吗', p.locator('#chat-log > .msg').count() + 2)
+    w.ask('还能问吗', p.locator('#chat-log .msg').count() + 2)
     said = p.locator('#chat-log .msg.assistant').last.inner_text()
     assert len(Cl.log) == n0 and '上限' in said and '调高' in said, said
     print('OK 停止、写到一半出错、断线、key 不对、余额不够、材料太长、到花费上限：每种都有着落，说得清下一步')
@@ -468,18 +488,21 @@ def check_chat(browser, base):
     # 切回 DeepSeek：请求走原来的接口，形状和以前一样；没有「深入回答」
     run("Settings.save({ textProvider: 'deepseek', deepseekKey: '%s' })" % KEY)
     p.reload(wait_until='networkidle')
-    p.wait_for_function("document.querySelectorAll('#chat-log > .msg').length > 10")
+    p.wait_for_function("document.querySelectorAll('#chat-log .msg').length > 10")
+    w.how()
     assert p.is_hidden('#chat-deeper-row')
-    assert p.get_attribute('#chat-mode [data-m="fast"]', 'title') == '不思考，直接简短回答，一两秒出字' and p.get_attribute('#chat-mode [data-m="deep"]', 'title') == '先认真想再回答，慢一些、更准、更详细'
-    n0, count, ds = len(Cl.log), p.locator('#chat-log > .msg').count(), len(Fake.of('deepseek'))
+    assert w.text('#chat-mode [data-m="fast"] small') == '不思考，直接简短回答，出字最快' and w.text('#chat-mode [data-m="deep"] small') == '先想清楚再答，慢一些，讲得更细'
+    w.how('[data-m="fast"]')
+    n0, count, ds = len(Cl.log), p.locator('#chat-log .msg').count(), len(Fake.of('deepseek'))
     p.fill('#chat-text', '换回来以后呢')
     p.click('#chat-send')
     p.wait_for_function(IDLE, arg=count + 2)
     req = Fake.of('deepseek')[-1]
     assert len(Cl.log) == n0 and len(Fake.of('deepseek')) == ds + 1
-    assert [m['role'] for m in req['messages']][0] == 'system' and len(req['messages']) <= 10 and '<材料>' in req['messages'][0]['content'] and req['max_tokens'] == 1500
+    assert [m['role'] for m in req['messages']][0] == 'system' and len(req['messages']) <= 10 and '<材料>' in req['messages'][0]['content'] and req['max_tokens'] == 3000
     assert 'by' not in run("DB.get('courses','c').then(c => c.chat.at(-1))")
-    assert 'Claude Sonnet 5.6' in w.text('#chat-log .msg.assistant .hint'), '以前 Claude 答的还标着'
+    bys = p.locator('#chat-log .msg.assistant .by').all_inner_texts()
+    assert bys[0] == 'Claude Sonnet 5.6' and bys[-1] == 'DeepSeek', '以前 Claude 答的还标着，这条标 DeepSeek'
     w.close('切回 DeepSeek：走原来的接口，没有「深入回答」，以前的回答还标着是谁答的')
 
 
@@ -748,11 +771,14 @@ def check_layout(browser, base):
             run(USE)
             Cl.answer, Cl.cut, Cl.mid = MD * 2, 60, ('overloaded_error', 'Overloaded ' * 20)
             run("location.hash = 'ask-c'")
-            p.wait_for_selector('#chat-deeper-row')
+            p.wait_for_selector('#chat-log .chat-empty')
             w.ask('问一句', 2)
-            box = p.locator('.chat-deeper label').bounding_box()
+            w.how()
+            box = p.locator('#chat-deeper').bounding_box()
             assert box['height'] >= (38 if touch else 28) and box['width'] >= 70, box
             bad = run(OVER, '.chat')
+            w.how('[data-m="fast"]')
+            bad += run(OVER, '.chat')
             p.locator('#chat-log details').last.evaluate('d => { d.open = true; }')
             bad += run(OVER, '.chat')
             SHOT and p.screenshot(path=f'{SHOT}/ask-{width}-{scheme}.png')
@@ -760,8 +786,11 @@ def check_layout(browser, base):
             run("location.hash = 'note-n'")
             p.wait_for_selector('#n-ask')
             p.click('#n-ask')
-            p.wait_for_selector('#drawer.open #chat-deeper-row')
+            p.wait_for_selector('#drawer.open #chat-how')
             p.wait_for_timeout(250)
+            w.how()
+            bad += run(OVER, '#drawer .chat')
+            w.how('[data-m="fast"]')
             bad += run(OVER, '#drawer .chat')
             log = p.locator('#drawer .chat-log').bounding_box()
             assert log['height'] >= 120, f'聊天记录被挤得太矮：{log}'
@@ -773,8 +802,11 @@ def check_layout(browser, base):
             if not p.is_visible('#dk-rtabs [data-r="chat"]'):
                 p.click('.dk-toggles [data-col="right"]')
             p.click('#dk-rtabs [data-r="chat"]')
-            p.wait_for_selector('#dk-right #chat-deeper-row')
+            p.wait_for_selector('#dk-right #chat-how')
             p.wait_for_timeout(300)
+            w.how()
+            bad += run(OVER, '#dk-right .chat')
+            w.how('[data-m="fast"]')
             bad += run(OVER, '#dk-right .chat')
             bad += run("(() => { const b = document.querySelector('#dk-right #chat-send').getBoundingClientRect(), r = document.querySelector('#dk-right').getBoundingClientRect(); return b.bottom > r.bottom + 1 ? ['「发送」被挤出去 ' + Math.round(b.bottom - r.bottom)] : []; })()")
             SHOT and p.screenshot(path=f'{SHOT}/desk-{width}-{scheme}.png')
