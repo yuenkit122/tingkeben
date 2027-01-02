@@ -343,12 +343,14 @@ const Brief = (() => {
 
   /* ---------- 「老师交代的事」复制成纯文字（贴进日历 / 备忘录用），带课程名和录音日期 ---------- */
   function todosText(s, course) {
-    const todos = list(s && isObj(s.brief) && s.brief.todos).filter(d => d && one(d.text));
+    let todos = list(s && isObj(s.brief) && s.brief.todos).filter(d => d && one(d.text));
+    // 学生改过的文字、确认过的截止日期、勾掉的，复制出去时一并带上；标成「不要了」的不带（todos.js 没加载时照旧）
+    try { if (s && typeof Todos !== 'undefined' && Todos.of) todos = Todos.of(s).filter(d => !d.hidden); } catch (e) {}
     if (!todos.length) return '';
     const day = dayLine(s).replace(/^录音日期：/, '');
     const head = [one(course && course.name), one(s.title), day ? day + '的课' : ''].filter(Boolean).join(' · ');
     return (head ? head + '\n' : '') + '老师交代的事：\n'
-      + todos.map(d => `- 【${KINDS.includes(d.kind) ? d.kind : '通知'}】${one(d.text)}${d.t != null ? `（录音 ${fmt(d.t)}）` : ''}`).join('\n');
+      + todos.map(d => `- 【${KINDS.includes(d.kind) ? d.kind : '通知'}】${one(d.text)}${d.due ? `（截止 ${d.due}）` : ''}${d.t != null ? `（录音 ${fmt(d.t)}）` : ''}${d.done ? '（已完成）' : ''}`).join('\n');
   }
 
   /* ---------- 速览里的术语，哪些还没记进这门课的「专业词」（course.glossary：一串英文词，转写和翻译会参考） ----------
@@ -381,11 +383,15 @@ const Brief = (() => {
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';
+    // 「老师交代的事」：todos.js 在的话交给它画（每条带勾、「加进截止」，学生改过的也算上）；不在就是原来只读的样子
+    let todoBlock = null;
+    try { if (typeof Todos !== 'undefined' && Todos.cardHtml) todoBlock = Todos.cardHtml(s); } catch (e) { todoBlock = null; }
+    if (todoBlock == null) todoBlock = todos.length ? `<h3>老师交代的事<button type="button" class="brief-mini" id="bf-copy-todos">复制</button></h3>
+        <ul class="brief-todos">${todos.map(d => { const k = KINDS.includes(d.kind) ? d.kind : '通知'; return `<li><i class="brief-kind" data-kind="${E(k)}">${E(k)}</i><span>${E(d.text)}</span>${d.t != null ? tref(d.t) : ''}</li>`; }).join('')}</ul>` : '';
     const colA = chapters.length ? `<div class="brief-col"><h3>这节课讲了什么</h3>
         <ol class="brief-chapters">${chapters.map(c => `<li>${tref(c.t)}<div><b>${E(c.title)}</b><span>${E(c.gist)}</span></div></li>`).join('')}</ol></div>` : '';
-    const colB = points.length || todos.length ? `<div class="brief-col">${points.length ? `<h3>重点</h3>
-        <ul class="brief-points">${points.map(p => `<li>${tref(p.t)}<span>${E(p.text)}</span></li>`).join('')}</ul>` : ''}${todos.length ? `<h3>老师交代的事<button type="button" class="brief-mini" id="bf-copy-todos">复制</button></h3>
-        <ul class="brief-todos">${todos.map(d => { const k = KINDS.includes(d.kind) ? d.kind : '通知'; return `<li><i class="brief-kind" data-kind="${E(k)}">${E(k)}</i><span>${E(d.text)}</span>${d.t != null ? tref(d.t) : ''}</li>`; }).join('')}</ul>` : ''}</div>` : '';
+    const colB = points.length || todoBlock ? `<div class="brief-col">${points.length ? `<h3>重点</h3>
+        <ul class="brief-points">${points.map(p => `<li>${tref(p.t)}<span>${E(p.text)}</span></li>`).join('')}</ul>` : ''}${todoBlock}</div>` : '';
     return `<section class="card pad brief${folded ? ' folded' : ''}" id="s-brief">
   <div class="brief-head">
     <b class="brief-title">✨ 课后速览</b><span class="hint brief-meta">AI 整理 · 以转写原文为准</span><span class="grow"></span>

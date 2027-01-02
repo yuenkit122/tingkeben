@@ -257,6 +257,7 @@ const Settings = (() => {
     translatePace: 'balanced',
     autoStudy: false,
     autoBrief: true,   // 下课后自动整理「课后速览」
+    liveCatchup: true, // 上课点「没听懂」时，马上用中文说说刚才一两分钟在讲什么（要 DeepSeek key；关掉只记位置）
     autoDiff: true,
     liveEnglishOnly: true, // 仅听写不调用翻译。用户主动选择同传后，在本机记住该选择
     micId: '',

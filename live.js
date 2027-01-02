@@ -1342,7 +1342,7 @@ class LiveSession {
     try { await p; } finally { this.pendingWrites.delete(p); }
   }
   /* 把内存里这条录音记录写进库。
-     录音（尤其是「接着录」）期间，别处可能刚往同一条记录上写了东西：课后速览、问这段录音的聊天记录、话题分段。
+     录音（尤其是「接着录」）期间，别处可能刚往同一条记录上写了东西：课后速览、问这段录音的聊天记录、话题分段、「老师交代的事」的勾选和截止日期（todoEdits）。
      这些字段不归录音管，内存里这份是开始录音时读到的旧样子，整条写回去就把它们盖掉了。
      所以在同一个事务里先读库里最新的，把这几样带上再写。 */
   async writeRecord() {
@@ -1350,7 +1350,9 @@ class LiveSession {
     const p = (async () => {
       let saved = null;
       if (typeof DB.patch === 'function') saved = await DB.patch('sessions', rec.id, cur => {
-        for (const k of ['brief', 'chat', 'topics']) if (cur[k] !== undefined) rec[k] = cur[k];
+        for (const k of ['brief', 'chat', 'topics', 'todoEdits']) if (cur[k] !== undefined) rec[k] = cur[k];
+        // 「没听懂」课上生成的中文要点（catchup）可能是录音收尾以后才补进库的，接着录时内存里那份没有它：同一个位置（第几次、几分几秒都对得上）的带过来
+        (rec.confused || []).forEach((c, i) => { const old = (cur.confused || [])[i]; if (c && !c.catchup && old && old.t === c.t && old.catchup) c.catchup = old.catchup; });
         for (const k of Object.keys(cur)) delete cur[k];
         Object.assign(cur, rec);
       });

@@ -1,17 +1,18 @@
 """真实 IndexedDB + 模拟云端。无外部网络、真实账号或磁盘上的浏览器配置。"""
+import json
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(browser, name, script):
+def check(browser, name, script, extra=()):
     page = browser.new_page(service_workers="block")
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route("**/*", lambda r: r.fulfill(status=200, content_type="text/html", body="<title>Test</title>"))
     page.goto("https://offline.invalid/")
-    for file in ("db.js", "sync.js"):
+    for file in ("db.js", "sync.js") + tuple(extra):
         page.add_script_tag(path=str(ROOT / file))
     page.evaluate("""() => {
         window.State = {};
@@ -263,6 +264,27 @@ def run(browser):
         const up=JSON.parse(objects['db/sessions/s.json']);
         assert(up.title==='本机再改' && up.brief && up.brief.tldr==='另一台设备新整理的' && Array.isArray(up.chat),'本机改动后速览没有跟着传上云');
     """)
+    check(browser, "「老师交代的事」跟着整段录音走：云端较新就整条以云端为准，本机也改过的那份完整留在冲突副本里", """
+        const todo={kind:'作业',text:'Assignment 1 周五交',t:300}, K='300|assignment1周五交';
+        const segs=[{id:'g1',t:300,en:'Assignment one is due on Friday.'}];
+        const mine={[K]:{done:true,doneAt:5,due:'2099-01-08',inDue:true,at:5,src:todo}};
+        // s1 本机没再改过，旧版设备改了名；s2 两边都改过（本机 30、云端 40，上次同步 15）；s3 云端有这一栏、是空的（另一台全取消了）
+        await seed('sessions',{id:'s1',title:'第 5 周',startedAt:1,updatedAt:10,segments:segs,todoEdits:mine,fixLog:[{id:'fx1',at:3,from:'a cruel',to:'accrual',n:1,items:[{k:'g1',t:300,was:'x',now:'y'}]}]},
+            {id:'s1',title:'第 5 周（旧版改名）',startedAt:1,updatedAt:20,segments:segs});
+        await seed('sessions',{id:'s2',title:'第 6 周',startedAt:2,updatedAt:30,segments:segs,todoEdits:mine},{id:'s2',title:'第 6 周（旧版改名）',startedAt:2,updatedAt:40,segments:segs});
+        await seed('sessions',{id:'s3',title:'第 7 周',startedAt:3,updatedAt:10,segments:segs,todoEdits:mine},{id:'s3',title:'第 7 周',startedAt:3,updatedAt:20,segments:segs,todoEdits:{}});
+        localStorage.setItem('tingkeben.syncAt','15');
+        const r=await Sync.syncNow();
+        assert(r.down===3 && !r.failed,'应下载三条：'+JSON.stringify(r));
+        const all=await DB.all('sessions'), by=id=>all.find(x=>x.id===id);
+        assert(by('s1').title==='第 5 周（旧版改名）' && by('s1').todoEdits===undefined,'主记录应当和云端一致，不能单独留下本机的勾和日期（留了两台会一直对不上）：'+JSON.stringify(by('s1').todoEdits));
+        assert(by('s1').fixLog===undefined,'批量纠错的记录必须和句子配套：跟云端走');
+        assert(by('s2').title==='第 6 周（旧版改名）' && by('s2').todoEdits===undefined,'两边都改过：主记录以后改的云端那份为准');
+        const copies=all.filter(x=>Todos.isCopy(x));
+        assert(copies.length===1 && copies[0].id.startsWith('s2-c') && JSON.stringify(copies[0].todoEdits)===JSON.stringify(mine),'两边都改过的那段照旧留一份完整的冲突副本');
+        assert(JSON.stringify(by('s3').todoEdits)==='{}','另一台全取消了（空的一栏）：本机也要跟着取消');
+        assert(!calls.some(c=>c.startsWith('PUT db/sessions/s')&&!c.includes('-c')),'下载回来的不该触发上传主记录');
+    """, extra=("todos.js",))
     check(browser, "请求等待时退出再登录，不会复用旧索引或漏掉新账号的首次核对", """
         let first=true;
         window.intercept=async (key,method)=>{
@@ -334,10 +356,230 @@ def run(browser):
     """)
 
 
+# ---------- 两台设备（各有自己的 IndexedDB / localStorage）共用一份假云端，真的 db.js / sync.js / todos.js ----------
+# 上面的用例都是「一台设备 + 预先摆好的云端」，测不到两台来回同步时才会出的毛病（取消掉的勾又冒出来、冲突副本一份接一份）。
+PAIR_SETUP = """() => {
+    window.State = {courses: [{id:'c1', name:'会计学', code:'ACC101'}]};
+    window.loadCourses = window.route = window.toast = window.unlinkSessions = () => {};
+    const real = Date.now.bind(Date);
+    window.__off = 0;
+    Date.now = () => real() + window.__off;
+    Sync.setAuto(false);
+    Settings.save({cloudUrl:'https://offline.invalid', cloudToken:'mock'});
+    window.fetch = async (url, opts) => {
+        const r = await window.cloudCall(opts.method, url.split('/r2/tingkeben/')[1], opts.body == null ? null : String(opts.body));
+        return new Response(r.status === 404 ? null : r.body, {status: r.status});
+    };
+}"""
+PAIR_TODOS = [{'kind': '作业', 'text': 'Assignment 1 周五交', 't': 300}, {'kind': '作业', 'text': '读第 3 章', 't': 900},
+              {'kind': '通知', 'text': '带计算器', 't': 1200}, {'kind': '通知', 'text': '下周停课', 't': 1500}]
+
+
+class PairCloud:
+    def __init__(self):
+        self.index, self.objects = {'v': 1, 'items': {}}, {}
+
+    def call(self, method, key, body):
+        if key == 'index.json':
+            if method == 'PUT':
+                self.index = json.loads(body)
+            return {'status': 200, 'body': json.dumps(self.index)}
+        if method == 'DELETE':
+            self.objects.pop(key, None)
+        elif method == 'PUT':
+            self.objects[key] = body
+        elif key not in self.objects:
+            return {'status': 404, 'body': ''}
+        return {'status': 200, 'body': self.objects.get(key, '')}
+
+    def rec(self, sid='s1'):
+        raw = self.objects.get(f'db/sessions/{sid}.json')
+        return json.loads(raw) if raw else None
+
+    def copies(self):
+        return [json.loads(v) for k, v in self.objects.items() if k.startswith('db/sessions/') and '-c' in k]
+
+
+class PairDevice:
+    def __init__(self, browser, cloud):
+        self.ctx = browser.new_context(service_workers="block")
+        self.page = self.ctx.new_page()
+        self.errors = []
+        self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.page.route("**/*", lambda r: r.fulfill(status=200, content_type="text/html", body="<title>Test</title>"))
+        self.page.goto("https://offline.invalid/")
+        self.page.expose_function("cloudCall", cloud.call)
+        for file in ("db.js", "sync.js", "todos.js"):
+            self.page.add_script_tag(path=str(ROOT / file))
+        self.page.evaluate(PAIR_SETUP)
+
+    def ev(self, js, arg=None):
+        return self.page.evaluate(js, arg)
+
+    def get(self, sid='s1'):
+        return self.ev('(id) => DB.get("sessions", id)', sid)
+
+    def todo(self, i, patch):      # 照界面的写法改第 i 条
+        self.ev("""async ([i, patch]) => {
+            const it = Todos.collect([await DB.get("sessions", "s1")], State.courses)[i];
+            await Todos.write(it, patch);
+        }""", [i, patch])
+
+    def untouch(self, i):          # 提示条上的「撤回」：这一条换回没动过的样子（todos.js 的 restore 就是这样写的）
+        self.ev("""async i => {
+            const it = Todos.collect([await DB.get("sessions", "s1")], State.courses)[i];
+            await DB.patch("sessions", "s1", x => { x.todoEdits = Todos.put(x.todoEdits, it.key, null); });
+        }""", i)
+
+    def rename(self, title):       # 和勾选无关的普通改动
+        self.ev('(t) => DB.patch("sessions", "s1", x => { x.title = t; })', title)
+
+    def sync(self):
+        return self.ev('async () => { const r = await Sync.syncNow({silent:true}); return {up: r.up, down: r.down, failed: r.failed}; }')
+
+    def shown(self, rec=None):     # 每条待办：文字/勾/日期/收起
+        return self.ev('''async r => Todos.of(r || await DB.get("sessions", "s1")).map(x => [x.text, x.done ? "勾" : "", x.due, x.hidden ? "收起" : ""].filter(Boolean).join("/"))''', rec)
+
+    def copies(self):
+        return self.ev('async () => (await DB.all("sessions")).filter(x => Todos.isCopy(x))')
+
+    def home(self):                # 首页「即将截止」里老师说的那几条
+        return self.ev('async () => (await Todos.homeItems(200)).map(x => [x.sid, x.text, x.due].join("/"))')
+
+
+class Pair:
+    """开局：两台和云端都有同一段录音，早就同步好了。step() 把两台的钟一起往后拨（不用真的等）。"""
+    def __init__(self, browser):
+        self.cloud = PairCloud()
+        self.A, self.B = PairDevice(browser, self.cloud), PairDevice(browser, self.cloud)
+        self.A.ev('(todos) => DB.put("sessions", {id:"s1", courseId:"c1", title:"第 5 周", startedAt:1767000000000, segments:[{id:"g1", t:300, en:"Assignment one is due on Friday."}], brief:{v:1, todos}})', PAIR_TODOS)
+        self.step(2000)
+        self.run('ABAB')
+        self.step(5000)
+
+    def dev(self, n):
+        return self.A if n == 'A' else self.B
+
+    def step(self, ms=3000):
+        for d in (self.A, self.B):
+            d.ev('(ms) => { window.__off += ms; }', ms)
+
+    def run(self, order, gap=3000):
+        out = []
+        for n in order:
+            r = self.dev(n).sync()
+            assert not r['failed'], (n, r)
+            out.append(n + ':上%d下%d' % (r['up'], r['down']))
+            self.step(gap)
+        return out
+
+    def same(self):
+        a, b, c = self.A.get(), self.B.get(), self.cloud.rec()
+        pick = lambda r: json.dumps([r.get('title'), r.get('segments'), r.get('todoEdits'), r.get('updatedAt')], ensure_ascii=False, sort_keys=True)
+        return pick(a) == pick(b) == pick(c)
+
+    def quiet(self, name):
+        """先各同步两轮，再各同步两轮：后面这两轮不该再有上传下载，三份一致。"""
+        trail = self.run('ABAB')
+        rest = self.run('ABAB')
+        assert all(x.endswith('上0下0') for x in rest), (name, '已经一致了还在上传下载', trail, rest)
+        assert self.same(), (name, '两台和云端不一致', trail)
+        for d in (self.A, self.B):
+            assert not d.errors, d.errors
+
+    def close(self):
+        self.A.ctx.close()
+        self.B.ctx.close()
+
+
+def run_pair(browser):
+    DUE = '2099-01-08'
+    T = lambda *marks: [PAIR_TODOS[i]['text'] + (('/' + marks[i]) if i < len(marks) and marks[i] else '') for i in range(4)]
+
+    # ① 一台取消勾选 / 清掉日期 / 放回来 / 撤回，另一台没动过：普通下载后也取消；之后在另一台改标题再同步，不会复活
+    for how in ('取消', '撤回'):
+        w = Pair(browser)
+        w.A.todo(0, {'done': True})
+        w.A.todo(1, {'due': DUE, 'inDue': True})
+        w.A.todo(3, {'hidden': True})
+        w.step(3000)
+        w.quiet('开头')
+        assert w.B.shown() == T('勾', DUE, '', '收起') and len(w.B.home()) == 1, (w.B.shown(), w.B.home())
+        w.step(60000)
+        if how == '取消':
+            w.A.todo(0, {'done': False})
+            w.A.todo(1, {'due': ''})
+            w.A.todo(3, {'hidden': False})
+        else:
+            for i in (0, 1, 3):
+                w.A.untouch(i)
+        w.step(3000)
+        w.run('AB')
+        assert w.cloud.rec()['todoEdits'] == {}, (how, '全取消以后这一栏应当是空的、不是没有', w.cloud.rec()['todoEdits'])
+        assert w.B.shown() == T() and w.B.home() == [], (how, '另一台还留着', w.B.shown(), w.B.home())
+        w.B.rename('第 5 周（B 改名）')
+        w.step(3000)
+        w.quiet(how)
+        for d in (w.A, w.B):
+            assert d.get()['title'] == '第 5 周（B 改名）' and d.shown() == T() and d.home() == [], (how, '取消掉的又回来了', d.shown())
+            assert d.copies() == [], (how, '不是冲突，不该有副本')
+        assert w.cloud.rec()['todoEdits'] == {} and not w.cloud.copies()
+        w.close()
+    print('OK 一台取消勾选 / 清掉日期 / 放回来 / 撤回：另一台普通下载后也取消，之后改标题再同步不会复活')
+
+    # ② 上次同步以后两台都动过同一段录音：整条以后改的那台为准，先改的那份完整留在一份「（冲突副本）」里。谁先改、谁先同步都一样
+    for early, late in (('A', 'B'), ('B', 'A')):
+        for first in ('A', 'B'):
+            w = Pair(browser)
+            name = '%s 先改、%s 后改、先同步 %s' % (early, late, first)
+            w.dev(early).todo(0, {'done': True})
+            w.dev(early).todo(1, {'due': DUE, 'inDue': True, 'text': '读第 3 章（自己改的字）'})
+            before = w.dev(early).get()
+            w.step(5000)
+            w.dev(late).todo(2, {'due': '2099-02-01', 'inDue': True})
+            w.step(3000)
+            w.run(first + ('B' if first == 'A' else 'A'))
+            w.quiet(name)
+            for d in (w.A, w.B):
+                assert d.shown() == T('', '', '2099-02-01'), (name, '主记录应当是后改的那份', d.shown())
+                cs = d.copies()
+                assert len(cs) == 1 and cs[0]['title'] == '第 5 周（冲突副本）', (name, '副本应当正好一份', [c['title'] for c in cs])
+                assert cs[0]['todoEdits'] == before['todoEdits'] and cs[0]['segments'] == before['segments'] and cs[0]['brief'] == before['brief'], (name, '先改的那份在副本里不完整', cs[0])
+                assert d.shown(cs[0]) == ['Assignment 1 周五交/勾', '读第 3 章（自己改的字）/' + DUE, '带计算器', '下周停课'], (name, d.shown(cs[0]))
+                # ③ 副本里的待办不进首页
+                assert d.home() == ['s1/带计算器/2099-02-01'], (name, '首页只放主记录的', d.home())
+            assert len(w.cloud.copies()) == 1, (name, len(w.cloud.copies()))
+            w.close()
+    print('OK 两台都动过同一段录音：后改的为准，先改的那份连同勾、日期、改的字完整在一份冲突副本里；再各同步两轮不多出副本；副本里的不进首页「即将截止」')
+
+    # ④ 这段录音第一次动「老师交代的事」（之前没有 todoEdits 这一栏），另一台后来只改了标题：
+    #    两台和云端要一致，不能只有一台的主记录上留着日期——学生以为不用补，把副本删了，日期就真没了
+    for early, late in (('A', 'B'), ('B', 'A')):
+        for first in ('A', 'B'):
+            w = Pair(browser)
+            name = '第一次动待办、%s 后来只改标题、先同步 %s' % (late, first)
+            assert 'todoEdits' not in w.dev(early).get(), (name, '开局不该有这一栏')
+            w.dev(early).todo(1, {'due': DUE, 'inDue': True})
+            before = w.dev(early).get()
+            w.step(5000)
+            w.dev(late).rename('第 5 周（只改了名）')
+            w.step(3000)
+            w.run(first + ('B' if first == 'A' else 'A'))
+            w.quiet(name)
+            for d in (w.A, w.B):
+                assert d.get()['title'] == '第 5 周（只改了名）' and 'todoEdits' not in d.get() and d.home() == [], (name, '两台的主记录应当一样', d.get().get('todoEdits'))
+                cs = d.copies()
+                assert len(cs) == 1 and cs[0]['todoEdits'] == before['todoEdits'], (name, '日期应当完整留在一份副本里', cs)
+            assert 'todoEdits' not in w.cloud.rec(), name
+            w.close()
+    print('OK 第一次动待办、另一台只改标题：两台和云端一致，日期完整留在冲突副本里')
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         chromium = pw.chromium.launch(headless=True)
         try:
             run(chromium)
+            run_pair(chromium)
         finally:
             chromium.close()

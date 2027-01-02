@@ -116,8 +116,11 @@ const DeskHome = (() => {
       <div class="row">${primary}<button class="btn" id="sched-list">${icon('calendar')}我的课表</button></div>
     </div></section>`;
   }
+  // spoken：老师课上说的、确认过日期的事（todos.js 从各段录音里收来的）。原有的截止日期一条不少、行为不变，只是按日期排在一起
+  let spoken = [], spokenAll = [];   // 首页放前 6 条；「存进日历」存全部
   function deadlines() {
     const due = Deadlines.upcoming(6);
+    const mixed = spoken.length && typeof Todos !== 'undefined' ? Todos.mergeAgenda(due, spoken) : null;
     const row = d => {
       const date = new Date(d.due);
       const c = State.courses.find(c => c.id === d.courseId);
@@ -132,9 +135,10 @@ const DeskHome = (() => {
         ${d.manual ? `<button data-dl-del="${esc(d.id)}" aria-label="删除 ${esc(d.name)}" title="删除">${icon('x')}</button>` : ''}
       </div>`;
     };
-    return `<section class="agenda"><div class="block-title"><h2>即将截止</h2><button id="dl-add">${icon('plus')}添加</button></div>
-      ${due.length ? due.map(row).join('') : '<p>暂无待交作业或测验</p>'}
-      ${Ext.version() ? '<button id="dl-refresh">从 Moodle 更新</button>' : ''}</section>`;
+    return `<section class="agenda" id="agenda-due"><div class="block-title"><h2>即将截止</h2><button id="dl-add">${icon('plus')}添加</button></div>
+      ${mixed ? mixed.map(r => r.kind === 'todo' ? Todos.agendaRow(r.x, icon) : row(r.d)).join('') : due.length ? due.map(row).join('') : '<p>暂无待交作业或测验</p>'}
+      ${mixed && spokenAll.length > spoken.length ? Todos.moreRow(spokenAll.slice(spoken.length)) : ''}
+      ${Ext.version() ? '<button id="dl-refresh">从 Moodle 更新</button>' : ''}${mixed ? `<button id="dl-ics" data-td-act="ics" title="下载一个日历文件，iPad 上点开就能加进系统日历">存进日历</button><small class="td-ics-how">「存进日历」会下载一个日历文件（.ics）。${esc(Todos.ICS_HOW)}</small>` : ''}</section>`;
   }
 
   async function vocabulary(courses, target, filesByCourse) {
@@ -259,6 +263,7 @@ const DeskHome = (() => {
     $$('[data-find]',view).forEach(b => b.onclick = () => find(b.dataset.find));
     $$('[data-course-settings]',view).forEach(b => b.onclick = () => courseModal(courses.find(c => c.id === b.dataset.courseSettings)));
     $$('[data-prep]',view).forEach(b => b.onclick = () => openDocModal(b.dataset.prep, 'prep'));
+    const bindDue = () => {
     const refresh = $('#dl-refresh');
     if (refresh) refresh.onclick = async () => { refresh.disabled = true; await Deadlines.refresh(); if (refresh.isConnected) render(); };
     $('#dl-add').onclick = () => Deadlines.addModal(render);
@@ -267,7 +272,7 @@ const DeskHome = (() => {
       if (!Deadlines.mark(b.dataset.dlDone, true)) return;
       toast('已标记完成', 6000);
       const undo = document.createElement('button');
-      undo.textContent = '撤销'; undo.id = 'undo-deadline';
+      undo.textContent = '撤回'; undo.id = 'undo-deadline';
       undo.onclick = () => {
         if (!Deadlines.mark(b.dataset.dlDone, false)) return;
         toast('已恢复截止日期');
@@ -276,6 +281,30 @@ const DeskHome = (() => {
       $('#toast').appendChild(undo);
       render();
     });
+    };
+    bindDue();
+    // 老师课上说的事：读各段录音要一点时间，所以首页先照常画出来，读到了再把「即将截止」这一块换掉（其他地方不动）
+    if (typeof Todos !== 'undefined') {
+      const upcomingAll = () => Deadlines.load().items.filter(x => x.due > Date.now() - 3600e3 && !x.done);
+      const home = $('.study-home', view);
+      // 勾完成 / 改日期 / 移除 / 听原话 / 存进日历：挂在首页这一层上，「即将截止」那一块重画也不用重挂
+      Todos.bind(home, {
+        items: () => spokenAll, deadlines: upcomingAll, label: '即将截止',
+        after: () => { if ($('.study-home')) render(); },   // 撤回时首页已经重画过一遍了：只要人还在首页就再画
+      });
+      Todos.homeItems(200).then(items => {
+        if (id !== renderId || !home.isConnected) return;
+        // 画出来的东西变没变：列出来的那几条 + 底下「还有 N 条没列在上面，最早的一条 X 截止」那一行。
+        // 只比条数不够：没列出来的那几条里最早的一条改了日期，条数没变，那一行却该换了
+        const shown = () => JSON.stringify(spoken) + (spokenAll.length > spoken.length ? Todos.moreRow(spokenAll.slice(spoken.length)) : '');
+        const before = shown();
+        spokenAll = items; spoken = items.slice(0, 6);
+        const host = $('#agenda-due', home);
+        if (!host || shown() === before || host.contains(document.activeElement)) return;
+        host.outerHTML = deadlines();
+        bindDue();
+      }).catch(() => {});
+    }
     const hint = $('[data-hint]', view);
     if (hint) {
       $('[data-hint-x]', hint).onclick = () => {

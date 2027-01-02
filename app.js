@@ -442,7 +442,7 @@ function courseModal(course) {
       <summary>听写纠错 · <span id="c-rule-count">${course.speechRules?.length || 0}</span> 条</summary>
       <div class="field"><label for="c-rules">每行填写一组「误听 → 正确写法」</label>
         <textarea id="c-rules" rows="3" placeholder="a cruel basis → accrual basis">${esc((course.speechRules || []).map(r => r.from+' → '+r.to).join('\n'))}</textarea>
-        <span class="hint">只用于这门课之后的听写，原有录音不变。英文按整词匹配，不区分大小写。最多 50 条，也可用 -&gt; 分隔。</span></div>
+        <span class="hint">只用于这门课之后的听写，原有录音不变。英文按整词匹配，不区分大小写。最多 50 条，也可用 -&gt; 分隔。在录音回看页改错词后点「记住」的，也会记在这里，不想要了删掉那一行就行。</span></div>
     </details>
     <div class="row" style="justify-content:space-between">
       ${isNew ? '<span></span>' : '<button class="btn danger small" id="c-del">删除这门课</button>'}
@@ -491,7 +491,8 @@ function courseModal(course) {
 /* ---------- 课程页 ---------- */
 async function renderCourse(id, tab) {
   const here = location.hash;
-  if (!['files','notes','sessions'].includes(tab)) tab = 'files';
+  const hasTodos = typeof Todos !== 'undefined';   // 老师交代的事总表（todos.js）
+  if (!['files','notes','sessions'].concat(hasTodos ? ['todos'] : []).includes(tab)) tab = 'files';
   const [course, files, notes, sessions] = await Promise.all([DB.get('courses', id),
     ...['files','notes','sessions'].map(store => tab === store
       ? DB.byIndex(store, 'courseId', id) : DB.count(store, 'courseId', id).then(length => ({ length })))]);
@@ -514,10 +515,23 @@ async function renderCourse(id, tab) {
     <div class="tabs course-tabs">
       <button data-tab="files" class="${tab === 'files' ? 'on' : ''}">课件 ${files.length}</button>
       <button data-tab="notes" class="${tab === 'notes' ? 'on' : ''}">笔记 ${notes.length}</button>
-      <button data-tab="sessions" class="${tab === 'sessions' ? 'on' : ''}">课堂录音 ${sessions.length}</button>
+      <button data-tab="sessions" class="${tab === 'sessions' ? 'on' : ''}"><span class="tab-long">课堂</span>录音 ${sessions.length}</button>
+      ${hasTodos ? `<button data-tab="todos" class="${tab === 'todos' ? 'on' : ''}">交代的事<span id="c-todo-n"></span></button>` : ''}
     </div>
     <div id="tab-body"></div>`;
   $$('.course-tabs .on').forEach(b => b.setAttribute('aria-current','page'));
+  // 窄屏（手机、iPad 侧拉小窗）四个标签放不下，要横着滑：把选中的那个滑出来，右边还有没露出来的就把边缘淡掉提示一下。
+  // 只动标签栏自己的横向位置，不带着整页滚
+  {
+    const bar = $('.course-tabs'), on = $('.course-tabs .on');
+    const edge = () => { if (bar.isConnected) bar.classList.toggle('more-right', bar.scrollWidth - bar.scrollLeft - bar.clientWidth > 6); };
+    if (bar && on) {
+      const a = on.getBoundingClientRect(), b = bar.getBoundingClientRect();
+      if (a.right > b.right) bar.scrollLeft += a.right - b.right + 12;
+      else if (a.left < b.left) bar.scrollLeft -= b.left - a.left + 12;
+    }
+    if (bar) { bar.addEventListener('scroll', edge, { passive: true }); edge(); }
+  }
   $$('.course-tabs button').forEach(b => b.onclick = () => { Nav.setTab('course-' + id + '~' + b.dataset.tab); renderCourse(id, b.dataset.tab); });
   $('#c-edit').onclick = () => courseModal(course);
   $('#c-gen').onclick = () => generateModal({ course, preselect: State.selected || [] });
@@ -525,7 +539,11 @@ async function renderCourse(id, tab) {
   $('#c-mock').onclick = () => mockExamModal(course);
   $('#c-desk').onclick = () => openClassroom(course);
   const body = $('#tab-body');
-  if (tab === 'files') await renderFilesTab(course, body, files);
+  // 「交代的事」标签上的数字 = 这门课还没做完的条数（读的是各段录音的精简摘要，读不出就不写数字）
+  const todoN = n => { const el = $('#c-todo-n'); if (el && el.isConnected) { el.textContent = n ? ' ' + n : ''; const bar = $('.course-tabs'); if (bar) bar.dispatchEvent(new Event('scroll')); } };
+  if (hasTodos && tab !== 'todos') Todos.countOpen(id).then(todoN).catch(() => {});
+  if (tab === 'todos') await Todos.renderCourse(course, body, todoN);
+  else if (tab === 'files') await renderFilesTab(course, body, files);
   else if (tab === 'notes') {
     notes.sort((a, b) => b.createdAt - a.createdAt);
     body.innerHTML = notes.length ? `<div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="btn small" id="c-export" title="选课件、笔记、录音，导出成 Word 讲义或者喂给 AI 的资料包">导出学习资料</button><button class="btn small primary" id="c-newnote">＋ 空白笔记</button></div><div class="card list">${notes.map(noteItem).join('')}</div>`
@@ -2724,7 +2742,7 @@ function renderLiveRunning() {
       <button class="btn small" id="l-focus" aria-pressed="false" title="隐藏导航，按 Esc 退出">专注字幕</button>
       <div class="grow live-course" style="min-width:120px"><strong>${esc(sess.course ? sess.course.name : '课堂录音')}</strong><div class="hint">${sess.mode === 'VERBATIM' ? '逐字听写' : '整理听写'}${sess.mode === 'VERBATIM' && sess.vocab.length ? ` · ${Math.min(sess.vocab.length, 100)} 个关键词` : ''}</div></div>
       <button class="btn" id="l-mark">${ICON.star}标记重点</button>
-      <button class="btn" id="l-confused" title="课后会用中文重新讲这一段">❓ 没听懂</button>
+      <button class="btn" id="l-confused" title="记下这个位置。字幕下面会马上出刚才一两分钟的中文要点（要填 DeepSeek key），课后还能用中文重讲">❓ 没听懂</button>
       <div class="row" style="gap:4px"><button class="btn small" id="l-minus" aria-label="字小一点">A−</button><button class="btn small" id="l-plus" aria-label="字大一点">A＋</button></div>
     </div>
     ${interpretationBar(sess)}
@@ -2739,6 +2757,7 @@ function renderLiveRunning() {
       <div class="captions" id="captions"></div>
       <div class="interim" id="interim"></div>
       <button class="btn small jump" id="l-jump" hidden>↓ 回到最新</button>
+      <div class="catchup" id="l-catchup" hidden></div>
     </div>`;
   const box = $('#captions');
   const applyView = () => { box.style.setProperty('--cap', s.captionSize + 'px'); $('#interim').style.setProperty('--cap', s.captionSize + 'px'); if (box._live) liveUI.queue(box); };
@@ -2755,11 +2774,18 @@ function renderLiveRunning() {
   $('#l-minus').onclick = () => { s.captionSize = Math.max(14, s.captionSize - 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-plus').onclick = () => { s.captionSize = Math.min(40, s.captionSize + 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-mark').onclick = () => { const t = sess.mark(); toast('已标记 ' + fmtTime(t)); };
-  $('#l-confused').onclick = () => { const t = sess.confused(); toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」'); };
+  $('#l-confused').onclick = () => {
+    const t = sess.confused();   // 先照旧把位置记下来（不靠网络）
+    // 再看要不要在字幕下面出一张「老师刚才在讲什么」的中文小卡片（catchup.js）。它出不出、成不成都不影响上面记位置
+    let card = false;
+    try { card = typeof CatchUp !== 'undefined' && CatchUp.after(sess, t) === true; } catch (e) {}
+    if (!card) toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」');   // 出了卡片就不弹提示条：提示条正好会盖住卡片，「记下了」写在卡片标题里
+  };
   $('#l-quiet-cont').onclick = () => { $('#l-quiet').hidden = true; sess.quietWarned = false; sess.quietSnoozeUntil = Date.now() + 10 * 60000; };
   $('#l-quiet-stop').onclick = () => { $('#l-quiet').hidden = true; $('#l-stop').click(); };
   liveUI.attach(box, sess);
   liveUI.status(sess.connectionStatus || 'connecting');
+  try { if (typeof CatchUp !== 'undefined') CatchUp.mount(sess); } catch (e) {}
   const clock = $('#l-clock');
   let tick;
   clock._syncClock = () => {
@@ -2997,6 +3023,608 @@ function dropNoteIfCancelled(noteId) {
   wrap.addEventListener('click', onClick, true); wrap.addEventListener('keydown', onKey, true);
 }
 
+/* ---------- 2.9.0 改一处、学一处 ----------
+   在回看页「修改转写」里把听错的词改对以后，问一句「以后这门课都这样改吗」。
+   点「记住」= 往这门课的听写纠错规则（course.speechRules，和课程设置里手填的是同一份）里加一条，下次录音由 live.js 的 speechCorrector 套用；
+   之后还可以「套用到以前的录音」：先预览、确认后才改，只改英文原文，改之前的原文留在每句的 raw 里，
+   每段录音上记一笔 fixLog（哪次、哪几句、改前改后），所以刷新页面、换一台设备以后都还能「撤回这次套用」。
+   哪几处会被改，一律交给真正录音时用的 speechCorrector 来判断，这里不另写一套匹配。 */
+const FixLearn = (() => {
+  const MAX_RULES = 50, MAX_LEN = 80, MAX_WORDS = 4;   // 前两个要和 live.js 的 speechCorrector、课程设置里的上限一致（tools/check_learnfix.cjs 会核对）
+  const KEEP_LOG = 12;                                 // 每段录音最多留最近 12 次批量修改的记录（更早的不能再一键撤回，原文仍在 raw 里）
+  const MARK = '\u0001';
+  // 太常见的词：单独拿来当「误听」会把别的句子里本来对的话也改掉（例如把 a 一律改成 the），所以不学
+  const COMMON = new Set((`a an the this that these those there here it its it's i i'm you your we our us they them their he him his she her me my mine
+    is are was were be been being am do does did done doing have has had having will would shall should can could may might must
+    not no nor yes so too very just only also even still yet then than now
+    and or but if because as while when where what which who whom whose why how
+    of in on at by for with about against between into through during before after above below to from up down out off over under again once
+    all any both each few more most other some such own same
+    one two three four five six seven eight nine ten first second last next new old good bad big small long little much many
+    get got go goes going went gone make made take took come came see saw know knew think thought say said says tell told want use used using
+    find give gave work call try ask need feel become leave put mean keep let begin seem help talk turn start show hear play run move like live
+    believe hold bring happen write sit stand lose pay meet look looks looking
+    thing things time times way ways day days year years people man men woman women lot lots kind sort bit part case point number
+    okay ok right well yeah yep oh um uh hmm
+    don't doesn't didn't isn't aren't wasn't weren't can't couldn't won't wouldn't shouldn't i've you've we've they've i'll you'll we'll they'll
+    he's she's that's there's what's let's we're you're they're
+    about above across actually almost alone along already although always among another answer anyone anybody anything anyway around asked
+    away back became behind best better beyond bring brought build built buy came cannot carry cause certain change check child children
+    city class clear close cold common complete consider country course cover cut data date deal decide different door draw early earth
+    east easy either else end enough ever every everyone everybody everything everyday example fact fall family far fast father feet fell
+    felt field final fine fire follow food foot force form found free friend front full general girl given great green ground group grow
+    half hand hard head heard heart here high himself herself home hope hour house however human hundred idea important inside instead
+    itself kept known land large late later lead learn least left less letter life light line list lost love low main mark matter maybe
+    might mile mind miss money month morning mother name near never night none north note nothing notice often open order others outside
+    page paper past pattern perhaps person picture piece place plan plant possible power probably problem question quite rather reach read
+    ready real really reason red remember rest result river road room round rule school sea seen sentence several short side simple since
+    sing six size slow someone somebody something sometimes sometime soon sound south space special spell state stay step stood stop story
+    street strong study sun sure table teach thank themselves though thousand today tonight tomorrow together top toward towards town tree
+    true understand unit until upon usually voice wait walk warm watch water week weak whether white whole hole wide wife wind wish within
+    without word world wrong young sat set add sum due net fee sale sell rate into onto ahead apart nobody anymore whatever whenever wherever
+    altogether buy won son ate led per law`).split(/\s+/));
+  const WORD = /^\p{Script=Latin}+(?:['’-]\p{Script=Latin}+)*$/u;                      // 字母组成的词，中间可以有撇号、连字符
+  const TRIM = /^[\s.,;:!?…"“”‘’'()[\]{}，。；：！？、]+|[\s.,;:!?…"“”‘’'()[\]{}，。；：！？、]+$/g;   // 一段话两头的标点、引号、括号
+  const toks = t => String(t || '').trim().split(/\s+/).filter(Boolean);
+  const keyOf = w => w.toLowerCase().replace(/’/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');   // 比较用：不看大小写和两头的标点
+  const squash = t => String(t).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  // 比较用：不看大小写和标点，但词和词之间的空格算数（连字符当空格：right of use 和 right-of-use 是同一个写法）
+  const flat = t => String(t).toLowerCase().replace(/[-‐‑–—]+/g, ' ').replace(/[^\p{L}\p{N}\s]+/gu, '').replace(/\s+/g, ' ').trim();
+  const plain = w => w.toLowerCase().replace(/’/g, "'");
+  const ready = () => typeof speechCorrector === 'function';
+  const fixer = rule => ready() ? speechCorrector([{ from: rule.from, to: rule.to }]) : t => t;
+  const swap = (text, rule) => fixer(rule)(String(text || ''));
+  // 同一个词的单复数、时态变化（cost / costs / costing）不是听错
+  const stem = w => { w = plain(w).replace(/'s$/, ''); const cut = w.replace(/ies$/, 'y').replace(/(?:ing|ed|es|s)$/, ''); return (cut.length >= 3 ? cut : w).replace(/e$/, ''); };
+  const inflected = (a, b) => {
+    a = plain(a); b = plain(b);
+    if (stem(a) === stem(b)) return true;
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    return short.length >= 3 && long.startsWith(short) && ['s', 'es', 'd', 'ed', 'ing', "'s", 'ly', 'r', 'er'].includes(long.slice(short.length));
+  };
+
+  /* 这一条能不能学成规则。能学返回 ''，不能学返回原因：
+     empty 一边是空的 / long 太长或超过 4 个词 / letters 改前那段不是纯字母的词或词组（或改后的写法存不进规则）/
+     same 只差大小写、标点、连字符 / common 改前那段全是常见词或一两个字母的词，或者是单独一个不超过 4 个字母的短词（buy、hour、form 这类：
+     记成规则以后每节课里本来对的也会被改掉，这种要学就去课程设置里手填）/ inflect 只是单复数、时态变化 /
+     听写把一个术语拆成两个词（good will → goodwill、in come → income）是课堂上最常见的错：字母一个没变、只是并成了一个词的照样能学，
+     只要并出来的不是平常话里的词（may be → maybe、in to → into 这类两种写法都对，不学）。
+     loop 改后的写法里又含有改前的写法（套用两遍会越改越长） */
+  function judge(from, to) {
+    from = String(from || ''); to = String(to || '');
+    if (!from || !to) return 'empty';
+    if (from.length > MAX_LEN || to.length > MAX_LEN) return 'long';
+    const fw = from.split(' '), tw = to.split(' ');
+    if (fw.length > MAX_WORDS || tw.length > MAX_WORDS) return 'long';
+    if (!fw.every(w => WORD.test(w))) return 'letters';
+    if (!/[\p{L}\p{N}]/u.test(to) || /[\n\r→]/.test(to) || to.includes('->')) return 'letters';   // 课程设置里一行一条、用箭头分隔：带箭头或换行的存进去会读不回来
+    if (flat(from) === flat(to)) return 'same';
+    const letters = squash(from);
+    if (letters === squash(to) && fw.length > tw.length) {   // 几个词并成了一个（或更少的几个）
+      if (letters.length < 5 || tw.some(w => COMMON.has(plain(w)))) return 'common';
+    } else {
+      if (fw.every(w => w.length <= 2 || COMMON.has(plain(w)))) return 'common';
+      // 单独一个短词（buy、hour、form、sea…）几乎都是平常话里的词，词表列不全，所以按长度一刀切；
+      // 一个元音都没有的（jst、cpd）不是英文单词，只会是把缩写听错了，照样能学
+      if (fw.length === 1 && letters.length <= 4 && /[aeiouy]/.test(letters)) return 'common';
+    }
+    if (fw.length === 1 && tw.length === 1 && inflected(fw[0], tw[0])) return 'inflect';
+    if (swap(to, { from, to }) !== to) return 'loop';
+    return '';
+  }
+
+  // 两句话按词对齐，找出被换掉的几小段：a[a0..a1) 换成了 b[b0..b1)
+  function hunks(a, b) {
+    let s = 0;
+    while (s < a.length && s < b.length && a[s] === b[s]) s++;
+    let ea = a.length, eb = b.length;
+    while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+    const n = ea - s, m = eb - s;
+    if (!n && !m) return [];
+    if (!n || !m || n * m > 40000) return [{ a0: s, a1: ea, b0: s, b1: eb }];
+    const W = m + 1, dp = new Uint16Array((n + 1) * W);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+      dp[i * W + j] = a[s + i] === b[s + j] ? dp[(i + 1) * W + j + 1] + 1 : Math.max(dp[(i + 1) * W + j], dp[i * W + j + 1]);
+    }
+    const out = [];
+    let i = 0, j = 0, cur = null;
+    const shut = () => { if (cur) { cur.a1 = s + i; cur.b1 = s + j; out.push(cur); cur = null; } };
+    while (i < n || j < m) {
+      if (i < n && j < m && a[s + i] === b[s + j]) { shut(); i++; j++; continue; }
+      if (!cur) cur = { a0: s + i, a1: s + i, b0: s + j, b1: s + j };
+      if (j >= m || (i < n && dp[(i + 1) * W + j] >= dp[i * W + j + 1])) i++; else j++;
+    }
+    shut();
+    return out;
+  }
+
+  // 一句话改前改后 → 可以学的「错的 → 对的」。整句重写、只加词 / 只删词、只改标点大小写的都不算
+  function pairsOf(before, after) {
+    const A = toks(before), B = toks(after);
+    if (!A.length || !B.length) return [];
+    const hs = hunks(A.map(keyOf), B.map(keyOf));
+    const changed = hs.reduce((n, h) => n + (h.a1 - h.a0), 0);
+    if (hs.length > 3 || (A.length >= 6 && changed * 2 > A.length)) return [];   // 改了一大半：是重写，不是纠错
+    const out = [];
+    for (const h of hs) {
+      if (h.a1 === h.a0 || h.b1 === h.b0 || h.a1 - h.a0 > MAX_WORDS || h.b1 - h.b0 > MAX_WORDS) continue;
+      const rawFrom = A.slice(h.a0, h.a1).join(' ').replace(TRIM, '');
+      let to = B.slice(h.b0, h.b1).join(' ').replace(TRIM, '');
+      // 句子开头那个词的大写是因为在句首：规则里记成小写，不然以后句子中间也会冒出大写（全大写的缩写 GST、IFRS 不动）
+      const atStart = h.a0 === 0 || /[.!?。！？]["”’)]*$/.test(A[h.a0 - 1]);
+      if (atStart && /^\p{Lu}/u.test(rawFrom) && /^\p{Lu}\p{Ll}+(?:$|[\s-])/u.test(to)) to = to[0].toLowerCase() + to.slice(1);
+      const from = rawFrom.toLowerCase();
+      if (!judge(from, to)) out.push({ from, to });
+    }
+    return out;
+  }
+
+  // 一次保存里改过的所有句子 → 去重后的建议（同一个「错的」只留出现次数最多的那个写法），最多 max 条
+  function suggest(changes, max = 6) {
+    const byFrom = new Map();
+    for (const c of Array.isArray(changes) ? changes : []) {
+      const seen = new Set();
+      for (const p of pairsOf(c && c.before, c && c.after)) {
+        if (seen.has(p.from + MARK + p.to)) continue;
+        seen.add(p.from + MARK + p.to);
+        const tos = byFrom.get(p.from) || new Map();
+        tos.set(p.to, (tos.get(p.to) || 0) + 1);
+        byFrom.set(p.from, tos);
+      }
+    }
+    const out = [];
+    for (const [from, tos] of byFrom) {
+      let best = null;
+      for (const [to, n] of tos) if (!best || n > best.n) best = { from, to, n };
+      out.push(best);
+    }
+    return out.slice(0, max);
+  }
+
+  /* ----- 规则：格式和课程设置里手填的完全一样（{ from, to }），同一个「错的」只留一条 ----- */
+  const sameFrom = (r, from) => String(r && r.from || '').trim().toLowerCase() === String(from).toLowerCase();
+  // 直接改传进来的课程对象（在 DB.patch 里用）。status：added 加上了 / same 早就有 / clash 已有同一个「错的」但写法不同 / replaced 换成了新的 / full 到上限了
+  function addRule(course, from, to, replace) {
+    const rules = Array.isArray(course.speechRules) ? course.speechRules : [];
+    const k = rules.findIndex(r => sameFrom(r, from));
+    if (k >= 0) {
+      const prev = String(rules[k].to || '');
+      if (prev.trim() === to) return { status: 'same', changed: false };
+      if (!replace) return { status: 'clash', prev, changed: false };
+      rules[k] = { from, to };
+      course.speechRules = rules;
+      return { status: 'replaced', prev, changed: true };
+    }
+    if (rules.length >= MAX_RULES) return { status: 'full', changed: false };
+    course.speechRules = rules.concat([{ from, to }]);
+    return { status: 'added', changed: true };
+  }
+  // 撤回刚才记的那一条：规则还是我们写的样子才动；当时是「换成新的」就换回原来的写法
+  function dropRule(course, from, to, prev) {
+    const rules = Array.isArray(course.speechRules) ? course.speechRules : [];
+    const k = rules.findIndex(r => sameFrom(r, from));
+    if (k < 0 || String(rules[k].to || '').trim() !== to) return false;
+    if (prev) rules[k] = { from, to: prev }; else rules.splice(k, 1);
+    course.speechRules = rules;
+    return true;
+  }
+
+  /* ----- 套用到已有的录音 ----- */
+  // 把一句话按「会被改的地方」切开：返回 { bits, hits }，bits 比 hits 多一段，hits 是原文里被换掉的那几小段
+  function pieces(text, rule) {
+    text = String(text || '');
+    if (!ready() || !text || text.includes(MARK)) return { bits: [text], hits: [] };
+    const from = String(rule.from || '').trim();
+    const bits = swap(text, { from, to: MARK }).split(MARK), hits = [];
+    let pos = 0;
+    for (let i = 0; i < bits.length - 1; i++) { pos += bits[i].length; hits.push(text.slice(pos, pos + from.length)); pos += from.length; }
+    return { bits, hits };
+  }
+  const usable = g => !!g && !g.gap && typeof g.en === 'string' && !!g.en;   // 断网空档的占位句不碰
+  /* 一句话套上规则以后的样子：{ after, n: 改了几处, tos: 每一处换上去的写法 }；不用改返回 null。
+     规则里「对的」是小写开头（句首的大写不带进规则）、而被换掉的那段在句首而且原来是大写开头时，换上去的也大写开头，
+     不然「A cruel basis records…」会变成小写开头的「accrual basis records…」，看着像又被改坏了。句子中间的照规则原样写。
+     只在套用到已有录音这一步这样做；录音时的 speechCorrector 不动。
+     例外：「对的」头一个词本来就是小写开头、后面带大写的专有写法（iPhone、eBay、mRNA、pH），在句首也照原样写，不改成 IPhone。 */
+  function rewrite(text, rule) {
+    const after = swap(text, rule);
+    if (after === text) return null;
+    const { bits, hits } = pieces(text, rule), to = String(rule.to || '');
+    const plain = /^\p{Ll}/u.test(to) && !/\p{Lu}/u.test(to.split(/\s/)[0]);   // 头一个词是普通的小写词，句首才跟着大写
+    if (!hits.length || bits.join(to) !== after) return { after, n: Math.max(1, hits.length), tos: null };
+    let before = '';
+    const tos = hits.map((h, i) => {
+      before += bits[i];
+      const atStart = /(?:^|[.!?。！？…]["”’)\]]*\s)\s*["“‘(\[]*$/.test(before);
+      before += h;
+      return atStart && plain && /^\p{Lu}/u.test(h) ? to[0].toUpperCase() + to.slice(1) : to;
+    });
+    return { after: bits.map((b, i) => b + (i < tos.length ? tos[i] : '')).join(''), n: hits.length, tos };
+  }
+  // 这段录音里会改哪几句（只看，不改）
+  function scanSession(s, rule) {
+    const segs = [];
+    let count = 0;
+    (s && Array.isArray(s.segments) ? s.segments : []).forEach((g, i) => {
+      if (!usable(g)) return;
+      const r = rewrite(g.en, rule);
+      if (!r) return;
+      count += r.n;
+      segs.push({ i, t: g.t, before: g.en, after: r.after, n: r.n, tos: r.tos });
+    });
+    return { count, segs };
+  }
+  const logOf = s => (s && Array.isArray(s.fixLog) ? s.fixLog : []).filter(e => e && e.id && Array.isArray(e.items) && e.items.length);
+  // 真的改（在 DB.patch 里用，直接改传进来的录音记录）。返回改了几处
+  function applySession(cur, rule, batch, at) {
+    const found = scanSession(cur, rule);
+    if (!found.count) return 0;
+    const items = [];
+    for (const x of found.segs) {
+      const g = cur.segments[x.i];
+      const item = { k: g.id || '', t: g.t, was: g.en, now: x.after };
+      if (x.n > 1) item.n = x.n;   // 这一句里不止一处
+      // 原文留在 raw 里（和录音时纠错、翻译模型改词用的是同一个字段）；raw 里已经有更早的原文就不覆盖
+      if (g.raw == null || g.raw === '') { g.raw = g.en; item.raw = 1; }
+      g.en = x.after;
+      items.push(item);
+    }
+    cur.fixLog = logOf(cur).concat([{ id: batch, at, from: rule.from, to: rule.to, n: found.count, items }]).slice(-KEEP_LOG);
+    return found.count;
+  }
+  // 撤回某一次套用：只把「还是我们改成的样子」的句子改回去；之后又手动改过的不动。返回 { back, kept }（都按「处」算），没有这一次的记录返回 null
+  function undoSession(cur, batch) {
+    const log = logOf(cur), entry = log.find(e => e.id === batch);
+    if (!entry) return null;
+    let back = 0, kept = 0;
+    const segs = Array.isArray(cur.segments) ? cur.segments : [];
+    for (const it of entry.items) {
+      const g = segs.find(x => x && (x.id || '') === it.k && x.t === it.t);
+      const n = Number(it.n) || 1;
+      if (!g || g.en !== it.now) { kept += n; continue; }
+      g.en = it.was;
+      if (it.raw && g.raw === it.was) delete g.raw;
+      back += n;
+    }
+    const rest = log.filter(e => e.id !== batch);
+    if (rest.length) cur.fixLog = rest; else delete cur.fixLog;
+    return { back, kept };
+  }
+
+  // 现在不能动这段录音的原因（正在录 / 正在翻译 / 正在补转），能动返回 ''
+  function skipWhy(sid) {
+    try { if (State.live && State.live.record && State.live.record.id === sid) return '正在录音'; } catch (e) {}
+    try { if (typeof SessionTr !== 'undefined' && SessionTr.running(sid)) return '正在翻译成中文'; } catch (e) {}
+    try { if (typeof Retranscribe !== 'undefined' && Retranscribe.busy(sid)) return '正在用录音补转'; } catch (e) {}
+    return '';
+  }
+  const byTime = (a, b) => (b.startedAt || 0) - (a.startedAt || 0);
+
+  async function remember(courseId, from, to, replace) {
+    let res = null;
+    const saved = await DB.patch('courses', courseId, cur => { res = addRule(cur, from, to, replace); if (!res.changed) return false; });
+    if (!saved) return { status: 'gone' };
+    res.rules = saved.speechRules || [];
+    return res;
+  }
+  async function forget(courseId, from, to, prev) {
+    let ok = false;
+    const saved = await DB.patch('courses', courseId, cur => { ok = dropRule(cur, from, to, prev); if (!ok) return false; });
+    return { ok, rules: saved ? saved.speechRules || [] : null };
+  }
+  // 这门课的录音，不算云同步留下的「（冲突副本）」：内容和原来那段差不多，算进去同一处会数两遍；副本是留底，套用规则时也不去改它。
+  // 和首页、翻原话用同一个判断（Todos.isCopy）。撤回不走这里：副本里要是带着以前批量改的记录，照样能一起撤回
+  const isCopy = s => typeof Todos !== 'undefined' && !!Todos.isCopy && Todos.isCopy(s);
+  const ofCourse = async courseId => (await DB.byIndex('sessions', 'courseId', courseId)).filter(s => !isCopy(s));
+  // 问「要不要记住」之前先数一下：这门课现有的录音里，这些「错的」还各有多少处没改（记成规则以后，录音时这些写法都会被改）。只数，不改
+  async function countLeft(rules, courseId) {
+    const list = await ofCourse(courseId);
+    return rules.map(rule => {
+      let places = 0, sessions = 0;
+      for (const s of list) { const n = scanSession(s, rule).count; if (n) { places += n; sessions++; } }
+      return { places, sessions };
+    });
+  }
+  /* 这门课所有录音里的批量修改记录，按「哪一次」合起来：[{ id, at, from, to, places, sessions: [{ id, title, n }] }]，新的在前。
+     回看页用：当前这段自己一处都没被改到时，也得找得到「撤回」。读一遍这门课的录音要一点时间，所以记着；录音一有改动就作废重读。 */
+  const courseLogs = new Map();
+  try { if (typeof DB.onChange === 'function') DB.onChange(store => { if (!store || store === 'sessions') courseLogs.clear(); }); } catch (e) {}
+  function courseLog(courseId) {
+    if (!courseId) return Promise.resolve([]);
+    if (!courseLogs.has(courseId)) {
+      const p = DB.byIndex('sessions', 'courseId', courseId).then(list => {
+        const by = new Map();
+        for (const s of list) for (const e of logOf(s)) {
+          const b = by.get(e.id) || { id: e.id, at: e.at, from: e.from, to: e.to, places: 0, sessions: [] };
+          const n = Number(e.n) || e.items.length;
+          b.places += n; b.sessions.push({ id: s.id, title: s.title || '', n });
+          by.set(e.id, b);
+        }
+        return Array.from(by.values()).sort((a, b) => (b.at || 0) - (a.at || 0));
+      });
+      courseLogs.set(courseId, p);
+      p.catch(() => { if (courseLogs.get(courseId) === p) courseLogs.delete(courseId); });
+    }
+    return courseLogs.get(courseId);
+  }
+  // 预览：这门课哪几段录音会改、各几处
+  async function scanAll(rule, courseId) {
+    const list = (await ofCourse(courseId)).sort(byTime);
+    const out = { total: 0, sessions: [], skipped: [] };
+    for (const s of list) {
+      const found = scanSession(s, rule);
+      if (!found.count) continue;
+      const why = skipWhy(s.id);
+      if (why) { out.skipped.push({ title: s.title || '', why }); continue; }
+      out.total += found.count;
+      out.sessions.push({ id: s.id, title: s.title || '', startedAt: s.startedAt, count: found.count, segs: found.segs });
+    }
+    return out;
+  }
+  // 确认后真的改。一段一段写，每段各自带着这一次的记录：中途哪段没写成，已经写的照样能撤回
+  async function applyAll(rule, courseId) {
+    const batch = DB.uid('fx_'), at = Date.now();
+    const list = (await ofCourse(courseId)).sort(byTime);
+    const out = { batch, sessions: 0, places: 0, ids: [], list: [], skipped: [], failed: [] };
+    for (const s of list) {
+      if (!scanSession(s, rule).count) continue;
+      const why = skipWhy(s.id);
+      if (why) { out.skipped.push({ title: s.title || '', why }); continue; }
+      try {
+        let n = 0;
+        const saved = await DB.patch('sessions', s.id, cur => { n = skipWhy(cur.id) ? 0 : applySession(cur, rule, batch, at); if (!n) return false; });
+        if (saved && n) { out.sessions++; out.places += n; out.ids.push(s.id); out.list.push({ id: s.id, title: saved.title || '', n }); }
+      } catch (e) { out.failed.push({ title: s.title || '', why: e && e.message || String(e) }); }
+    }
+    courseLogs.delete(courseId);
+    return out;
+  }
+  // 撤回这一次套用：这门课里带着这次记录的录音都改回去（sid：从哪段录音的页面点的，它不在这门课里时也算上）
+  async function undoAll(batch, courseId, sid) {
+    const list = courseId ? await DB.byIndex('sessions', 'courseId', courseId) : [];
+    if (sid && !list.some(x => x.id === sid)) { const one = await DB.get('sessions', sid); if (one) list.push(one); }
+    const out = { sessions: 0, back: 0, kept: 0, skipped: [], failed: [] };
+    for (const s of list) {
+      if (!logOf(s).some(e => e.id === batch)) continue;
+      const why = skipWhy(s.id);
+      if (why) { out.skipped.push({ title: s.title || '', why }); continue; }
+      try {
+        let r = null;
+        const saved = await DB.patch('sessions', s.id, cur => { r = skipWhy(cur.id) ? null : undoSession(cur, batch); if (!r) return false; });
+        if (saved && r) { out.sessions++; out.back += r.back; out.kept += r.kept; }
+      } catch (e) { out.failed.push({ title: s.title || '', why: e && e.message || String(e) }); }
+    }
+    courseLogs.clear();
+    return out;
+  }
+
+  /* ----- 回看页上的那张卡片 ----- */
+  let st = null;      // { sid, items }：这次保存问出来的几条。只在这次打开期间有；撤回入口靠录音记录上的 fixLog，刷新后还在
+  let ui = null;      // { host, ctx }：现在画在哪
+  let working = 0;
+  const q = t => `「${esc(t)}」`;
+  const names = list => list.map(x => `「${x.title || '没有标题的录音'}」${x.why}`).join('、');
+
+  // 保存修改后调用：changes = [{ before, after }]（英文原文改前改后）。返回这次问了几条
+  function offer(sid, changes) {
+    if (!ready()) return 0;
+    let fresh = [];
+    try { fresh = suggest(changes); } catch (e) { fresh = []; }
+    if (!fresh.length) return 0;
+    const old = st && st.sid === sid ? st.items.filter(x => x.step === 'kept' && !fresh.some(f => f.from === x.from)) : [];
+    st = { sid, items: fresh.map(f => ({ from: f.from, to: f.to, n: f.n, step: 'ask' })).concat(old) };
+    return fresh.length;
+  }
+  const busy = sid => working > 0 && !!st && st.sid === sid;
+
+  function placeHTML(x, rule) {
+    const { bits, hits } = pieces(x.before, rule);
+    if (!hits.length) return `<del>${esc(x.before)}</del> <ins>${esc(x.after)}</ins>`;
+    const short = (t, where) => t.length <= 70 ? t : where === 'head' ? '…' + t.slice(-60) : where === 'tail' ? t.slice(0, 60) + '…' : t.slice(0, 30) + ' … ' + t.slice(-30);
+    return bits.map((b, i) => esc(short(b, i === 0 ? 'head' : i === bits.length - 1 ? 'tail' : 'mid')) + (i < hits.length ? `<del>${esc(hits[i])}</del><ins>${esc(x.tos && x.tos[i] != null ? x.tos[i] : rule.to)}</ins>` : '')).join('');
+  }
+  function previewHTML(it, k) {
+    const sc = it.scan;
+    const skipped = sc.skipped.length ? `<p class="hint">${esc(names(sc.skipped))}，这次先跳过。</p>` : '';
+    if (!sc.total) return `<div class="learn-preview"><p>这门课现有的录音里没有找到 ${q(it.from)}，不用改。</p>${skipped}<div class="learn-acts"><button class="btn small" data-lf="unscan" data-k="${k}">知道了</button></div></div>`;
+    const openAll = sc.total <= 8;
+    return `<div class="learn-preview">
+      <p>这门课的录音里找到 <b>${sc.total}</b> 处 ${q(it.from)}，在 ${sc.sessions.length} 段录音里。确认后改成 ${q(it.to)}：</p>
+      ${sc.sessions.map((s, n) => `<details class="learn-sess"${openAll || n === 0 ? ' open' : ''}><summary>${esc(fmtDate(s.startedAt))} · ${esc(s.title || '没有标题的录音')} · ${s.count} 处</summary>
+        ${s.segs.slice(0, 20).map(x => `<div class="learn-place"><span class="learn-t">${fmtTime(x.t || 0)}</span><span class="learn-line">${placeHTML(x, it)}</span></div>`).join('')}
+        ${s.segs.length > 20 ? `<div class="hint">这段录音还有 ${s.segs.length - 20} 句，改法一样，没有全列出来。</div>` : ''}</details>`).join('')}
+      <p class="hint">只改英文原文，中文翻译不会跟着变（想改中文，到那段录音里点「修改转写」）。改之前的原文都留着，改完随时可以点「撤回这次套用」。</p>${skipped}
+      <div class="learn-acts"><button class="btn small primary" data-lf="apply" data-k="${k}">确认修改这 ${sc.total} 处</button><button class="btn small" data-lf="unscan" data-k="${k}">先不改</button></div></div>`;
+  }
+  function rowHTML(it, k, course) {
+    const spin = it.busy ? '<span class="spin" aria-hidden="true"></span>' : '';
+    const note = it.note ? `<p class="learn-note${it.bad ? ' bad' : ''}">${esc(it.note)}</p>` : '';
+    const pair = `<del>${esc(it.from)}</del> 改成 <ins>${esc(it.to)}</ins>`;
+    if (it.step === 'ask') {
+      if (it.full) return `<div class="learn-row"><div class="learn-q">这门课的听写纠错已经有 ${MAX_RULES} 条，到上限了，${q(it.from + ' → ' + it.to)} 这条没记上。先去这门课右上角「⋯」→「课程设置」→「听写纠错」删掉几条不用的，再回来点「再试一次」。${note}</div>
+        <div class="learn-acts">${spin}<a class="btn small" href="#course-${esc(course.id)}">去这门课</a><button class="btn small primary" data-lf="keep" data-k="${k}">再试一次</button><button class="btn small" data-lf="skip" data-k="${k}">不用了</button></div></div>`;
+      if (it.clash) return `<div class="learn-row"><div class="learn-q">这门课已经记过把 <del>${esc(it.from)}</del> 改成 <ins>${esc(it.clash)}</ins>。要换成 <ins>${esc(it.to)}</ins> 吗？${note}</div>
+        <div class="learn-acts">${spin}<button class="btn small primary" data-lf="swap" data-k="${k}">换成新的</button><button class="btn small" data-lf="skip" data-k="${k}">保留原来的</button></div></div>`;
+      // 这门课别的句子里还留着同样的写法：记成规则以后录音时都会被改，先说清楚（那些地方要是本来就对，就不该记）
+      const left = it.left && it.left.places ? `<p class="learn-note learn-warn">注意：这门课的录音里还有 ${it.left.places} 处 ${q(it.from)}（在 ${it.left.sessions} 段录音里）没改过。记住以后，录音时听到的 ${q(it.from)} 都会写成 ${q(it.to)}；要是那些地方本来就是对的，点「不用」。</p>` : '';
+      return `<div class="learn-row"><div class="learn-q">以后这门课都把 ${pair} 吗？${it.n > 1 ? `<span class="hint">（这次有 ${it.n} 句这样改）</span>` : ''}${left}${note}</div>
+        <div class="learn-acts">${spin}<button class="btn small primary" data-lf="keep" data-k="${k}">记住</button><button class="btn small" data-lf="skip" data-k="${k}">不用</button></div></div>`;
+    }
+    const head = it.added ? `记住了：以后这门课录音时，听到 <del>${esc(it.from)}</del> 会自动写成 <ins>${esc(it.to)}</ins>。` : `这门课已经记过把 ${pair}，以后录音时会自动改。`;
+    // 已经套用过的：每一次一句说明，各有各的「撤回」（一般只有一次；有录音被跳过、后来又补套用时才会有第二次）
+    const dones = it.done || [], many = dones.length > 1, last = dones[dones.length - 1];
+    // 改了哪几段要写出来、能点过去：当前这一段自己没被改到时，以后只有在那几段的页面上才看得到改了什么
+    const where = d => (d.list && d.list.length ? `（${d.list.map(x => `<a href="#session-${esc(x.id)}">${esc(x.title || '没有标题的录音')}</a> ${x.n} 处`).join('、')}）` : '');
+    const doneHTML = dones.map((d, i) => `<p class="learn-note">${many ? `第 ${i + 1} 次：` : ''}${d.places ? `已经改好：${d.sessions} 段录音、${d.places} 处${where(d)}。中文翻译没有跟着变，想改中文到那段录音里点「修改转写」。以后想撤回：打开这门课任何一段录音，转写上方有一行「…批量改的 · 可以撤回」。` : '这次一处都没改成。'}${d.skipped.length ? esc(names(d.skipped)) + '，这次跳过了。' : ''}${d.failed.length ? esc(d.failed.map(x => `「${x.title}」没改成（${x.why}）`).join('、')) + '。检查本机存储空间后可以再套用一次。' : ''}</p>`).join('');
+    const undoBtns = dones.map((d, i) => d.places ? `<button class="btn small" data-lf="undo" data-batch="${esc(d.batch)}">${many ? `撤回第 ${i + 1} 次套用` : '撤回这次套用'}</button>` : '').join('');
+    const more = !last ? `<button class="btn small primary" data-lf="scan" data-k="${k}">套用到以前的录音</button>`
+      : last.skipped.length || last.failed.length ? `<button class="btn small" data-lf="scan" data-k="${k}">再找一遍没改到的</button>` : '';
+    const body = doneHTML + (it.scan ? previewHTML(it, k)
+      : `<div class="learn-acts">${spin}${more}${undoBtns}${it.added && !last ? `<button class="btn small" data-lf="forget" data-k="${k}">不记了</button>` : ''}<button class="btn small" data-lf="skip" data-k="${k}">好了</button></div>`);
+    return `<div class="learn-row kept"><div class="learn-q"><span class="learn-ok" aria-hidden="true">✓</span> ${head}${note}</div>${body}</div>`;
+  }
+  function paint() {
+    if (!ui || !ui.host.isConnected) return;
+    const { host, logHost, ctx } = ui;
+    const items = st && st.sid === ctx.id ? st.items : [];
+    const shown = items.map((it, k) => it.step === 'gone' ? '' : rowHTML(it, k, ctx.course || {})).filter(Boolean);
+    let html = '';
+    if (shown.length && !ctx.course) {
+      html += `<div class="learn" id="s-learn-card"><div class="learn-row"><div class="learn-q">想让以后的课自动这样改？这段录音还没归到课程里，没法记成这门课的规则。先在上面把它放进一门课，这里就会问你。</div><div class="learn-acts"><button class="btn small" data-lf="close">知道了</button></div></div></div>`;
+    } else if (shown.length) {
+      html += `<div class="learn" id="s-learn-card" role="region" aria-label="听写纠错">
+        <div class="learn-head"><b>刚才改的词，要不要让这门课以后自动改对？</b><button class="btn small ghost" data-lf="close">关闭</button></div>
+        ${shown.join('')}
+        ${items.some(x => x.step === 'kept') ? '<p class="hint learn-foot">记住的规则在这门课右上角「⋯」→「课程设置」→「听写纠错」里，随时可以改、可以删。</p>' : ''}</div>`;
+    }
+    host.innerHTML = html;
+    html = '';
+    const log = logHost ? logOf(ctx.s) : [];
+    // 这门课别的录音里的批量修改（ui.all 是整门课的，读到了才有）：这一段自己没被改到，也要在这里找得到「撤回」
+    const all = logHost && Array.isArray(ui.all) ? ui.all : [];
+    const elsewhere = b => b.sessions.filter(x => x.id !== ctx.id);
+    const links = b => elsewhere(b).map(x => `<a href="#session-${esc(x.id)}">${esc(x.title || '没有标题的录音')}</a> ${x.n} 处`).join('、');
+    const others = all.filter(b => !log.some(e => e.id === b.id) && elsewhere(b).length);
+    if (log.length || others.length) {
+      const total = log.reduce((n, e) => n + (Number(e.n) || e.items.length), 0);
+      const otherTotal = others.reduce((n, b) => n + elsewhere(b).reduce((m, x) => m + x.n, 0), 0);
+      const also = e => { const b = all.find(x => x.id === e.id); return b && elsewhere(b).length ? `，另外还改了 ${links(b)}` : ''; };
+      html += `<details class="learn-log"${ui.logOpen ? ' open' : ''}><summary>${log.length ? `这段录音有 ${total} 处是按听写纠错批量改的 · 可以撤回` : `这门课别的录音里有 ${otherTotal} 处是按听写纠错批量改的 · 可以撤回`}</summary>
+        ${log.slice().reverse().map(e => `<div class="learn-logrow"><div class="grow">${esc(fmtDate(e.at))} 把 <del>${esc(e.from)}</del> 改成了 <ins>${esc(e.to)}</ins> · 这段录音 ${Number(e.n) || e.items.length} 处${also(e)}</div><button class="btn small" data-lf="undo" data-batch="${esc(e.id)}">撤回这次套用</button></div>`).join('')}
+        ${others.map(b => `<div class="learn-logrow"><div class="grow">${esc(fmtDate(b.at))} 把 <del>${esc(b.from)}</del> 改成了 <ins>${esc(b.to)}</ins> · 这段录音没有改到，改的是 ${links(b)}</div><button class="btn small" data-lf="undo" data-batch="${esc(b.id)}">撤回这次套用</button></div>`).join('')}
+        <p class="hint">撤回会把这门课所有录音里这一次改的地方都改回原样；之后又改过的句子不会动。</p></details>`;
+    }
+    if (logHost) logHost.innerHTML = html;
+    for (const el of [host, logHost]) if (el && working) el.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    const lg = logHost && logHost.querySelector('details');
+    if (lg) lg.ontoggle = () => { if (ui && ui.host === host) ui.logOpen = lg.open; };
+  }
+
+  const said = (it, text, bad) => { it.note = text; it.bad = !!bad; };
+  const undoText = r => {
+    const bits = [];
+    bits.push(r.back ? `已撤回：${r.sessions} 段录音、${r.back} 处改回了原样。` : '没有需要改回去的地方。');
+    if (r.kept) bits.push(`有 ${r.kept} 处后来又改过（你手动改的，或者被另一次批量修改改过），没有动。`);
+    if (r.skipped.length) bits.push(names(r.skipped) + '，先没动；等它结束后到那段录音里再点「撤回这次套用」。');
+    if (r.failed.length) bits.push(r.failed.map(x => `「${x.title}」没撤回成（${x.why}）`).join('、') + '。检查本机存储空间后再点一次。');
+    return bits.join('');
+  };
+  async function act(name, k, btn) {
+    if (!ui || working) return;
+    const { ctx } = ui, course = ctx.course;
+    const it = st && st.sid === ctx.id ? st.items[k] : null;
+    const run = async fn => {
+      working++; if (it) it.busy = true; ctx.lock(); paint();
+      try { await fn(); }
+      catch (e) { if (it) said(it, '没弄成：' + (e && e.message || e) + '。检查本机存储空间后再点一次。', true); else toast('没弄成：' + (e && e.message || e) + '。检查本机存储空间后再点一次。', 7000); }
+      finally { working--; if (it) it.busy = false; if (ui) ui.ctx.lock(); paint(); loadAll(); }
+    };
+    if (name === 'close') { if (st && st.sid === ctx.id) st = null; paint(); return; }
+    if (name === 'undo') {
+      const batch = btn.dataset.batch;
+      if (!btn.dataset.armed) {   // 点两下才撤回，免得手滑
+        btn.dataset.armed = '1'; btn.dataset.label = btn.textContent; btn.textContent = '再点一次：确认撤回'; btn.classList.add('danger');
+        setTimeout(() => { if (btn.isConnected && btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = btn.dataset.label; btn.classList.remove('danger'); } }, 3000);
+        return;
+      }
+      const why = ctx.blocked();
+      if (why) { toast(why, 6000); return; }
+      await run(async () => {
+        const r = await undoAll(batch, ctx.s.courseId, ctx.id);
+        const text = undoText(r);
+        const mine = st && st.sid === ctx.id ? st.items.filter(x => (x.done || []).some(d => d.batch === batch)) : [];
+        for (const x of mine) {
+          if (!r.skipped.length && !r.failed.length) { x.done = x.done.filter(d => d.batch !== batch); x.scan = null; }
+          said(x, text, r.failed.length > 0);
+        }
+        toast(text, 7000);
+        await ctx.sync();
+      });
+      return;
+    }
+    if (!it) return;
+    if (name === 'skip') { it.step = 'gone'; if (st.items.every(x => x.step === 'gone')) st = null; paint(); return; }
+    if (name === 'unscan') { it.scan = null; paint(); return; }
+    if (!course) return;
+    const rule = { from: it.from, to: it.to };
+    if (name === 'keep' || name === 'swap') {
+      await run(async () => {
+        const r = await remember(course.id, it.from, it.to, name === 'swap');
+        it.note = ''; it.bad = false; it.full = false; it.clash = '';
+        if (r.status === 'gone') { said(it, '这门课已经被删掉了，没法记。', true); return; }
+        if (r.status === 'full') { it.full = true; return; }
+        if (r.status === 'clash') { it.clash = r.prev; return; }
+        it.step = 'kept'; it.added = r.status !== 'same'; it.prev = r.status === 'replaced' ? r.prev : '';
+        if (r.rules) course.speechRules = r.rules;
+        if (r.changed) { try { await loadCourses(); } catch (e) {} }
+      });
+    } else if (name === 'forget') {
+      await run(async () => {
+        const r = await forget(course.id, it.from, it.to, it.prev);
+        if (r.rules) course.speechRules = r.rules;
+        it.step = 'ask'; it.added = false; it.scan = null; it.done = [];
+        said(it, r.ok ? (it.prev ? `已经换回原来的写法「${it.prev}」。` : '好，这条不记了。') : '这条规则已经在课程设置里被改过或删掉了，这里没有再动它。');
+        it.prev = '';
+        if (r.ok) { try { await loadCourses(); } catch (e) {} }
+      });
+    } else if (name === 'scan') {
+      await run(async () => { it.note = ''; it.scan = await scanAll(rule, course.id); });
+    } else if (name === 'apply') {
+      const why = ctx.blocked();
+      if (why) { toast(why, 6000); return; }
+      await run(async () => {
+        const r = await applyAll(rule, course.id);
+        it.scan = null;
+        if (!r.places && !r.failed.length && !r.skipped.length) { said(it, '这门课的录音里已经没有要改的地方了。'); return; }
+        it.done = (it.done || []).concat([r]);
+        await ctx.sync();
+      });
+    }
+  }
+  // 读整门课的批量修改记录（不挡页面：先照常画，读到了再补上）
+  function loadAll() {
+    const mine = ui;
+    if (!mine || !mine.logHost || !mine.ctx.s || !mine.ctx.s.courseId) return;
+    courseLog(mine.ctx.s.courseId).then(list => {
+      if (ui !== mine || !mine.host.isConnected) return;
+      const before = JSON.stringify(mine.all || []);
+      mine.all = list;
+      if (!working && JSON.stringify(list) !== before) paint();
+    }).catch(() => {});
+  }
+  // 数一下还没回答的那几条在这门课别的句子里还有多少处（数到了再补上提醒）
+  function probe() {
+    const mine = st, at = ui;
+    if (!mine || !at || !at.ctx.course || mine.sid !== at.ctx.id) return;
+    const todo = mine.items.filter(it => it.step === 'ask' && it.left === undefined);
+    if (!todo.length) return;
+    for (const it of todo) it.left = null;   // 正在数
+    countLeft(todo.map(it => ({ from: it.from, to: it.to })), at.ctx.course.id).then(res => {
+      todo.forEach((it, i) => { it.left = res[i]; });
+      if (st === mine && ui === at && !working && res.some(r => r.places)) paint();
+    }).catch(() => {});
+  }
+  /* 把卡片画进回看页。host 放卡片，logHost 放「批量改过、可以撤回」的记录。ctx：{ id, s, course, blocked() 现在不能改这段录音的原因, lock() 让「修改转写」按钮跟着忙闲变, sync() 库里改完以后把这一页的句子刷新 } */
+  function mount(host, logHost, ctx) {
+    if (!host) return;
+    ui = { host, logHost, ctx, logOpen: false };
+    if (st && st.sid !== ctx.id) st = null;   // 换到另一段录音了：上一段没答完的不带过来
+    const onClick = e => {
+      const b = e.target.closest('[data-lf]');
+      if (!b || b.disabled || b.tagName === 'A') return;
+      act(b.dataset.lf, Number(b.dataset.k), b);
+    };
+    host.onclick = onClick;
+    if (logHost) logHost.onclick = onClick;
+    paint();
+    probe();
+    loadAll();
+  }
+
+  return { MAX_RULES, MAX_LEN, MAX_WORDS, KEEP_LOG, ready, judge, hunks, pairsOf, suggest, addRule, dropRule, pieces, scanSession, applySession, undoSession, logOf,
+    remember, forget, scanAll, applyAll, undoAll, countLeft, courseLog, rewrite, offer, mount, busy };
+})();
+
 /* ---------- 录音回看 ---------- */
 let sessionBriefOff = null;   // 回看页监听「速览生成好了」的事件，离开这页 / 重画时解绑
 const gapCtls = new Map();    // 录音 id → AbortController：正在用录音补转的那一轮，点「停止」用（页面重画后还找得到）
@@ -3056,7 +3684,7 @@ async function renderSession(id) {
     ${!s.brief && (s.segments || []).length >= 12 && ((s.topics || []).length || !briefOk()) ? `<div class="topics noprint" id="s-topicbar">${(s.topics || []).length
       ? s.topics.map((t, i) => `<button class="topic" data-topic="${i}"><b>${esc(t.title)}</b><span>${fmtTime(t.t)}</span></button>`).join('')
       : `<button class="btn small" id="s-topics" title="按老师换话题的位置切段，每段一个标题">${ICON.spark}按话题分段</button>`}</div>` : ''}
-    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
+    ${(s.confused || []).length ? `<div class="card pad confused-box"><div style="font-size:13px;font-weight:700;color:var(--warn);margin-bottom:8px">❓ 没听懂的地方 · ${s.confused.length}</div>${s.confused.map((c, i) => `<div class="cf" data-cf="${i}"><div class="row"><span class="clock" style="font-size:13px">${fmtTime(c.t)}</span><span class="grow hint cf-near">${esc(c.near.slice(-160))}</span><button class="btn small ghost" data-cf-go>跳过去</button><button class="btn small ${c.explain || c.catchup ? '' : 'primary'}" data-cf-ex>${c.explain ? '重新讲' : '用中文重讲'}</button></div>${c.catchup ? `<div class="cf-quick"><b>课上看到的中文要点</b>${esc(c.catchup)}</div>` : ''}${c.explain ? `<div class="md cf-ex">${md(c.explain)}</div>` : '<div class="cf-ex" hidden></div>'}</div>`).join('')}      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="s-todo">${ICON.spark}变成复习清单（Top 5）</button></div></div>` : ''}
     ${(s.highlights || []).length ? `<div class="card pad marks-card">
       <div class="row" style="justify-content:space-between"><b>${ICON.star}标记重点 · ${s.highlights.length}</b><span class="hint">只回看你按过标记的时间点，不用从头听</span></div>
       <div class="mark-list">${s.highlights.map((h, i) => `<div class="mark-item"><button class="mark-time" data-hl="${i}" title="跳到这一句">${fmtTime(h.t)}</button><span class="grow mark-near">${esc((h.near || '').slice(0, 90) || '（这里没识别到文字）')}</span><button class="btn small ghost" data-hl-play="${i}">听 30 秒</button></div>`).join('')}</div>
@@ -3072,7 +3700,9 @@ async function renderSession(id) {
       </div>
       <select id="s-view" aria-label="转写显示语言" style="width:auto;min-height:40px"><option value="both">中英</option><option value="zh">只看中文</option><option value="en">只看英文</option></select>
       <button class="btn small" id="s-editmode">修改转写</button>
+      <div id="s-learn"></div>
     </div>
+    <div id="s-learn-log" class="noprint"></div>
     ${!gapsLeft.length ? '' : s.hasAudio && !audioHere
       ? `<div class="gap-bar noprint"><div class="grow">这节课有 ${gapsLeft.length} 处因为断网没转写（共约 ${gapSpan}）。这节课的录音保存在当时录课的那台设备上（录音不走云同步），到那台设备上打开这一页才能补。</div></div>`
       : s.hasAudio
@@ -3227,7 +3857,7 @@ async function renderSession(id) {
   // 只写用户改动过的句子。编辑过程中若其他设备改了同一句，保留输入供核对。
   let editing = false, savingEdit = false, gapBusy = 0;
   // 正在保存修改 / 正在翻译 / 正在用录音补转时，先不让改转写（句子正在变，改了也对不上）
-  const lockEdit = () => { edit.disabled = recordingNow || savingEdit || gapBusy > 0 || !!SessionTr.running(id); };
+  const lockEdit = () => { edit.disabled = recordingNow || savingEdit || gapBusy > 0 || !!SessionTr.running(id) || FixLearn.busy(id); };
   const sameSegment = (a,b) => a && a.id === b.id && a.t === b.t && a.en === b.en;
   function setEditing(on) {
     editing = on;
@@ -3262,12 +3892,41 @@ async function renderSession(id) {
         }
       });
       if (!saved) throw Error('录音已移除，请复制保存你的修改');
+      // 改一处、学一处：英文原文里改掉的词，问一句要不要记成这门课的纠错规则（空档占位句不算）
+      const fixed = changes.filter(c => 'en' in c.patch && !c.g.gap).map(c => ({ before: c.g.en || '', after: c.patch.en }));
       for (const {g,patch} of changes) Object.assign(g,patch);
       setEditing(false); text = null;
-      if (caps.isConnected) { doSearch(); toast('转写已保存'); }
+      if (caps.isConnected) {
+        doSearch(); toast('转写已保存');
+        try { if (FixLearn.offer(id, fixed)) paintLearn(); } catch (e) {}
+      }
     } catch (e) { toast('未能保存。' + e.message,7000); }
     finally { savingEdit = false; lockEdit(); }
   };
+  // 卡片放在置顶的那一条里（刚点过的「保存修改」正下方），翻到转写中间时也看得到；批量改过的记录放在它下面
+  const paintLearn = () => FixLearn.mount($('#s-learn'), $('#s-learn-log'), {
+    id, s, course,
+    blocked: () => editing ? '先点「保存修改」把正在改的内容存好，再点这个。' : savingEdit ? '正在保存修改，等一下再点。' : gapBusy > 0 ? '正在用录音补转，等它结束再点。' : '',
+    lock: () => { if (edit.isConnected) lockEdit(); },
+    // 库里改完以后：把这一页上跟着变了的句子换掉，不整页重画（不打断播放和搜索）
+    async sync() {
+      const cur = await DB.get('sessions', id);
+      if (!cur || !caps.isConnected) return;
+      const segs = cur.segments || [];
+      if (segs.length !== s.segments.length || segs.some((g, i) => g.id !== s.segments[i].id || g.t !== s.segments[i].t)) { renderSession(id); return; }
+      segs.forEach((g, i) => {
+        const mine = s.segments[i];
+        if (mine.en === g.en) return;
+        mine.en = g.en;
+        if (g.raw === undefined) delete mine.raw; else mine.raw = g.raw;
+        if (!editing && rows[i]) rows[i].innerHTML = capHTML(mine);
+      });
+      if (cur.fixLog) s.fixLog = cur.fixLog; else delete s.fixLog;
+      text = null;
+      if (search.value) doSearch();
+    },
+  });
+  paintLearn();
 
   // 录音回放：点句子跳到那里，播放时高亮当前句（借鉴 Otter）
   const jumpTo = t => { let k = 0; s.segments.forEach((g, i) => { if (g.t <= t) k = i; }); const el = $(`.cap[data-i="${k}"]`, caps); if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash-hit'); setTimeout(() => el.classList.remove('flash-hit'), 1600); } return el; };
@@ -3573,6 +4232,13 @@ async function renderSession(id) {
         paintBrief();
       }
     });
+    // 「老师交代的事」每条的勾、「加进截止」：只写这段录音的 todoEdits（todos.js），写完把卡片重画一遍
+    if (typeof Todos !== 'undefined') Todos.bind(briefHost, {
+      sid: id, session: s,
+      items: () => Todos.collect([s], course ? [course] : []),
+      after: saved => { if (!onPage()) return; if (saved) s.todoEdits = saved.todoEdits; paintBrief(); },
+      hear: x => { if (x.t != null) seekTo(x.t); },
+    });
     let wanted = false, auto = false, running = false;
     try { wanted = !!Brief.wanted(id); running = !!Brief.running(id); auto = wanted && !running && !recordingNow && !!Brief.auto(s); } catch (e) {}
     if (auto) startBrief(true); else paintBrief(running);
@@ -3709,6 +4375,7 @@ function renderSettings(cat = '') {
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-auto-study" ${s.autoStudy === true ? 'checked' : ''}>每次生成笔记后，都自动出重点和测验题（默认关；一般在「生成」窗口里按需勾选就行）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-audio" ${s.saveAudio ? 'checked' : ''}>同时保存录音（之后可以下载回听，1 小时约 115MB）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autobrief" ${s.autoBrief !== false ? 'checked' : ''}>下课后自动整理「课后速览」（用 DeepSeek，一节课约几分钱；关掉后可以在录音页手动点）</label>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-catchup" ${s.liveCatchup !== false ? 'checked' : ''}>上课点「没听懂」时，马上用中文说说老师刚才一两分钟在讲什么（用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-autodiff" ${s.autoDiff !== false ? 'checked' : ''}>导入课件后自动标出「最难的 3 页」（一次导入最多扫 8 份）</label>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="l-enonly2" ${s.liveEnglishOnly !== false ? 'checked' : ''}>录音只保留转写原文，不生成中文翻译</label>
         <div class="row" style="margin-top:12px"><button class="btn small" id="t-live">测试实时转写连接</button><div class="result" id="t-live-r"></div></div>
@@ -3809,7 +4476,7 @@ function renderSettings(cat = '') {
     else if (p !== 'granted') toast('已开启。这个浏览器发不了系统通知（iPad 要先「添加到主屏幕」），只会在听课本页面里弹提示', 7000);
   };
   bind('#m-ds', 'deepseekModel', v => v.trim()); bind('#ds-think', 'deepseekThinking');
-  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-autobrief', 'autoBrief'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
+  bind('#l-lang', 'liveLanguage'); bind('#l-mode', 'liveMode'); bind('#s-audio', 'saveAudio'); bind('#s-micraw', 'micRaw'); bind('#t-prov', 'translateProvider'); bind('#d-mode', 'draftMode'); bind('#t-pace', 'translatePace'); bind('#s-auto-study', 'autoStudy'); bind('#s-autobrief', 'autoBrief'); bind('#s-catchup', 'liveCatchup'); bind('#s-mic', 'micId'); bind('#s-autodiff', 'autoDiff'); bind('#l-enonly2', 'liveEnglishOnly');
   $('#t-pace').addEventListener('change', () => Settings.save({paceChosen:true}));
   $('#s-mic-scan').onclick = async () => {
     try {
@@ -4075,7 +4742,7 @@ function bindR2() {
 }
 
 /* 用量与费用看板 */
-const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
+const PURPOSE = { notes: '生成笔记', study: '重点 / 卡片 / 测验', prep: '课前包', chat: '问 AI', catchup: '课上没跟上', brief: '课后速览', recap: '录音总结 / 手写', doctr: '课件翻译', translate: '课堂正式翻译', draft: '草稿翻译', other: '其他' };
 function renderCosts() {
   const box = $('#costs'); if (!box) return;
   const all = AI.Costs.all(); const months = Object.keys(all).sort().reverse();
