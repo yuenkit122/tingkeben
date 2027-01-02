@@ -264,6 +264,21 @@ def run(browser):
         const up=JSON.parse(objects['db/sessions/s.json']);
         assert(up.title==='本机再改' && up.brief && up.brief.tldr==='另一台设备新整理的' && Array.isArray(up.chat),'本机改动后速览没有跟着传上云');
     """)
+    check(browser, "问 AI 的新字段（分析过程、范围、新对话）跟着聊天记录原样上云、原样下来；只认识老字段的设备改了名再传回来也不掉", """
+        const chat=[{role:'user',content:'商誉怎么测',t:1,scope:{k:'range',label:'22:05–46:30'},fresh:1},
+            {role:'assistant',content:'每年测一次（录音 24:10）',t:2,note:'读了：全部转写 · 详细思考',by:'Claude Sonnet 5.6',pr:{s:14,sum:'读了 1 段录音',st:[['录音','第 9 周 22:05–46:30，436 句，其余的没读',1]],th:'先找老师的原话',miss:[{sid:'s',label:'第 9 周',from:0,to:40,n:8}],end:'stop'}}];
+        await seed('notes',{id:'n',title:'笔记',updatedAt:10,chat},{id:'n',title:'笔记',updatedAt:10,chat});
+        await DB.patch('notes','n',x=>{x.title='笔记改名';});
+        await Sync.syncNow();
+        let up=JSON.parse(objects['db/notes/n.json']);
+        assert(JSON.stringify(up.chat)===JSON.stringify(chat),'新字段没有原样上云：'+JSON.stringify(up.chat));
+        // 老版本的设备：不认识 pr / scope / fresh，但整条记录原样存、原样传，只改了标题
+        up.title='老设备改的名字'; up.updatedAt=up.updatedAt+1000;
+        index.items['notes/n']={u:up.updatedAt}; objects['db/notes/n.json']=JSON.stringify(up);
+        await Sync.syncNow();
+        const got=await DB.get('notes','n');
+        assert(got.title==='老设备改的名字' && JSON.stringify(got.chat)===JSON.stringify(chat),'新字段没有原样下来');
+    """)
     check(browser, "「老师交代的事」跟着整段录音走：云端较新就整条以云端为准，本机也改过的那份完整留在冲突副本里", """
         const todo={kind:'作业',text:'Assignment 1 周五交',t:300}, K='300|assignment1周五交';
         const segs=[{id:'g1',t:300,en:'Assignment one is due on Friday.'}];
@@ -575,11 +590,44 @@ def run_pair(browser):
     print('OK 第一次动待办、另一台只改标题：两台和云端一致，日期完整留在冲突副本里')
 
 
+def run_holes(browser):
+    """录音有一块没存进本机（audioHoles）→ 补存成功 → 同步 → 另一台改名 → 再同步：缺口不能复活。页面上提示不提示见 check_ui.py。"""
+    w = Pair(browser)
+    w.A.ev("""async () => {
+      for (const i of [0, 1, 3]) await DB.put('audio', { id: 's1_000' + i, sessionId: 's1', idx: i, blob: new Blob([new Int16Array(16000 * 20)]) });
+      await DB.patch('sessions', 's1', x => { x.hasAudio = true; x.duration = 80; x.audioHoles = [{ idx: 2, secs: 20, t: 40 }]; });
+    }""")
+    w.step()
+    w.quiet('有缺口')
+    assert w.A.get()['audioHoles'] == w.B.get()['audioHoles'] == [{'idx': 2, 'secs': 20, 't': 40}]
+    # 补存好了：那一块进了本机，缺口划掉（live.js 的 saveLeftAudio 就是这么做的）
+    w.A.ev("""async () => {
+      await DB.put('audio', { id: 's1_0002', sessionId: 's1', idx: 2, blob: new Blob([new Int16Array(16000 * 20)]) });
+      await DB.patch('sessions', 's1', x => { delete x.audioHoles; });
+    }""")
+    w.step()
+    w.quiet('补存以后')
+    assert 'audioHoles' not in w.B.get(), '没有声音的那台还留着旧缺口，改个名就会把它传回去'
+    w.B.rename('第 5 周（B 改名）')
+    w.step()
+    w.quiet('改名以后')
+    a = w.A.get()
+    assert a['title'] == '第 5 周（B 改名）' and 'audioHoles' not in a, ('缺口复活了', a.get('audioHoles'))
+    # 就算云端真来了一份带旧缺口的（别的旧版设备传的）：声音在本机，只信本机；那块声音其实在的也不提示
+    w.B.ev("() => DB.patch('sessions', 's1', x => { x.audioHoles = [{ idx: 2, secs: 20, t: 40 }]; })")
+    w.step()
+    w.run('BABA')
+    assert 'audioHoles' not in w.A.get(), '别处的旧缺口不能盖到有声音的这台上'
+    w.close()
+    print('OK 录音缺口：补存成功后来回同步、另一台改名、别处传来旧缺口，都不复活')
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         chromium = pw.chromium.launch(headless=True)
         try:
             run(chromium)
             run_pair(chromium)
+            run_holes(chromium)
         finally:
             chromium.close()

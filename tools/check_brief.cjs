@@ -59,7 +59,7 @@ function makeEnv(over = {}) {
       start(id, label) {
         const j = { id, label, phases: [], lens: [], done: 0 };
         env.jobs.push(j);
-        const api = { phase(l, lo, hi, o) { j.phases.push({ l, lo, hi, o }); return api; }, len(n) { j.lens.push(n); return api; }, sub() { return api; }, done() { j.done++; return api; } };
+        const api = { phase(l, lo, hi, o) { j.phases.push({ l, lo, hi, o }); return api; }, len(n) { j.lens.push(n); return api; }, sub() { return api; }, think(t, l) { (j.thinks = j.thinks || []).push([t, l]); return api; }, done() { j.done++; return api; } };
         return api;
       },
     },
@@ -186,6 +186,7 @@ const goodRaw = () => ({
   const marked = [7, 101, 333, 598];
   s.segments[7].important = true; s.segments[101].starred = true; s.segments[333].confused = true; s.segments[598].important = true;
   s.segments[250] = { t: 250 * 30, gap: true, en: '[gap]' };
+  s.micLost = [{ t: 400 * 30 + 5, secs: 35 }];
   tr = Brief.transcript(s, 20000);
   assert.equal(tr.sampled, true);
   assert.ok(tr.text.length <= 20000, '抽样后不超预算：' + tr.text.length);
@@ -193,6 +194,7 @@ const goodRaw = () => ({
   assert.ok(lines.length < 600 && lines.length > 60, '抽样后还剩 ' + lines.length + ' 行');
   for (const i of marked) assert.ok(lines.some(l => l.startsWith(`[${base.Timeline.fmt(i * 30)}]【`)), '带标记的第 ' + i + ' 句被抽掉了');
   assert.ok(lines.some(l => l === `[${base.Timeline.fmt(250 * 30)}]（这里有一段因为断网没有转写）`), '空档句要留着');
+  assert.ok(lines.some(l => l === `[${base.Timeline.fmt(400 * 30 + 5)}]（这里有一段没收到声音，没有录到）`), '没收到声音的时段也写进去');
   assert.ok(lines[0].startsWith('[0:00]'), '从头开始');
   assert.ok(lines[lines.length - 1].startsWith(`[${base.Timeline.fmt(599 * 30)}]`), '时间轴要覆盖到最后一句');
   const ts = lines.map(l => base.Timeline.parse(l.slice(0, l.indexOf(']') + 1)));
@@ -364,7 +366,10 @@ const goodRaw = () => ({
   assert.match(h, /<a class="btn" href="#settings~ai">先去设置填 DeepSeek key<\/a>/); assert.ok(!/bf-go/.test(h));
   // Claude 的 key 填好了但没换过去：说清楚要去换；换过去以后能用，花费写美元
   nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40)), /去设置里选好 AI/);
-  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.1 美元/);
+  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.1 到 0\.2 美元/);
+  // 两家都没 key：说差什么，不报价；整理中说的时间看现在用哪家
+  nokey.settings.claudeKey = ''; h = nokey.Brief.html(makeSession(40)); assert.ok(!/约花/.test(h) && h.includes(nokey.sandbox.AI.textAI().need), h);
+  nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40), { busy: true }), /一般一两分钟/); assert.match(Brief.html(makeSession(40), { busy: true }), /一般十几秒/);
   // 出错（还没有速览）
   h = Brief.html(makeSession(40), { error: '连不上 <DeepSeek> & "网络"' });
   assert.match(h, /brief-empty/); assert.match(h, /id="bf-go"/);
@@ -379,7 +384,7 @@ const goodRaw = () => ({
   // 有速览
   s = makeSession(40); s.brief = Brief.normalize(goodRaw(), s);
   h = Brief.html(s);
-  assert.match(h, /<b class="brief-title">✨ 课后速览<\/b><span class="hint brief-meta">AI 整理 · 以转写原文为准<\/span><span class="grow"><\/span>/);
+  assert.match(h, /<b class="brief-title">课后速览<\/b><span class="hint brief-meta">AI 整理 · 以转写原文为准<\/span><span class="grow"><\/span>/);
   assert.match(h, /<button class="btn small ghost" id="bf-redo">重新整理<\/button>/);
   assert.match(h, /<button class="btn small ghost" id="bf-fold" aria-expanded="true">收起<\/button>/);
   assert.ok(h.includes('<p class="brief-tldr">这节课讲了机会成本 (opportunity cost) 和供给曲线。</p>'));
@@ -555,6 +560,8 @@ const goodRaw = () => ({
     assert.ok(quiet1 && quiet1 !== quiet0, '来了心跳 / 思考内容：45 秒的表要重新算');
     assert.equal(timers.find(t => t.ms === 240000), hard0, '这次请求 4 分钟的表不因为心跳往后推');
     assert.equal(timers.length, 2);
+    live.opts.onSwitch();
+    assert.ok(timers.length === 2 && !timers.includes(hard0) && !timers.includes(quiet1), 'Claude 没额度、换 DeepSeek 从头写：两个表都从头算');
     live.res(JSON.stringify(goodRaw()));
     b = await p;
     assert.equal(b.chapters.length, 3, '排了一阵队以后照常整理出来'); assert.equal(timers.length, 0);
@@ -585,6 +592,16 @@ const goodRaw = () => ({
     live.opts.onFinish('stop'); live.res(JSON.stringify(goodRaw()));
     b = await p;
     assert.equal(b.chapters.length, 3); assert.equal(timers.length, 0);
+    // 用 Claude：它一定先想一会儿，一般要一两分钟，掐早了钱照样花。两个表放宽到 2 分钟 / 6 分钟；想的时候进度写「理清思路」，开始写了才换成「正在写速览」
+    Object.assign(env.settings, { textProvider: 'claude', claudeKey: 'test-key-not-real' }); live = null;
+    p = env.Brief.generate(clone(old), course);
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    same(timers.map(t => t.ms).sort((a, b) => a - b), [120000, 360000]);
+    live.opts.onThinking(''); same(env.jobs.at(-1).thinks, [['', '正在读转写、理清思路']], '想的内容是空的也要报进度');
+    assert.ok(!env.jobs.at(-1).phases.some(x => x.l === '正在写速览')); live.opts.onText('{'); live.opts.onText('{"'); assert.equal(env.jobs.at(-1).phases.filter(x => x.l === '正在写速览').length, 1);
+    // 中途没额度换成 DeepSeek：表也换回它那一套
+    Object.assign(env.settings, { textProvider: 'deepseek' }); live.opts.onSwitch(); same(timers.map(t => t.ms).sort((a, b) => a - b), [45000, 240000]);
+    live.opts.onFinish('stop'); live.res(JSON.stringify(goodRaw())); assert.equal((await p).chapters.length, 3); assert.equal(timers.length, 0);
   }
   // 写到输出上限被掐断（JSON 不完整）：换精简版（段数减半）再试一次，不原样重来
   {
@@ -658,6 +675,10 @@ const goodRaw = () => ({
   await fail(e => { e.reply = () => { throw new Error('连不上 DeepSeek（Failed to fetch）。检查网络'); }; }, /连不上 DeepSeek/, 1);
   // 失败事件里的 net 记号：只有「没连上 / 连接中途断了 / 等太久」才带（ai.js 给这类错误标了 net）。页面靠它决定下课自动整理失败后要不要回到前台自己再试一次；
   // 接口明确报错（带状态码）、AI 回的东西不能用、录音没了这些，再试也是白花钱，都不带
+  // Claude 没额度、又没有 DeepSeek 顶着：带 spent，页面不再叫人「再点一次」；有 DeepSeek 顶着的（写到一半才没额度）再点就行，不带
+  for (const [more, want] of [[{ settings: { textProvider: 'deepseek', deepseekKey: '' } }, true], [{}, false]]) {
+    const { e } = await fail(x => { x.reply = () => { Object.assign(x.settings, more.settings); throw Object.assign(new Error('Claude 说额度用完了。'), { out: true, status: 402 }); }; }, /额度用完了/, 1); assert.equal(e.events[0].detail.spent, want);
+  }
   const netOf = async setup => (await fail(setup, /./, 1)).e.events[0].detail.net;
   assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('连不上 DeepSeek（Failed to fetch）。检查网络'), { status: 0, net: true }); }; }), true, '没连上要带 net');
   assert.equal(await netOf(e => { e.reply = () => { throw Object.assign(new Error('和 DeepSeek 的连接中途断了（网络不稳？）。'), { status: 0, net: true }); }; }), true, '中途断了要带 net');

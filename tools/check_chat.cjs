@@ -17,7 +17,7 @@ assert.ok(!/\(\?<[=!]/.test(src), 'study.js 里不能有正则 lookbehind（老 
 const from = src.indexOf('const Chat = (() => {');
 const to = src.indexOf('\n  async function buildContext(', from);
 assert.ok(from >= 0 && to > from, '在 study.js 里没找到 Chat 开头到 buildContext 之间的那段（函数改名或挪位置了？）');
-const pure = src.slice(from, to) + '\n  return { segLine, fitTranscripts, peelNext, hideNext };\n})();\nChat';
+const pure = src.slice(from, to) + '\n  return { segLine, fitTranscripts, peelNext, hideNext, clipSession, saidIn };\n})();\nChat';
 // 和 app.js 的 fmtTime 同一个写法
 const fmtTime = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const fakeBrief = { text: s => (s && s.brief ? '总结：' + s.brief.tldr : '') };
@@ -26,7 +26,7 @@ const Chat = load({ Brief: fakeBrief });
 const ChatNoBrief = load({});   // brief.js 没加载时（typeof Brief === 'undefined'）
 
 // study.js 对外确实把这几个挂在 Chat 上
-assert.match(src, /return \{ mount, setQuote, fitTranscripts, peelNext, hideNext \};/, 'Chat 要对外提供 fitTranscripts / peelNext / hideNext');
+assert.match(src, /return \{ mount, setQuote, fitTranscripts, peelNext, hideNext, CTX \};/, 'Chat 要对外提供 fitTranscripts / peelNext / hideNext');
 
 /* ====================================================================
    1. 追问标签
@@ -347,4 +347,40 @@ const B = { briefs: true };
   for (const piece of ['这节课讲了供给和需求。', '[10:00] 需求', '[1:30] 价格上升，供给增加', '做第 3 章练习', 'supply']) assert.ok(r.text.includes(piece), '真的速览文字里应该有：' + piece);
   assert.ok(!r.text.includes('什么是均衡价格'), '速览里「建议接着问」的问题不用给 AI 当材料');
   console.log('OK 接上真的 Brief.text：换成速览的那段带着总结、分段、重点、老师交代的事和术语');
+}
+
+/* ====================================================================
+   3. 2.11：选一段时间（clipSession）、「分析过程」里写的步骤（fitTranscripts 的 steps）
+   ==================================================================== */
+{
+  const { clipSession, saidIn } = Chat;
+  const one = { id: 's', title: '第 9 周', duration: 400, segments: Array.from({ length: 40 }, (_, i) => ({ t: i * 10, en: i === 25 ? 'goodwill here' : 'line ' + i, zh: '第 ' + i + ' 句' })).concat({ t: 395, gap: true, en: 'gap' }),
+    brief: { tldr: '整节课的总结', chapters: [{ t: 0, title: '甲' }, { t: 100, title: '乙' }, { t: 300, title: '丙' }], points: [{ t: 120, text: '乙的重点' }, { t: 350, text: '丙的重点' }], todos: [{ t: 110, text: '交作业' }, { text: '没写时间的事' }], terms: [{ en: 'Goodwill', zh: '商誉' }, { en: 'asset', zh: '资产' }] } };
+  const snap = JSON.stringify(one), part = clipSession(one, [[100, 300]]);
+  same(part.segments.map(g => g.t), Array.from({ length: 20 }, (_, i) => 100 + i * 10), '只剩选中的那一截：从开头那句算起，到结束时间之前');
+  same([part.brief.tldr, part.brief.chapters, part.brief.points, part.brief.todos, part.brief.terms], ['', [{ t: 100, title: '乙' }], [{ t: 120, text: '乙的重点' }], [{ t: 110, text: '交作业' }], [{ en: 'Goodwill', zh: '商誉' }]], '速览只带这一截的；总结说的是整节课，不带；没提到的术语不带');
+  same(clipSession(one, [[0, 20], [380, null]]).segments.map(g => g.t), [0, 10, 380, 390, 395], '不挨着的两截都要；结束时间是 null 表示到最后');
+  assert.equal(JSON.stringify(one), snap, '不改原来的录音');
+  same([part.clip, clipSession(one, [[0, 20], [380, null]]).clip], ['1:40–5:00', '0:00–0:20、6:20–6:40'], '剪的是哪几截跟着走');
+  assert.equal(saidIn(one).length, 40, '断网空档的占位不算一句');
+
+  // 步骤只写手上真有的数；没给全的单独标出来，并且说清楚是哪段录音、几点到几点、多少句
+  const S = { briefs: true, steps: true };
+  let r = Chat.fitTranscripts([one], 1e6, S);
+  same([r.steps, r.miss, r.recs, r.n], [[['录音', '第 9 周，全部 40 句，6 分钟']], [], 1, 40]);
+  r = Chat.fitTranscripts([part], 1e6, Object.assign({ only: '1:40–5:00' }, S));
+  same(r.steps, [['录音', '第 9 周 1:40–5:00，20 句，其余的没读']], '选了时间段：写明其余的没读');
+  same(Chat.fitTranscripts([part], 1e6, S).steps, [['录音', '第 9 周 1:40–5:00，20 句，其余的没读']], '从「只问这一段」来的（没有另外给范围的名字）：也不能写成「全部」');
+  const list = three();
+  for (const budget of [20000, 9500, 6000, 3500, 800]) {
+    const plain = Chat.fitTranscripts(list, budget, { briefs: true }); r = Chat.fitTranscripts(list, budget, S);
+    assert.equal(r.text, plain.text, '多要步骤不影响给 AI 的材料'); assert.equal(r.label, plain.label);
+    const all = list.reduce((n, x) => n + saidIn(x).length, 0), lost = r.miss.reduce((n, m) => n + m.n, 0);
+    assert.equal(r.n + lost, all, `上限 ${budget}：读到的 ${r.n} 句 + 没读到的 ${lost} 句 = 一共 ${all} 句`);
+    assert.equal(r.steps.some(x => x[2]), r.miss.length > 0, '有没读到的才标提醒色');
+    r.miss.forEach(m => assert.ok(m.sid && m.label && m.to > m.from && m.n > 0, JSON.stringify(m)));
+  }
+  r = Chat.fitTranscripts([one], 1e6, Object.assign({ head: s => '### 录音7 · ' + s.title }, S));
+  assert.ok(r.text.includes('\n### 录音7 · 第 9 周\n'), '课程页挑几节课细读：小标题要写成「### 录音N」，回答里的出处才核对得上');
+  console.log('OK 选一段时间只剩那一截（转写和速览都是）；步骤里的句数和给出去的一致，读到的加没读到的正好是全部');
 }

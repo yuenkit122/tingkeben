@@ -259,7 +259,15 @@ def seed(page, base):
 
 def answered(page, n):
     """等到聊天记录里有 n 条消息、而且没有正在写的。"""
-    page.wait_for_function("n => document.querySelectorAll('#drawer #chat-log > .msg').length === n && !document.querySelector('#drawer .msg.busy')", arg=n)
+    page.wait_for_function("n => document.querySelectorAll('#drawer #chat-log .msg').length === n && !document.querySelector('#drawer .msg.busy')", arg=n)
+
+
+def tab_on(p):
+    """回看页现在停在哪个标签：按钮状态和真正露出来的那一块要一致。"""
+    k = p.evaluate("document.querySelector('#s-tabs').dataset.tab")
+    assert p.locator('#s-tabs [aria-selected="true"]').get_attribute('data-stab') == k
+    assert [x for x in ('brief', 'text', 'marks') if p.evaluate("k => !document.querySelector('#s-pane-' + k).hidden", x)] == [k]
+    return k
 
 
 def check(browser, base):
@@ -272,6 +280,9 @@ def check(browser, base):
 
     # ---------- a) 课后速览 ----------
     run("location.hash='session-A'")
+    wait('#s-caps .cap')
+    assert tab_on(p) == 'text', '还没有速览时直接打开转写'
+    click('#s-tab-brief')
     wait('#s-brief .brief-empty')
     assert p.is_visible('#bf-go') and '整理速览' == text('#bf-go')
     assert p.locator('#s-caps .chapter-head').count() == 0 and p.locator('#s-caps .cap').count() == 41
@@ -300,8 +311,10 @@ def check(browser, base):
     # 点章节时间：跳到那一句，并从那里播放
     click('.brief-chapters li:nth-child(3) .tref')
     wait('#s-caps .cap[data-i="21"].flash-hit')
+    assert tab_on(p) == 'text', '点速览里的时间自动切到转写'
     p.wait_for_function("window.players[0] && !players[0].paused && players[0].currentTime >= 313 && players[0].currentTime < 330")
     click('#p-play')
+    click('#s-tab-brief')
     # 交代的事：复制成带课程名和日期的纯文字
     click('#bf-copy-todos')
     p.wait_for_function("window.__clip.length === 1")
@@ -346,10 +359,11 @@ def check(browser, base):
     click('#s-ask')
     wait('#drawer.open #chat-log')
     assert text('#drawer .drawer-head b') == '问这段录音' and run("document.body.classList.contains('drawer-side')")
-    assert '围绕这段录音提问' in text('#drawer .chat-empty') and '速览和全部转写' in text('#drawer .chat-scope')
+    assert '这节课想问什么' in text('#drawer .chat-empty') and '看老师的原话' in text('#drawer .chat-scope')
+    p.wait_for_function("/会读：全部转写 40 句、速览/.test(document.querySelector('#drawer .chat-scope').textContent)")
     quick = [x.strip() for x in p.locator('#drawer #chat-quick button').all_inner_texts()]
-    assert quick == ['这节课讲了什么？', '老师强调了哪些重点？', '有没有布置作业或提到考试？', '把我标了没听懂的地方再讲一遍', '考考我'], quick
-    assert p.is_hidden('#drawer #chat-win'), '问录音时不显示「重点看最近」'
+    assert quick == ['这节课讲了什么？', '老师强调了哪些重点？', '有没有布置作业或提到考试？', '把我标了没听懂的 1 处再讲一遍', '考考我'], quick
+    assert p.locator('#drawer #chat-win').count() == 0, '问录音时不显示「重点看最近」'
     assert run("['#s-caps', '#s-brief', '#player'].every(q => document.querySelector(q).getBoundingClientRect().right <= document.querySelector('#drawer').getBoundingClientRect().left + 1)"), '宽屏时正文给抽屉让位'
     run(WATCH)
     p.fill('#drawer #chat-text', '机会成本是什么意思')
@@ -362,13 +376,18 @@ def check(browser, base):
     trefs = p.locator('#drawer .msg.assistant .tref')
     assert [x.strip() for x in trefs.all_inner_texts()] == ['0:30', '1:15']
     trefs.first.click()
+    hear = '#drawer .quote-pop [data-hear]'
+    wait(hear)
+    assert 'Point 2 about opportunity cost' in text('#drawer .quote-pop') and text(hear) == '从这里听' and tab_on(p) == 'brief', '点时间先看这一句原话，不马上跳走'
+    click(hear)
     wait('#s-caps .cap[data-i="2"].flash-hit')
+    assert tab_on(p) == 'text', '点问答抽屉里的时间自动切到转写'
     p.wait_for_function("players.some(a => !a.paused && a.currentTime >= 28 && a.currentTime < 45)")
     click('#p-play')
     assert p.is_visible('#drawer.open'), '宽屏点时间不关抽屉'
-    nexts = p.locator('#drawer .msg-next .chip')
+    nexts = p.locator('#drawer .msg-next [data-next]')
     assert [x.strip() for x in nexts.all_inner_texts()] == ['机会成本怎么算？', '它和沉没成本有什么区别？']
-    assert [x.strip() for x in p.locator('#drawer .msg.assistant .msg-acts button').all_inner_texts()] == ['复制', '重新回答']
+    assert [x.strip() for x in p.locator('#drawer .msg.assistant .msg-acts button').all_inner_texts()] == ['复制', '重新回答', '出处 2']
     nexts.first.click()
     answered(p, 4)
     assert run("window.__leak") == []
@@ -416,14 +435,15 @@ def check(browser, base):
     # 窄屏：点时间后抽屉自己收起来，露出跳到的那一句
     p.set_viewport_size({'width': 820, 'height': 900})
     p.locator('#drawer .msg.assistant .tref').last.click()
+    click('#drawer .quote-pop [data-hear]')
     p.wait_for_function("document.querySelector('#drawer').hidden")
     wait('#s-caps .cap[data-i="5"].flash-hit')
     run("players.forEach(a => a.pause())")
     # 抽屉自动收起后留一个「回到问答」：不用滚回页面最上面再点一次
-    assert p.is_visible('#s-askback') and text('#s-askback') == '💬 回到问答'
+    assert p.is_visible('#s-askback') and text('#s-askback') == '回到问答'
     click('#s-askback')
     wait('#drawer.open #chat-log')
-    assert p.locator('#s-askback').count() == 0 and p.locator('#drawer #chat-log > .msg').count() == 8
+    assert p.locator('#s-askback').count() == 0 and p.locator('#drawer #chat-log .msg').count() == 8
     # Esc 关抽屉（自己关的不留「回到问答」）
     p.keyboard.press('Escape')
     p.wait_for_function("document.querySelector('#drawer').hidden")
@@ -518,6 +538,8 @@ def check(browser, base):
     wait('#s-autobrief')
     assert not p.is_checked('#s-autobrief')
     run("() => { Brief.want('B'); location.hash = 'session-B'; }")
+    wait('#s-caps .cap')
+    click('#s-tab-brief')
     wait('#s-brief .brief-empty')
     time.sleep(0.4)
     assert len(Fake.of('brief')) == 2 and p.locator('#s-brief .brief-busy').count() == 0, '关掉开关后下课不自动整理'
@@ -529,7 +551,7 @@ def check(browser, base):
     wait('#chat-log')
     n = len(Fake.of('chat'))
     p.locator('#chat-quick button', has_text='最近几节课老师都讲了什么？').click()
-    p.wait_for_function("document.querySelectorAll('#chat-log > .msg').length === 2 && !document.querySelector('.msg.busy')")
+    p.wait_for_function("document.querySelectorAll('#chat-log .msg').length === 2 && !document.querySelector('.msg.busy')")
     system = Fake.of('chat')[n]['messages'][0]['content']
     assert '## 这门课的课堂录音（每段的速览）' in system and 'Week 3 Lecture' in system and BRIEF['tldr'] in system and '沉没成本为什么不该算' in system
     assert '另有 1 段录音还没整理速览' in system
@@ -537,9 +559,12 @@ def check(browser, base):
 
     # ---------- f) 老数据、笔记页问 AI、工作台 ----------
     run("location.hash='session-B'")
+    wait('#s-tabs')
+    assert tab_on(p) == 'brief' and p.is_visible('#s-brief .brief-empty'), '这次打开期间选过的标签要记住'
+    click('#s-tab-text')
     wait('#s-caps .cap')
     assert [x.strip().split('\n')[0] for x in p.locator('#s-topicbar .topic').all_inner_texts()] == ['课程介绍', '需求曲线'], '老的话题横条照旧'
-    assert p.locator('#s-caps .chapter-head').count() == 2 and p.is_visible('#s-brief .brief-empty')
+    assert p.locator('#s-caps .chapter-head').count() == 2
     assert p.is_hidden('#s-fix') and p.locator('[data-gapfix]').count() == 0
     assert '1 处' in text('.gap-bar') and '2 分钟' in text('.gap-bar') and '没保存录音' in text('.gap-bar')
     assert p.locator('#s-gloss .chip').count() == 1 and p.locator('#player').count() == 0
@@ -547,7 +572,8 @@ def check(browser, base):
     wait('#s-caps .cap[data-i="4"].flash-hit')
     click('#s-ask')
     wait('#drawer.open #chat-log')
-    assert '全部转写' in text('#drawer .chat-scope') and '速览' not in text('#drawer .chat-scope')
+    p.wait_for_function("document.querySelector('#drawer .chat-scope').textContent.includes('全部转写')")
+    assert '速览' not in text('#drawer .chat-scope')
     assert len(p.locator('#drawer #chat-quick button').all_inner_texts()) == 4, '没有「没听懂」标记时不出那个快捷问题'
     click('#dr-x')
     # 笔记页问 AI：这份笔记只关联一段录音，回答里的时间点了跳到那段录音的那一句
@@ -566,6 +592,9 @@ def check(browser, base):
     assert '## 笔记：第一周笔记' in system and 'Old sentence 15 about demand.' in system and '## 这节课的速览' not in system
     assert len(run("DB.get('notes','n')")['chat']) == 2
     p.locator('#drawer .msg.assistant .tref').first.click()
+    wait('#drawer .quote-pop [data-hear]')
+    assert text('#drawer .quote-pop [data-hear]') == '去那节课看这句', '点了会离开这一页、而且没有录音可放：按钮上写清楚'
+    click('#drawer .quote-pop [data-hear]')
     p.wait_for_function("location.hash === '#session-B'")
     wait('#s-caps .cap[data-i="2"].flash-hit')
     run("location.hash='desk-n'")
@@ -573,8 +602,12 @@ def check(browser, base):
     assert p.is_visible('#dk-cols')
     # 刚下课（Brief.want）而且开关开着：进回看页自动整理一次
     run("() => { Brief.want('B'); location.hash = 'session-B'; }")
+    p.wait_for_function("document.querySelector('#s-brief-st')?.textContent.includes('整理中')")   # 停在转写标签时，标签上写着进度
+    assert tab_on(p) == 'text'
+    click('#s-tab-brief')
     wait('#s-brief .brief-busy')
     wait('#s-brief .brief-tldr')
+    assert p.is_hidden('#s-brief-st')
     assert p.locator('#s-topicbar').count() == 0 and p.locator('#s-caps .chapter-head').count() >= 2
     assert len(Fake.of('brief')) == 3 and run("DB.get('sessions','B')")['brief']['v'] == 1
     print('OK 老数据照常打开（话题横条、术语、没录音的空档提示）；笔记页问 AI 的时间能跳到录音；工作台正常；下课自动整理')
@@ -584,6 +617,7 @@ def check(browser, base):
     run("""async () => { await DB.patch('notes', 'n', x => { x.title = 'Week 1 <Revenue & Cost><img src=x onerror="window.__xss=1">'; }); }""")
     click('#s-ask')
     wait('#drawer.open .chat-scope')
+    p.wait_for_function("document.querySelector('#drawer .chat-scope').textContent.includes('<Revenue')")
     assert run("document.querySelector('#drawer .chat-scope').children.length") == 0 and not run("window.__xss"), '笔记标题里的 HTML 被执行了'
     assert '<Revenue & Cost><img src=x' in text('#drawer .chat-scope')
     # 没填 DeepSeek key：打的字不能被清掉
@@ -634,6 +668,7 @@ def check(browser, base):
     p.select_option('#s-view', 'both')
     # 速览整理中可以停：不卡在「正在整理」，也不留半截
     Fake.brief_delay = 4
+    click('#s-tab-brief')
     click('#bf-go')
     wait('#bf-stop')
     click('#bf-stop')
@@ -721,6 +756,7 @@ def check2(browser, base):
         n += 2
         answered(p, n)
         p.locator('#drawer .msg.assistant .tref').last.click()
+        click('#drawer .quote-pop [data-hear]')
         p.wait_for_function("document.querySelector('#drawer').hidden")
         wait('#s-askback')
         p.wait_for_function("!document.querySelector('#player').hidden")
@@ -739,6 +775,7 @@ def check2(browser, base):
     wait('#drawer.open #chat-log')
     run("() => { window.__toasts.length = 0; players.forEach(a => { a.play = () => Promise.reject(new DOMException('no gesture', 'NotAllowedError')); }); }")
     p.locator('#drawer .msg.assistant .tref').first.click()
+    click('#drawer .quote-pop [data-hear]')
     toasted('已经定位到')
     assert any('播放条上的 ▶' in x for x in run('window.__toasts')) and not any('再点一次播放' in x for x in run('window.__toasts'))
     p.set_viewport_size({'width': 1280, 'height': 900})
@@ -760,6 +797,11 @@ def check2(browser, base):
     print('OK 回看页选中文字点「问 AI」：打开「问这段录音」并带上引用，不再让人去别的页面')
 
     # ---------- 3) 回答卡住：换页面再回来也能停；清空时不留半截回答 ----------
+    def clear():   # 「清空聊天记录」收在标题栏的 ⋯ 里，点两下才清
+        click('#drawer #chat-more')
+        click('#chat-clear')
+        assert '清了找不回来' in text('#chat-clear')
+        click('#chat-clear')
     Fake.chat = 'hang'
     run("location.hash='session-B'")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 1 Lecture'")
@@ -790,28 +832,26 @@ def check2(browser, base):
     Fake.chunk_delay = 0.07
     p.fill('#drawer #chat-text', '写到一半清空')
     click('#drawer #chat-send')
-    p.wait_for_function("(document.querySelector('#drawer .msg.busy')?.textContent || '').length > 6")
-    click('#drawer #chat-clear')
-    click('#drawer #chat-clear')
+    p.wait_for_function("(document.querySelector('#drawer .msg.busy .msg-body')?.textContent || '').length > 6")
+    clear()
     wait('#drawer .chat-empty')
     p.wait_for_timeout(900)
-    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log > .msg').count() == 0, '清空以后又冒出了半截回答'
-    assert text('#drawer #chat-send') == '发送'
+    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log .msg').count() == 0, '清空以后又冒出了半截回答'
+    assert p.get_attribute('#drawer #chat-send', 'aria-label') == '发送'
     # 别的聊天框里还在答的时候清空（抽屉重建过）：同样清干净
     p.fill('#drawer #chat-text', '在别处答着的时候清空')
     click('#drawer #chat-send')
-    p.wait_for_function("(document.querySelector('#drawer .msg.busy')?.textContent || '').length > 6")
+    p.wait_for_function("(document.querySelector('#drawer .msg.busy .msg-body')?.textContent || '').length > 6")
     run("location.hash='home'")
     p.wait_for_function("document.querySelector('#drawer').hidden")
     run("location.hash='session-B'")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === 'Week 1 Lecture'")
     click('#s-ask')
     wait('#drawer.open [data-stop-else]')
-    click('#drawer #chat-clear')
-    click('#drawer #chat-clear')
+    clear()
     p.wait_for_function("!document.querySelector('#drawer .msg.busy')")
     p.wait_for_timeout(1500)   # 比整段回答写完的时间长：要是没停掉，这时库里会多出一条回答
-    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log > .msg').count() == 0, '别处在答时清空，过后又多出一条回答'
+    assert run("DB.get('sessions','B')")['chat'] == [] and p.locator('#drawer #chat-log .msg').count() == 0, '别处在答时清空，过后又多出一条回答'
     Fake.chunk_delay = 0.012
     p.fill('#drawer #chat-text', '清空以后照常能问')
     click('#drawer #chat-send')
@@ -827,6 +867,8 @@ def check2(browser, base):
       window.__toasts.length = 0; location.hash = 'session-N';
     }""")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === '没归课程的'")
+    assert p.is_hidden('#s-todo')
+    click('#s-tab-marks')
     click('#s-todo')
     toasted('放进一门课')
     assert not any('Cannot read' in x for x in run('window.__toasts')) and not p.is_disabled('#s-todo')
@@ -864,6 +906,31 @@ def check2(browser, base):
     wait('#tr-go')
     assert p.locator('#ak-go').count() == 0 and '大约要' in text('#modal-box') and 'DeepSeek' in text('#modal-box')
     click('#modal-box button[data-close]')
+    assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
+    # 选了「只用 Claude Haiku」：写明用的是它、算进每月上限、额度用完换谁；用不了的时候说清楚差哪一步
+    run("Settings.save({ claudeKey: 'test-key-not-real', translateProvider: 'claude' })")
+    click('#s-fix')
+    wait('#tr-go')
+    assert 'Claude Haiku' in text('#modal-box') and '每月上限' in text('#modal-box') and '额度用完会自动换成 DeepSeek' in text('#modal-box') and '免费' not in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    run("Settings.save({ claudeKey: '', deepseekKey: '' })")
+    click('#s-fix')
+    wait('#ak-go')
+    assert 'Claude 的 key' in text('#modal-box h2') and '也没填 DeepSeek' in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    # 模型池：先免费的，再 Claude Haiku，再 DeepSeek，都写在前头；Claude 没额度了就不提它
+    run("Settings.save({ claudeKey: 'test-key-not-real', deepseekKey: 'test-key-not-real', geminiKey: 'test-key-not-real', translateProvider: 'pool' })")
+    click('#s-fix')
+    wait('#tr-go')
+    said = text('#modal-box')
+    assert said.index('免费的翻译服务') < said.index('Claude Haiku（付费') < said.index('再改用 DeepSeek'), said
+    click('#modal-box button[data-close]')
+    run("localStorage.setItem('tingkeben.claudeOut', JSON.stringify({ at: Date.now() - 1000, why: 'balance', retryAt: Date.now() + 3600e3 }))")
+    click('#s-fix')
+    wait('#tr-go')
+    assert 'Haiku' not in text('#modal-box') and '自动改用 DeepSeek' in text('#modal-box'), text('#modal-box')
+    click('#modal-box button[data-close]')
+    run("Claude.retryNow(); Settings.save({ claudeKey: '', geminiKey: '' })")
     assert not run("!!SessionTr.running('A')") and len(Fake.of('translate')) == 0
     run("Settings.save({ deepseekKey: '', translateProvider: 'pool' })")
     click('#s-caps .cap.gap [data-gapfix]')
@@ -928,6 +995,8 @@ def check2(browser, base):
     Fake.brief, Fake.brief_delay = 'drop', 0.8   # 连接被掐掉（iPad 切到后台时系统会这样），不是接口报错
     before = len(Fake.of('brief'))
     run("() => { Brief.want('E'); location.hash = 'session-E'; }")
+    wait('#bf-stop', state='attached')
+    click('#s-tab-brief')
     wait('#bf-stop')
     run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
     p.wait_for_function("(document.querySelector('#s-brief .brief-error')?.textContent || '').includes('会自动再整理一次')")
@@ -944,7 +1013,8 @@ def check2(browser, base):
     Fake.brief, Fake.brief_delay = 'fail', 0.8
     run("() => { Brief.want('G'); location.hash = 'session-G'; }")
     p.wait_for_function("document.querySelector('#s-title')?.textContent === '后台时接口报错的'")
-    wait('#bf-stop')
+    wait('#bf-stop', state='attached')
+    click('#s-tab-brief')
     run("() => { window.__vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange')); }")
     toasted('速览没整理成')
     assert '会自动再整理一次' not in text('#s-brief .brief-error'), text('#s-brief .brief-error')

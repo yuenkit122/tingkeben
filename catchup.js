@@ -16,6 +16,7 @@ const CatchUp = (() => {
   const LATER = '已经记下位置，下课后可以在回看页用中文重讲。';
   const GAP_NOTE = '（这里有一段因为断网没有转写出来）';
 
+  const help = () => (typeof ICON !== 'undefined' ? ICON.help : '');
   const escHTML = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clock = s => { s = Math.max(0, Math.round(Number(s) || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
   const flat = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -45,7 +46,7 @@ const CatchUp = (() => {
       if (!g) continue;
       const t = Number(g.t) || 0;
       if (t < from) break;
-      if (g.gap) { if (!lines.length || !lines[0].gap) lines.unshift({ t, en: GAP_NOTE, gap: true }); continue; }
+      if (g.gap) { if (!lines.length || !lines[0].gap) lines.unshift({ t, en: g.unsure ? '（这里有一段没有听出字，可能没人讲话）' : GAP_NOTE, gap: true }); continue; }
       let en = flat(g.en);
       if (!en) continue;
       if (size + en.length > MAX_CHARS) {
@@ -131,7 +132,9 @@ const CatchUp = (() => {
   /* 报错说人话（卡片地方小，只说一句原因；后面统一接「已经记下位置…」） */
   function why(e) {
     const st = e && e.status, ai = e && e.provider === 'claude' ? 'Claude' : 'DeepSeek';
-    if (e && e.capped) return 'Claude 快到、或者已经到你设的花费上限了，下课后去「设置」调高，或者换回 DeepSeek。';
+    if (e && e.out && e.partial && /DeepSeek 顶着/.test(e.message || '')) return 'Claude 写到一半没额度了，再点一次就由 DeepSeek 来写。';
+    if (e && e.held) return '离 Claude 这个月的上限很近了，前面的还没写完。过一会儿再点一次。';
+    if (e && (e.capped || e.out)) return 'Claude 这个月的额度用完了，下课后去「设置」填一个 DeepSeek key，以后就能自动接上。';   // 填了的早就换过去了，走不到这里
     if (st === 403 && ai === 'Claude') return '现在的网络或账号用不了 Claude，下课后去「设置」看看，或者换回 DeepSeek。';
     if (st === 401 || st === 403) return ai + ' 不认现在这个 key，下课后去「设置」检查一下。';
     if (st === 402) return ai + ' 账户余额不足，充值以后才能用。';
@@ -177,7 +180,7 @@ const CatchUp = (() => {
         box._sig = sig;
         box.className = 'catchup cu-min';
         const label = c.status === 'wait' ? '正在看老师刚才讲了什么…' : c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : '中文要点';
-        box.innerHTML = `<div class="cu-bar"><button type="button" class="cu-head" data-cu-open aria-expanded="false" aria-label="展开刚才的中文要点"><span class="cu-title">❓ ${escHTML(when)} ${label}</span><span class="cu-x">展开</span></button>`
+        box.innerHTML = `<div class="cu-bar"><button type="button" class="cu-head" data-cu-open aria-expanded="false" aria-label="展开刚才的中文要点"><span class="cu-title">${help()}${escHTML(when)} ${label}</span><span class="cu-x">展开</span></button>`
           + `<button type="button" class="cu-gone" data-cu-gone aria-label="关掉这一条（下课后在回看页还能看到）" title="关掉这一条">×</button></div>`;
       }
       box.hidden = false;
@@ -193,7 +196,7 @@ const CatchUp = (() => {
       const title = c.status === 'fallback' && !c.text ? (many ? '位置都记下了' : '位置记下了') : (many ? '都记下了' : '记下了') + ' · 老师刚才在讲';
       const foot = c.status === 'done' ? 'AI 按刚才的转写写的，可能有错。已经存好，下课后在回看页「没听懂的地方」还能看到。'
         : c.status === 'write' ? 'AI 按刚才的转写写的，可能有错。' : '';
-      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">❓ ${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
+      box.innerHTML = `<button type="button" class="cu-head" data-cu-close aria-expanded="true" aria-label="收起这张中文要点卡片"><span class="cu-title">${help()}${escHTML(when)} ${title}</span><span class="cu-x">收起</span></button>`
         + `<div class="cu-body">${c.status === 'wait' ? '<div class="cu-wait"><span class="spin"></span><span>' + (c.thinking ? 'AI 正在想，想好了再写，会慢一些…' : '正在看老师刚才这一两分钟讲了什么…') + '</span></div>' : ''}<div class="cu-text"></div><div class="cu-msg"></div>${foot ? `<div class="cu-foot">${foot}</div>` : ''}</div>`;
       try { const body = box.querySelector('.cu-body'); if (body) body.onscroll = () => moreBelow(box); } catch (e) {}
     }
@@ -281,6 +284,8 @@ const CatchUp = (() => {
       onFinish: r => { cut = r === 'length'; },
       // 「快的」那一档换成了会先想再写的模型：连接有动静、只是还没出字，不能算网络慢，多等到 totalMs（默认的 Haiku 5.5 不想，走不到这里）
       onThinking: () => { if (over || c.thinking || c.status !== 'wait') return; c.thinking = true; toTotal(); paint(); },
+      // Claude 没额度，换 DeepSeek 从头写：等第一个字的时间也重新算
+      onSwitch: () => { if (over) return; c.thinking = false; clearTimeout(timer); timer = setTimeout(giveUp, cfg.firstMs); paint(); },
       onText: t => {
         if (over) return;
         const shown = tidy(t);

@@ -1,7 +1,7 @@
 /* 用已存的录音补转断网漏掉的段落
    断网时没发出去的声音会被丢掉，转写里只留一句空档提示（g.gap）。但完整录音一直存在本机的 audio 表里：
-   每条 { id, sessionId, idx, blob }，blob 是 16kHz 单声道 16 位 PCM（每秒 32000 字节，一条约 60 秒，
-   续录时中间可能有不足 60 秒的块）。这里把空档那一段切出来交给 Gemini 重新听一遍，再把听到的句子放回转写。
+   每条 { id, sessionId, idx, blob }，blob 是 16kHz 单声道 16 位 PCM（每秒 32000 字节，一条约 20 秒，
+   2.10 以前约 60 秒，续录、停止时会有更短的块）。没能存进本机的块补成静音再切（live.js 的 fillHoles），时间才对得上。这里把空档那一段切出来交给 Gemini 重新听一遍，再把听到的句子放回转写。
    录音只在录这节课的那台设备上（不走云同步），所以别的设备上补不了。 */
 const Retranscribe = (() => {
   const BPS = 32000;                    // 每秒字节数：16000 采样 × 2 字节
@@ -67,9 +67,10 @@ const Retranscribe = (() => {
 
   /* 取录音里 [from, to) 秒的 PCM。时间轴按各块的实际字节数累加（块长不一定都是 60 秒），只切需要的字节 */
   async function slice(sessionId, from, to) {
-    const parts = ((await DB.byIndex('audio', 'sessionId', sessionId)) || [])
-      .filter(p => p && p.blob && p.blob.size > 0)
-      .sort((a, b) => (a.idx || 0) - (b.idx || 0));
+    const parts = typeof sessionAudio === 'function' ? await sessionAudio(sessionId)
+      : ((await DB.byIndex('audio', 'sessionId', sessionId)) || [])
+        .filter(p => p && p.blob && p.blob.size > 0)
+        .sort((a, b) => (a.idx || 0) - (b.idx || 0));
     if (!parts.length) return null;
     const total = parts.reduce((n, p) => n + p.blob.size, 0);
     const even = n => n - (n % 2);      // 16 位采样，不能从半个采样切
@@ -77,17 +78,18 @@ const Retranscribe = (() => {
     const b = even(Math.min(total, Math.max(0, Math.floor((Number(to) || 0) * BPS))));
     if (!(b > a)) return null;
     const out = [];
-    let pos = 0;
+    let pos = 0, real = false;
     for (const p of parts) {
       const end = pos + p.blob.size;
       if (end > a && pos < b) {
         const lo = Math.max(a, pos) - pos, hi = Math.min(b, end) - pos;
         out.push(lo === 0 && hi === p.blob.size ? p.blob : p.blob.slice(lo, hi));
+        if (!p.hole) real = true;
       }
       pos = end;
       if (pos >= b) break;
     }
-    return new Blob(out, { type: 'application/octet-stream' });
+    return real ? new Blob(out, { type: 'application/octet-stream' }) : null;   // 整段都没存下来：当作没有录音，别拿静音去问
   }
 
   /* 把长范围平均切成每段不超过 max 秒的窗口 */

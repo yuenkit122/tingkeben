@@ -261,7 +261,7 @@ const idx = Recall.index(numbered);
 assert.ok(idx.get('w5').times.indexOf(230) < 0, '空档占位句不算一句');
 const labels = { 1: 'w3', 2: 'w4', 3: 'w5', 9: 'deleted' };
 const resolve = Recall.resolver(labels, idx);
-same(resolve(1, 312), { id: 'w3', t: 312, name: 'Week 3 Lecture' });
+same(resolve(1, 312), { id: 'w3', t: 312, name: 'Week 3 Lecture', day: '9/28' });
 same(resolve(1, null), { id: 'w3', t: null, name: 'Week 3 Lecture' });
 assert.equal(resolve(9, 10), null, '录音已经不在了');
 assert.equal(resolve(4, 10), null, '编号不在这条回答的对照里');
@@ -281,14 +281,14 @@ const show = ps => ps.map(p => (p.id == null ? p.text : `<${p.id}@${p.t}|${p.lab
   const giv = Recall.given(material);
   same(giv, { 3: [200, 3723], 1: [300, 312, 2410] }, '只收「### 录音N」下面的时间；标题行里的钟点、别的小节里的时间、比例都不算');
   same(Recall.given(''), {}); same(Recall.given(null), {});
-  const ans = '商誉每年测一次（录音1 5:12、5:25）。沉没成本见（录音3 3:20）。另外（录音1 20:00）也讲过，（录音2 1:00）也是，录音3 提过。';
+  const ans = '商誉每年测一次（录音1 5:12、5:00、5:25）。沉没成本见（录音3 3:20）。另外（录音1 20:00）也讲过，（录音2 1:00）也是，录音3 提过。';
   const okT = Recall.citedTimes(ans, giv);
-  same(okT, { 1: [312, 325], 3: [200] }, '材料里给过的（前后 20 秒以内）才记；材料里没给过的时间、没给过任何时间的录音都不记');
+  same(okT, { 1: [312, 300], 3: [200] }, '材料里给过的、一秒不差才记；差 13 秒的 5:25、材料里没给过的时间、没给过任何时间的录音都不记');
   same(Recall.citedTimes(ans, {}), {}); same(Recall.citedTimes('', giv), {});
   const strict = Recall.resolver(labels, idx, okT);
-  assert.equal(show(Recall.parts(ans, strict)), '商誉每年测一次<w3@312|Week 3 Lecture · 5:12>、<w3@325|5:25>。沉没成本见<w5@200|Week 5 Lecture · 3:20>。另外（录音1 20:00）也讲过，（录音2 1:00）也是，<w5@null|Week 5 Lecture> 提过。',
+  assert.equal(show(Recall.parts(ans, strict)), '商誉每年测一次（<w3@312|9/28 · 5:12>、<w3@300|5:00>、5:25）。沉没成本见<w5@200|10/12 · 3:20>。另外（录音1 20:00）也讲过，（录音2 1:00）也是，<w5@null|Week 5 Lecture> 提过。',
     '编出来的时间保持普通文字（录音在、时间也没越界，照样不变按钮）；光有编号的还是能点过去');
-  same(resolve(1, 1200), { id: 'w3', t: sentenceAt(idx.get('w3').times, 1200, idx.get('w3').duration), name: 'Week 3 Lecture' }, '老回答没有存核对过的时间：照旧只按录音和时间校验');
+  same(resolve(1, 1200), { id: 'w3', t: sentenceAt(idx.get('w3').times, 1200, idx.get('w3').duration), name: 'Week 3 Lecture', day: '9/28' }, '老回答没有存核对过的时间：照旧只按录音和时间校验');
   assert.equal(Recall.resolver(labels, idx, {})(1, 312), null, '这条回答一个核对过的时间都没有：带时间的都不变按钮');
   same(Recall.resolver(labels, idx, {})(1, null), { id: 'w3', t: null, name: 'Week 3 Lecture' });
 }
@@ -303,7 +303,7 @@ const show = ps => ps.map(p => (p.id == null ? p.text : `<${p.id}@${p.t}|${p.lab
   const ans = '老师说期中考试在周五下午（录音1 14:30），作业（录音1 23:59）前交，原话在（录音1 5:12）。';
   const okT = Recall.citedTimes(ans, giv);
   same(okT, { 1: [312] }, '把话里的钟点写成出处：不算核对过');
-  assert.equal(show(Recall.parts(ans, Recall.resolver({ 1: 'w3' }, idx, okT))), '老师说期中考试在周五下午（录音1 14:30），作业（录音1 23:59）前交，原话在<w3@312|Week 3 Lecture · 5:12>。', '只有真的录音时间变成按钮');
+  assert.equal(show(Recall.parts(ans, Recall.resolver({ 1: 'w3' }, idx, okT))), '老师说期中考试在周五下午（录音1 14:30），作业（录音1 23:59）前交，原话在<w3@312|9/28 · 5:12>。', '只有真的录音时间变成按钮');
 }
 /* 追问：上文里以前的回答会原样发给 AI，它复述那些出处（当时核对过的）时照样能点。
    编号变了按录音 id 换算；老回答没存核对过的时间、这次材料里没有那段录音的，不并 */
@@ -326,18 +326,18 @@ const show = ps => ps.map(p => (p.id == null ? p.text : `<${p.id}@${p.t}|${p.lab
   same(Recall.citedTimes('刚才说的（录音2 5:12）', g2), { 2: [312] }, '追问时复述上一条的出处：算材料里给过的');
   same(Recall.citedTimes('刚才说的（录音2 5:12）', giv), {}, '（不并的话它就成了点不了的「（录音2 5:12）」）');
   same(Recall.citedTimes('编的（录音2 30:00），老回答里的（录音1 1:00）', g2), {}, '上文里没核对过的时间照旧不算');
-  // 上文带过来的只认一模一样的，不再给 20 秒的余量；这次材料里真给过的照旧给余量
-  same(Recall.citedTimes('（录音2 5:20）（录音2 5:30）（录音3 3:35）（录音3 4:30）', g2), { 3: [215] }, '离上文里的时间差几秒也不算；离这次材料里的 3:20 不到 20 秒的算');
+  // 上文带过来的、这次材料里给过的，都只认一模一样的
+  same(Recall.citedTimes('（录音2 5:20）（录音2 5:30）（录音3 3:20）（录音3 3:35）（录音3 4:30）', g2), { 3: [200] }, '离上文里的时间、离这次材料里的 3:20 差几秒的都不算；正好 3:20 的算');
   // 材料缩减后重问：换了一份新的材料，再并一次，结果一样（不会把「上文」那一格当成录音编号，也不会越并越多）
   same(Recall.givenWith(g2, past, nowOf), g2, '已经并过的再并一次不变');
   same(Recall.givenWith({ 1: [60] }, past, nowOf), { 1: [60], 上文: { 2: [312, 325], 3: [200, 260] } });
 }
-/* 第四轮审查：追问时 20 秒的余量不能一轮一轮叠上去。材料只给过 5:00，AI 每轮多写 20 秒 */
+/* 追问时时间不能一轮一轮漂走。材料只给过 5:00，AI 第一次抄对了，之后每轮多写 20 秒 */
 {
   const nowOf = { w3: 1 }, past = [];
   const material = ['### 录音1（9/28 10:05 Week 3 Lecture）', '[5:00] Goodwill is tested every year.'].join('\n');
   const seen = [];
-  for (let round = 1, t = 300; round <= 5; round++) {
+  for (let round = 1, t = 280; round <= 5; round++) {
     t += 20;
     const ans = `见（录音1 ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}）`;
     const giv = Recall.givenWith(round === 1 ? Recall.given(material) : {}, past, nowOf);   // 第 2 轮起这次的材料里没有这段录音，只有上文并进来的
@@ -345,22 +345,43 @@ const show = ps => ps.map(p => (p.id == null ? p.text : `<${p.id}@${p.t}|${p.lab
     seen.push(!!(okT[1] && okT[1].includes(t)));
     past.push({ role: 'user', content: '再说说' }, { role: 'assistant', content: ans, cites: { 1: 'w3' }, citeT: okT });
   }
-  same(seen, [true, false, false, false, false], '只有第一次（差 20 秒）算；之后每次再偏 20 秒的都不算');
+  same(seen, [true, false, false, false, false], '只有抄对的那次算；之后每次再偏 20 秒的都不算');
   // 原样复述上一条里核对过的那个时间：一直能点
-  const again = Recall.citedTimes('见（录音1 5:20）', Recall.givenWith({}, past, nowOf));
-  same(again, { 1: [320] });
+  const again = Recall.citedTimes('见（录音1 5:00）', Recall.givenWith({}, past, nowOf));
+  same(again, { 1: [300] });
 }
-assert.equal(show(Recall.parts('商誉每年测一次（录音1 5:12）。', resolve)), '商誉每年测一次<w3@312|Week 3 Lecture · 5:12>。', '校验过：换成按钮，括号收掉');
-assert.equal(show(Recall.parts('见（录音1 5:12、5:25）和录音3 的 3:20。', resolve)), '见<w3@312|Week 3 Lecture · 5:12>、<w3@325|5:25>和<w5@200|Week 5 Lecture · 3:20>。', '同一个编号的第二个时间只写时间');
+assert.equal(show(Recall.parts('商誉每年测一次（录音1 5:12）。', resolve)), '商誉每年测一次<w3@312|9/28 · 5:12>。', '校验过：换成按钮，括号收掉');
+assert.equal(show(Recall.parts('见（录音1 5:12、5:25）和录音3 的 3:20。', resolve)), '见<w3@312|9/28 · 5:12>、<w3@325|5:25>和<w5@200|10/12 · 3:20>。', '同一个编号的第二个时间只写时间');
 assert.equal(show(Recall.parts('（录音9 1:00）（录音4 1:00）（录音1 999:00）', resolve)), '（录音9 1:00）（录音4 1:00）（录音1 999:00）', '不存在的录音、对照里没有的编号、越界的时间：保持普通文字');
-assert.equal(show(Recall.parts('（录音1 5:12、999:00）', resolve)), '（<w3@312|Week 3 Lecture · 5:12>、999:00）', '一组里有一个对不上：括号留着');
-assert.equal(show(Recall.parts('（录音1 5:12；录音3 3:20）', resolve)), '（<w3@312|Week 3 Lecture · 5:12>；<w5@200|Week 5 Lecture · 3:20>）', '一个括号里两段录音：括号留着');
+assert.equal(show(Recall.parts('（录音1 5:12、999:00）', resolve)), '（<w3@312|9/28 · 5:12>、999:00）', '一组里有一个对不上：括号留着');
+assert.equal(show(Recall.parts('（录音1 5:12；录音3 3:20）', resolve)), '（<w3@312|9/28 · 5:12>；<w5@200|10/12 · 3:20>）', '一个括号里两段录音：括号留着');
 assert.equal(show(Recall.parts('录音2 讲过沉没成本。', resolve)), '<w4@null|Week 4 Lecture> 讲过沉没成本。', '光有编号：换成录音名（点了去那段录音）');
 assert.equal(show(Recall.parts('（录音 12:30）没有编号', resolve)), '（录音 12:30）没有编号');
 assert.equal(show(Recall.parts('没有出处的回答', resolve)), '没有出处的回答');
 same(Recall.parts('', resolve), []); same(Recall.parts(null, resolve), []);
 assert.equal(show(Recall.parts('（录音1 5:12）', null)), '（录音1 5:12）', '没有校验用的索引：一个都不换');
-assert.equal(show(Recall.parts('（录音1 5:13）', resolve)), '<w3@312|Week 3 Lecture · 5:13>', '差一秒：跳到最近的那一句');
+assert.equal(show(Recall.parts('（录音1 5:13）', resolve)), '<w3@312|9/28 · 5:13>', '老回答差一秒：跳到最近的那一句');
+{
+  // 2.11 起的新回答（第四个参数）：时间要正好是某一句的开头。上一轮的模拟里，「差 20 秒以内算对」会放过所有乱编的时间
+  const exact = Recall.resolver(labels, idx, { 1: [312, 313] }, true);
+  same(exact(1, 312), { id: 'w3', t: 312, name: 'Week 3 Lecture', day: '9/28' });
+  assert.equal(exact(1, 313), null, '新回答差一秒也不变按钮');
+  same(exact(1, null), { id: 'w3', t: null, name: 'Week 3 Lecture' }, '光有编号的照旧能点过去');
+  // 速览的第一段一律写成 0:00，老师开口往往在几秒以后：0:00 就是第一句
+  { const late = Recall.index(Recall.number([{ id: 'a', title: '晚开口', startedAt: T0, duration: 60, segments: [seg(3, 'x'), seg(9, 'y')] }], null));
+    same(Recall.resolver({ 1: 'a' }, late, { 1: [0] }, true)(1, 0), { id: 'a', t: 3, name: '晚开口', day: '9/7' }, '0:00 落到第一句'); assert.equal(Recall.resolver({ 1: 'a' }, late, {}, true)(1, 0), null, '材料里没给过的 0:00 照样不算'); }
+  // 对不上的时间不能点，但「录音1」学生看不懂：换成日期的普通文字；不认识的编号没法换，原样
+  const nameOf = n => (n === 1 ? '9/28' : ''), swap = t => show(Recall.parts(t, exact, nameOf));
+  assert.equal(swap('要考（录音1 40:23）。'), '要考（9/28 · 40:23）。');
+  assert.equal(swap('要考（录音1 5:12、40:23）。'), '要考（<w3@312|9/28 · 5:12>、40:23）。');
+  assert.equal(swap('要考（录音1 40:23、5:12）。'), '要考（9/28 · 40:23、<w3@312|9/28 · 5:12>）。');
+  assert.equal(swap('要考（录音1 · 40:23；录音9 1:00）。'), '要考（9/28 · 40:23；录音9 1:00）。');
+  // 同一天录了两段：只写日期分不清，按钮上写录音名
+  const two = Recall.index(Recall.number([{ id: 'a', title: '上午', startedAt: new Date(2026, 8, 28, 9).getTime(), segments: [{ t: 5, en: 'x' }] }, { id: 'b', title: '下午', startedAt: new Date(2026, 8, 28, 15).getTime(), segments: [{ t: 5, en: 'x' }] }], null));
+  same([two.get('a').day, two.get('b').day], ['', '']);
+  assert.equal(show(Recall.parts('（录音1 0:05）', Recall.resolver({ 1: 'a' }, two))), '<a@5|上午 · 0:05>');
+  assert.match(Recall.parts('（录音1 5:12）', resolve).find(p => p.id).full, /Week 3 Lecture/, '鼠标停上去能看到完整的录音名');
+}
 
 same(Recall.cited('（录音1 5:12）和录音3，还有录音7 1:00', labels), { 1: 'w3', 3: 'w5' }, '只记回答里用到、对照里也有的');
 assert.equal(Recall.cited('没有出处', labels), null); assert.equal(Recall.cited('（录音1 5:12）', null), null);
@@ -375,6 +396,7 @@ assert.equal(Recall.relabel('没有出处', labels, { w3: 2 }), '没有出处');
 assert.equal(Recall.plain('商誉每年测一次（录音1 5:12、5:25），录音9 1:00 不在了', resolve), '商誉每年测一次（「Week 3 Lecture」 5:12、5:25），录音9 1:00 不在了', '复制：编号换成录音名');
 assert.equal(Recall.plain('没有出处', resolve), '没有出处');
 assert.ok(Recall.RULE.includes('（录音3 12:30）') && Recall.RULE.includes('不要编'), '提示词里给了固定格式，并要求没搜到不要编');
+assert.ok(Recall.RULE_FULL.includes('（录音3 12:30）') && Recall.RULE_FULL.includes('不要编') && !/搜到/.test(Recall.RULE_FULL), '挑几节课细读：固定格式照旧，不提搜到 / 没搜到（这次没有搜）');
 console.log('OK 出处：各种写法都认，校验后才变按钮（录音不在 / 编号不对 / 时间越界保持文字），编号变了能换算，复制换成录音名');
 
 /* ====================================================================
@@ -397,8 +419,8 @@ const el = (tag, ...kids) => { const e = new El(tag); for (const k of kids) e.ap
   const root = el('div', el('p', '商誉每年测一次（录音1 5:12），', el('strong', '录音3 3:20'), ' 说不考。'), el('pre', '（录音1 5:12）'), el('code', '录音1 5:12'), el('a', '录音1 5:12'), el('p', '（录音9 1:00）<img src=x onerror=1>'));
   assert.equal(Recall.linkify(root, resolve), 2);
   const btns = root.all(n => n.tagName === 'BUTTON');
-  same(btns.map(b => [b.className, b.attrs.type, b.attrs['data-sid'], b.attrs['data-t'], b.textContent]), [['tref cref', 'button', 'w3', '312', 'Week 3 Lecture · 5:12'], ['tref cref', 'button', 'w5', '200', 'Week 5 Lecture · 3:20']]);
-  assert.equal(root.childNodes[0].textContent, '商誉每年测一次Week 3 Lecture · 5:12，Week 5 Lecture · 3:20 说不考。');
+  same(btns.map(b => [b.className, b.attrs.type, b.attrs['data-sid'], b.attrs['data-t'], b.textContent]), [['tref cref', 'button', 'w3', '312', '9/28 · 5:12'], ['tref cref', 'button', 'w5', '200', '10/12 · 3:20']]);
+  assert.equal(root.childNodes[0].textContent, '商誉每年测一次9/28 · 5:12，10/12 · 3:20 说不考。');
   assert.equal(root.childNodes[4].textContent, '（录音9 1:00）<img src=x onerror=1>', '对不上的原样留着，而且始终是文字节点');
   assert.equal(root.all(n => n.tagName === 'IMG').length, 0);
   assert.equal(Recall.linkify(root, resolve), 0, '再跑一遍不会重复换');
@@ -413,13 +435,13 @@ console.log('OK linkify：换成 .tref.cref 按钮（带录音 id 和时间）�
    8. 接线（静态检查）：每次都变的材料排在最后
    ==================================================================== */
 assert.match(src, /context = \[context, exObj \? exObj\.text : ex, exObj && exObj\.tail\]\.filter\(Boolean\)\.join/, '搜到的原话（tail）要排在不变的材料后面');
-assert.match(src, /\(cite \? Recall\.RULE : ''\) \+ \(wantNext \? NEXT_ASK : ''\)/, '引用规则加在系统提示词最后（材料后面）');
+assert.match(src, /\(cite \? \(cite\.full \? Recall\.RULE_FULL : Recall\.RULE\) : ''\) \+ \(wantNext \? NEXT_ASK : ''\)/, '引用规则加在系统提示词最后（材料后面）；挑几节课细读时换成不提「搜到的片段」的那一份');
 // 2.9.0 审查后补的几处接线
 assert.ok(src.includes("if (!hit.searched) cite = null;"), '这门课没有带转写的录音：不加引用规则（R3-03）');
 assert.ok(/numberedRecs = async \(\) => Recall\.number\(\(await DB\.byIndex\('sessions', 'courseId', course\.id\)\)\.filter\(s => !\(typeof Todos !== 'undefined' && Todos\.isCopy && Todos\.isCopy\(s\)\)\)/.test(src), '云同步的冲突副本不参加编号和搜索（R3-06）');
-assert.ok(src.includes('cite.given = Recall.givenWith(cite.given, past, nowOf)'), '追问时把上文里核对过的出处并进这次的 given');
-assert.match(src, /await compose\(1 \/ 3\)\);\s*\n\s*withPast\(\);/, '材料太长、缩减后重问：换了新材料以后要再并一次上文里的出处（页面上的走法在 check_features.py 里）');
-assert.ok(src.includes('Recall.resolver(m.cites, citeIdx, m.citeT)') && src.includes('m.citeT = Recall.citedTimes(m.content, cite.given)') && src.includes("cite.given = Recall.given(recTxt + '\\n' + tail)"), '回答里核对过的时间跟着回答存、显示时用它校验（D4）');
-assert.ok(src.includes('prev: prevs && prevs.length ? prevs : prev') && src.includes("(redo ? asked.slice(0, -1) : asked).slice(-3).reverse()"), '追问往回找最近 3 个问题（R3-08）');
+assert.ok(src.includes('cite.given = Recall.givenWith(cite.given, turns, nowOf)'), '追问时把上文里核对过的出处并进这次的 given');
+assert.match(src, /cite = r\.cite \|\| null;[\s\S]{0,260}withPast\(\);\s*\n\s*\};[\s\S]{0,4000}await gather\(1 \/ 3\);/, '材料太长、缩减后重问：换了新材料以后要再并一次上文里的出处（页面上的走法在 check_features.py 里）');
+assert.ok(src.includes('Recall.resolver(m.cites, citeIdx, m.citeT, !!m.pr)') && src.includes('m.citeT = Recall.citedTimes(m.content, cite.given)') && src.includes("cite.given = Recall.given(recTxt + '\\n' + tail)"), '回答里核对过的时间跟着回答存、显示时用它校验（D4）');
+assert.ok(src.includes('prev: prevs && prevs.length ? prevs : prev') && src.includes('before = asked.slice(0, -1)') && src.includes('prevs: before.slice(-3).reverse()'), '追问往回找最近 3 个问题（R3-08）');
 assert.match(src, /tail: `## 今天\\n\$\{new Date\(\)\.toLocaleString\('zh-CN'\)\}/, '「今天几点」每次都变，也放在最后');
 console.log('OK 每次提问都变的部分（今天、搜到的原话、引用规则）排在不变的材料后面，不打乱可缓存的前缀');

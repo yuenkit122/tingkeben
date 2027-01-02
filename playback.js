@@ -1,10 +1,12 @@
 /* 课堂回放。只在首次播放或拖动时拼接 WAV，一个页面只持有一份音频。 */
 const SessionPlayer = (() => {
-  let dispose = null, seekTo = null;
+  let dispose = null, seekTo = null, leave = null;
   function close() {
     dispose?.();
-    dispose = null; seekTo = null;
+    dispose = null; seekTo = null; leave = null;
   }
+  // 回看页换标签时告诉播放器：on = 离开了转写。播放不停，只是先不跟着滚；回到转写时接着跟
+  function away(on) { leave?.(on); }
   // 从 t 秒开始播（速览、问 AI 回答里的时间点会调）。这一页没有播放器时返回 false，调用方自己决定怎么提示。
   function seek(t, { duration = 0 } = {}) {
     t = Number(t);
@@ -12,13 +14,14 @@ const SessionPlayer = (() => {
     seekTo(Math.max(0, t), Number(duration) > 0 ? Number(duration) : 0);
     return true;
   }
-  function bind(s, caps, jumpTo) {
+  // reveal：跟着滚之前先把转写那个标签亮出来（藏着的句子滚不过去）
+  function bind(s, caps, jumpTo, reveal = () => {}) {
     close();
     const player = $('#player'), play = $('#p-play'), seek = $('#p-seek'), speed = $('#p-rate');
     const clock = $('#p-time'), follow = $('#p-follow'), rows = $$('.cap', caps);
     const posKey = 'tingkeben.play.' + s.id;
     let audio, url, loading, closed = false, current = -1, savedAt = 0, stopAt = 0;
-    let following = true, seq = 0, rate = 1, resumeAt = 0;
+    let following = true, seq = 0, rate = 1, resumeAt = 0, paused = false;   // paused：因为去看别的标签才停的跟随
     const active = () => !closed && player.isConnected && location.hash === '#session-' + s.id;
     try {
       const saved = Number(localStorage.getItem(posKey));
@@ -37,13 +40,19 @@ const SessionPlayer = (() => {
       play.setAttribute('aria-label', on ? '暂停' : '播放');
     }
     function setFollow(on) {
-      following = on;
+      following = on; paused = false;
       follow.setAttribute('aria-pressed', String(on));
       follow.textContent = on ? '跟随中' : '跟随';
     }
     follow.onclick = () => {
       setFollow(!following);
-      if (following && current >= 0) rows[current]?.scrollIntoView({ block: 'center' });
+      if (following && current >= 0) { reveal(); rows[current]?.scrollIntoView({ block: 'center' }); }
+    };
+    leave = on => {
+      if (on) { if (following && audio && !audio.paused) { setFollow(false); paused = true; } return; }
+      if (!paused) return;
+      setFollow(true);
+      if (audio && !audio.paused) rows[current]?.scrollIntoView({ block: 'center' });
     };
     caps.addEventListener('focusin', () => { if (caps.classList.contains('editing')) setFollow(false); });
     const pauseFollow = () => { if (audio && !audio.paused) setFollow(false); };
@@ -79,7 +88,7 @@ const SessionPlayer = (() => {
       const el = rows[current];
       if (!el) return;
       el.classList.add('playing');
-      if (following && !caps.classList.contains('editing')) el.scrollIntoView({block:'center'});
+      if (following && !caps.classList.contains('editing')) { reveal(); el.scrollIntoView({block:'center'}); }
     }
     async function load() {
       const wav = await sessionWav(s.id);
@@ -151,7 +160,7 @@ const SessionPlayer = (() => {
       if (row) playAt(s.segments[row.dataset.i].t);
     });
   }
-  return { bind, close, seek };
+  return { bind, close, seek, away };
 })();
 
 /* 从别的页面跳到某段录音的某个时间：先记一下，录音页画好后取走（只用一次，录音对不上就不给）。 */

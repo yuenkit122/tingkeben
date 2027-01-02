@@ -22,7 +22,13 @@
 const ClaudePrompts = (() => {
   'use strict';
 
-  const MODELS = { main: 'claude-sonnet-5-6', fast: 'claude-haiku-5-5', deep: 'claude-opus-5-6' };
+  /* 四档模型，按「要动多少脑子、等不等得起」分：
+       main   要想明白、写得好的：笔记、问 AI、速览、重点和测验、讲义……
+       plain  照着材料搬、不用怎么想的：课件翻译、识图、标难度、挑词、音标。便宜一半，也快
+       fast   上课等不起的：课上没跟上、「老师刚才问了什么」、查单词。只有 Haiku 能关掉思考，一问就出字；课堂翻译也固定用它（型号写在 ai.js 的 POOL 里）
+       deep   问 AI 的「深入」：和 main 同一个型号，差别在想得更久
+     每条任务想多深（effort）写在各自那一行 */
+  const MODELS = { main: 'claude-opus-5-6', plain: 'claude-sonnet-5-6', fast: 'claude-haiku-5-5', deep: 'claude-opus-5-6' };
 
   /* ======================================================================
      一、共享片段：改一处，用到的任务都跟着变
@@ -413,8 +419,15 @@ ${RENDER}`;
 - 材料里有好几段录音时，写明是第几段：（第 2 段录音 12:30）。
 - 作业截止、上课几点这类钟点照常写，不加「录音」两个字，不然会被当成录音里的位置。`;
 
-  // 课程级翻原话：带编号，写成（录音3 12:30）
-  const CHAT_CITE_N = `## 出处
+  const CHAT_CITE_FOUND = `「搜到的老师原话」是程序按这次的问题从逐句转写里挑出来的片段，前后还有很多没给你。引用时照抄英文原句，再说中文意思；原句里有明显听错的词，照抄以后说明应该是哪个词。
+
+没搜到，或者搜到的片段答不了时，看他问的是什么：
+- 他就是要找老师的原话（老师说过什么、哪节课讲的）：直接告诉他「录音原话里没搜到」，可以建议他换个说法或用英文关键词再问，然后按速览和笔记能答多少答多少。
+- 他问的是别的（学习进度、复习计划、串重点、打招呼）：照常回答，不提没搜到这件事。`;
+  const CHAT_CITE_READ = `他挑了几节课要你细读，这几节给的是逐句转写，省略了哪里都写明了。引用时照抄英文原句，再说中文意思；原句里有明显听错的词，照抄以后说明应该是哪个词。这几节里找不到的，就说这几节里没找到；没挑的课这次没给你，不要说老师没讲过。`;
+
+  // 课程级翻原话：带编号，写成（录音3 12:30）。full：学生挑了几节课细读，给的是那几节的逐句转写，没有另外搜
+  const CHAT_CITE_N = full => `## 出处
 说到材料里的内容，在那句话后面用括号写出处，他要回去核对。笔记写名字，比如（Week 3 笔记）；材料里标着「[第N页]」时才写页码。
 
 录音写成（录音3 12:30）。界面会把这个括号换成带录音名字的按钮，点了就跳过去听，所以格式和数字都要准：
@@ -422,11 +435,7 @@ ${RENDER}`;
 - 「录音3」是程序编的号，学生看不懂，只写在这种括号里。正文里说到是哪节课，用它的日期或标题。
 - 编号、时间、老师的原话都只能来自材料，编出来的出处会让他白找一趟。知道是哪段录音、找不到准确时间，就只写（录音3）。
 
-「搜到的老师原话」是程序按这次的问题从逐句转写里挑出来的片段，前后还有很多没给你。引用时照抄英文原句，再说中文意思；原句里有明显听错的词，照抄以后说明应该是哪个词。
-
-没搜到，或者搜到的片段答不了时，看他问的是什么：
-- 他就是要找老师的原话（老师说过什么、哪节课讲的）：直接告诉他「录音原话里没搜到」，可以建议他换个说法或用英文关键词再问，然后按速览和笔记能答多少答多少。
-- 他问的是别的（学习进度、复习计划、串重点、打招呼）：照常回答，不提没搜到这件事。
+${full ? CHAT_CITE_READ : CHAT_CITE_FOUND}
 
 <示例>
 这个例子只用来看写法，内容和他的课无关。
@@ -441,13 +450,27 @@ ${RENDER}`;
 说到材料里的内容，在那句话后面用括号写出处，他要回去核对。笔记写名字，比如（Week 3 笔记）；材料里标着「[第N页]」时才写页码。找不到准确位置，就只写是哪份材料。`;
 
   const CHAT_LAYOUT = `## 版式
-聊天框很窄，按 Markdown 显示：用短段落，段与段之间空一行；并列的几点用列表，比较两样东西可以用小表格；需要分段时用加粗的小标题，不用 # 标题。公式写成普通文字，比如 利润 = 收入 − 成本，界面显示不了 LaTeX。第一句就进入正题，说完就停，不用再总结一遍。`;
+聊天框很窄，按 Markdown 显示。第一句就进入正题，说完就停，不用再总结一遍。用短段落，一段只说一件事，段与段之间空一行。
+
+按他问的是什么选写法：
+- 问一个事实：一两句话答完，不列点。
+- 问步骤、流程：用 1. 2. 3.。问「讲了什么」「有哪些」：用列表，每条一句。
+- 比较两样东西：用小表格，最多 3 列，再多在聊天框里就挤得看不清。
+- 计算题：先写公式，再代入数字，一行一步。
+- 会计分录：用三列表格，科目、Dr、Cr，不放进代码块，窄屏上代码块会把金额切掉。
+
+公式单独放进代码块，\`\`\` 后面写「公式」两个字，里面一行一条。界面会把它排成公式的样子，显示不了 LaTeX：
+\`\`\`公式
+折旧 = (成本 − 残值) ÷ 使用年限
+\`\`\`
+
+引用老师的原话用 > 开头：第一段英文原句，空一行（也以 > 开头），第二段中文意思。`;
 
   const CHAT_FAST = `## 这次的篇幅
-他选了「快速」：第一句就是结论，后面最多再补 3 点，不铺垫。他一次问了好几件事，就分开答，每件先说结论，不要全挤进第一句。出题、算题、列清单、翻译、把几节课串起来这类本来就长的，写完整，不受 3 点的限制。`;
+他选了「快速」：第一句就是结论，后面最多再补 3 点，不铺垫，不用小标题。他一次问了好几件事，就分开答，每件先说结论，不要全挤进第一句。出题、算题、列清单、翻译、把几节课串起来这类本来就长的，写完整，不受 3 点的限制。`;
   const CHAT_DEEP = `## 这次的篇幅
-他选了「详细」，想真正弄懂。先给结论，再分步骤讲清楚为什么是这样；抽象的地方举一个生活或商业里的例子；有容易和它搞混的东西，最后点出来区别在哪。讲透为止，不凑字数。`;
-  // 「详细」不只是写得长：主力档的思考关不掉，只能调想多深，所以这一档多想一级，篇幅也放宽（思考算在里面）
+他选了「详细」，想真正弄懂。先给结论，再分步骤讲清楚为什么是这样；抽象的地方举一个生活或商业里的例子；有容易和它搞混的东西，最后点出来区别在哪。内容多、要分成几块时，用「### 小标题」分段。讲透为止，不凑字数。`;
+  // 「详细」不只是写得长：主力档的思考关不掉，只能调想多深（快速 low、详细 medium、深入 high），所以这一档多想一级，篇幅也放宽（思考算在里面）
   const CHAT_MORE = { effort: 'medium', maxTokens: 12000 };
 
   const CHAT_NEXT = `## 追问建议
@@ -455,8 +478,9 @@ ${RENDER}`;
 <追问>问题一｜问题二｜问题三</追问>
 里面放 2–3 个他看完这次回答最可能接着问的问题，用学生的口气，每个不超过 20 个字，中间用「｜」隔开。界面会把这一行变成按钮，所以正文里不要提它。想不出合适的，这一行就不写。`;
 
-  const CHAT_FREE = `## 这次没有资料
-这次没给你任何课程资料：他选了「直接聊」，或者笔记和录音都还是空的。按你已有的知识回答，别装作看过他的课件或录音。要用到他课上的定义、老师的要求、考试安排才能答准的，就告诉他「这个要看你课件里的定义，可以切到『读资料』再问」。前面几轮要是引用过资料，可以接着讲，但不要再写新的出处。
+  // home：这个聊天框里「全都读」的那一项在菜单上叫什么
+  const CHAT_FREE = home => `## 这次没有资料
+这次没给你任何课程资料：他选了「不读资料」，或者笔记和录音都还是空的。按你已有的知识回答，别装作看过他的课件或录音。要用到他课上的定义、老师的要求、考试安排才能答准的，就告诉他「这个要看你课件里的定义，把分析范围换回「${home || '全部资料'}」再问」。前面几轮要是引用过资料，可以接着讲，但不要再写新的出处。
 
 ## 怎么回答
 - 用简体中文，像懂行的同学坐在旁边讲：先说答案，再说为什么，句子短一点。${TERM}。拿不准的标「（不确定）」。
@@ -471,17 +495,19 @@ ${RENDER}`;
        history     聊天记录 [{role, content}]，出错的已去掉、<追问> 已摘掉、编号已换新（said()）；不要先 slice(-8)
        q           这次的问题（带引用的也照旧拼在里面）
        mode        'fast' | 'deep'
-       cite        课程级用：这门课有带转写的录音时为 true（对应现在的 cite 不为 null）
+       cite        课程级用：这门课有带转写的录音时为 true（对应现在的 cite 不为 null）；学生挑了几节课细读时为 'full'（给的是逐句转写，不是搜到的片段）
+       home        「全都读」的那一项在菜单上叫什么：整节课 / 全部资料 / 整门课
        wantNext    要不要追问建议（上课时不要） */
   function chatSystemText(kind, p) {
     p = p || {};
     const out = [CHAT_WHO];
-    if (kind === 'free') out.push(CHAT_FREE);
-    else out.push(CHAT_READ, kind === 'course' ? (p.cite ? CHAT_CITE_N : CHAT_CITE_NONE) : CHAT_CITE_TIME);
+    if (kind === 'free') out.push(CHAT_FREE(p.home));
+    else out.push(CHAT_READ, kind === 'course' ? (p.cite === 'full' ? CHAT_CITE_N(true) : p.cite ? CHAT_CITE_N() : CHAT_CITE_NONE) : CHAT_CITE_TIME);
     out.push(CHAT_LAYOUT, p.mode === 'deep' ? CHAT_DEEP : CHAT_FAST);
     if (p.wantNext) out.push(CHAT_NEXT);
     return out.join('\n\n');
   }
+  const quickOf = p => Object.assign({}, p, { mode: 'fast', wantNext: false, history: [] });
   function buildChat(kind, p) {
     p = p || {};
     // 让读资料、但一点资料都没有：和现在一样（ai.js:837）当直接聊处理
@@ -821,7 +847,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        接线：text = chunks[i]，before = 已经翻好的 done。 */
     {
       id: 'doc_translate', where: 'DOC_TR_SYSTEM / docTranslatePrompt 在 ai.js:866–874；调用 study.js:3439',
-      tier: 'main', effort: 'low', maxTokens: 24000, system: DOC_TR,
+      tier: 'plain', effort: 'low', maxTokens: 24000, system: DOC_TR,
       build({ text, before = '' }) { return once(DOC_TR, parts([wrap('前面的译文', str(before).trim().slice(-3000)), wrap('课件页', text)]), '翻译 <课件页> 里的每一页。'); },
     },
 
@@ -841,7 +867,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        接线：图片走 imgs（doc.images(from, to) 返回的 data URL 数组，推荐，不用每批重传整份文件）；PDF 走 pdf（不带「data:」前缀的 base64，只适合小文件），分批读时文档块打了缓存断点。 */
     {
       id: 'ocr', where: 'OCR_PROMPT 在 ai.js:173；调用 ai.js:188–195',
-      tier: 'main', effort: 'low', maxTokens: 24000, system: OCR,
+      tier: 'plain', effort: 'low', maxTokens: 24000, system: OCR,
       build({ imgs = [], pdf = '', from = 1, to = 0, pages = 0 }) {
         const last = to || (imgs.length ? from + imgs.length - 1 : pages) || from;
         const more = pdf && pages && last - from + 1 < pages;   // 还有别的批次要读这份 PDF
@@ -872,7 +898,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
       },
     },
 
-    /* 问 AI · 直接聊（没读资料）
+    /* 问 AI · 不读资料
        改了什么：规则从命令改成带原因的说法；说明界面显示不了 LaTeX、段间要空一行（md() 是 breaks:false，单个换行不换行）；课程名从规则挪到消息里。
        谁解析输出：study.js:2604 peelNext 摘 <追问>；app.js:32 md() 显示。 */
     {
@@ -881,7 +907,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
       system: p => chatSystemText('free', p), build: p => buildChat('free', p),
     },
 
-    /* 问 AI · 围绕笔记 / 工作台（也管「老师刚才问了什么」）
+    /* 问 AI · 围绕笔记 / 工作台
        改了什么：材料从 system 挪到第一条消息并标明是资料；正在看的页、最近几句挪到最后一条消息，翻一页不会让整份材料重读；
          「最多 3 点」和「考考我」「总结」原来打架，写明例外；识别错的关键数字要提醒回听；考试和作业信息只认写明的，没有时告诉他去哪确认。
          盲评后改了一处：一次问好几件事时分开答，别全挤进第一句。
@@ -891,6 +917,15 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
       id: 'chat_note', where: 'ai.js:848 chatSystem（读资料）+ study.js:3069 + study.js:2745 NEXT_ASK',
       tier: 'main', effort: 'low', maxTokens: 6000, deep: CHAT_MORE,
       system: p => chatSystemText('note', p), build: p => buildChat('note', p),
+    },
+
+    /* 问 AI ·「老师刚才问了什么？」（快档）
+       老师点了人在等，或者马上要讲下一页了：要的是第一个字快，所以用快档、关掉思考，也不看他选的「详细 / 深入」。
+       材料只有老师最近一两分钟的话、正在看的那页课件、笔记开头，全在 tail 里；上文不带。规则和围绕笔记那条同一份。 */
+    {
+      id: 'chat_teacher', where: 'study.js:4047 runQuick 的 teacher（以前走 chat_note）',
+      tier: 'fast', effort: 'low', thinking: { type: 'disabled' }, maxTokens: 1500,
+      system: p => chatSystemText('note', quickOf(p)), build: p => buildChat('note', quickOf(p)),
     },
 
     /* 问 AI · 问这段录音
@@ -905,7 +940,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
     /* 问 AI · 课程级翻原话
        改了什么：挤在一起的一大段拆成三件事：出处怎么写、片段是什么、没搜到怎么办；旧提示词里（录音 12:30）和（录音3 12:30）两种写法同时出现，这里只剩带编号的；
          加了一个和商科无关的短例子，演示「有的答、没有的照实说」；引英文原句时照抄，听错的词另外说明。
-       谁解析输出：study.js:2357 cites 认「录音3 12:30、15:02」；study.js:2427 citedTimes 核对时间是不是材料里给过的（差 20 秒以内算）；study.js:2464 resolver + 2478 parts 换成按钮；study.js:2604 peelNext。 */
+       谁解析输出：study.js:2357 cites 认「录音3 12:30、15:02」；study.js:2427 citedTimes 核对时间是不是材料里给过的（一秒不差才算）；study.js:2464 resolver + 2478 parts 换成按钮；study.js:2604 peelNext。 */
     {
       id: 'chat_course', where: 'ai.js:848 chatSystem（读资料）+ study.js:2339 Recall.RULE + study.js:2745 NEXT_ASK；材料在 study.js:4560 getExtra',
       tier: 'main', effort: 'low', maxTokens: 6000, deep: CHAT_MORE,
@@ -914,11 +949,11 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
 
     /* 问 AI · 深入回答（Opus）
        同一份规则，只把篇幅那段换成「详细」。参数多一个 kind：'free' | 'note' | 'session' | 'course'，和当前聊天框一致。
-       缓存按模型分开存，快速和深入来回切会各存一份，第一次切换时材料要整份重读。
+       型号和主力档一样也读不到对方的缓存：想多深（effort）一变，材料那一段缓存就作废。所以一段对话里从快速换到深入，第一次材料要整份重读，按全价算。
        谁解析输出：和对应的那一种聊天一样。 */
     {
       id: 'chat_deep', where: 'study.js:3069 的「详细思考模式」',
-      tier: 'deep', effort: 'medium', maxTokens: 16000,
+      tier: 'deep', effort: 'high', maxTokens: 32000,
       system: p => chatSystemText((p && p.kind) || 'note', Object.assign({}, p, { mode: 'deep' })),
       build: p => buildChat((p && p.kind) || 'note', Object.assign({}, p, { mode: 'deep' })),
     },
@@ -1005,7 +1040,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5181 取 topics[].t（数字，秒）和 title，按时间排序，少于 2 段算失败。 */
     {
       id: 'topics', where: 'study.js:5174 buildTopics',
-      tier: 'main', effort: 'low', maxTokens: 8000, system: TOPICS,
+      tier: 'plain', effort: 'low', maxTokens: 8000, system: TOPICS,
       build: p => once(TOPICS, wrap('转写', toSeconds(p.lines)), lines([
         courseLine(p.courseName), `给这节课切段。最多 ${Number(p.maxN) || 12} 段，课太长就把每段放长一些，后半节课也要分段，一直切到下课。`,
       ])),
@@ -1093,18 +1128,18 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:4883–4886 取 terms[].en（小写当键）/ zh / explain / example / example_zh。 */
     {
       id: 'pick_words', where: 'study.js:4878 extractTerms',
-      tier: 'main', effort: 'low', maxTokens: 10000, system: PICK,
+      tier: 'plain', effort: 'low', maxTokens: 10000, system: PICK,
       build: p => once(PICK, wrap('课件', str(p.text).slice(0, 40000), `文件名="${attr(p.name)}"`), '挑出这份课件里要背的词。'),
       schema: obj({ terms: arr(obj(Object.assign({ en: S }, WORD_KEYS))) }),
     },
 
     /* 补音标（JSON）
-       改了什么：说明为什么宁可留空（他会照着跟读）；词组怎么标；en 必须原样照抄，程序用它对回原来的词。上限 2000 → 8000，60 个词原来可能写一半被截断。不赶时间、标错了会练错，所以用主力档。
+       改了什么：说明为什么宁可留空（他会照着跟读）；词组怎么标；en 必须原样照抄，程序用它对回原来的词。上限 2000 → 8000，60 个词原来可能写一半被截断。照着标就行，不用怎么想，所以用 plain 那一档。
        参数：words（英文词数组）
        谁解析输出：ai.js:826 按 en 的小写对回去，app.js:5038 写进术语表；对不上或为空的跳过。 */
     {
       id: 'ipa', where: 'ai.js:817 ipaFor；调用 app.js:5038',
-      tier: 'main', effort: 'low', maxTokens: 8000, system: IPA,
+      tier: 'plain', effort: 'low', maxTokens: 8000, system: IPA,
       build: p => once(IPA, wrap('词', (p.words || []).map(w => flat(w)).join('\n')), '给上面每个词标音标。'),
       schema: obj({ items: arr(obj({ en: S, ipa: S })) }),
     },
@@ -1115,7 +1150,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5042 取 hardest[].page（转成数字）/ why、overall、tips；app.js:391 diffModal 和 study.js:3837 按纯文字显示。 */
     {
       id: 'hardest', where: 'study.js:5036 diffFile',
-      tier: 'main', effort: 'low', maxTokens: 5000, system: HARDEST,
+      tier: 'plain', effort: 'low', maxTokens: 5000, system: HARDEST,
       build: p => once(HARDEST, wrap('课件', str(p.text).slice(0, 60000), `文件名="${attr(p.name)}"`), lines([courseLine(p.courseName), '找出这份课件里最该先啃的几页。'])),
       schema: obj({ hardest: arr(obj({ page: INT, why: S })), overall: S, tips: arr(S) }),
     },
@@ -1127,7 +1162,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
        谁解析输出：study.js:5062 取 level（只认 easy / medium / hard，别的当 medium）和 why（截到 60 字）。 */
     {
       id: 'level', where: 'study.js:5056 levelFile',
-      tier: 'main', effort: 'low', maxTokens: 2000, system: LEVEL,
+      tier: 'plain', effort: 'low', maxTokens: 2000, system: LEVEL,
       build: p => once(LEVEL, wrap('课件', str(p.text).slice(0, 12000), `文件名="${attr(p.name)}"`), lines([courseLine(p.courseName), '这份课件是哪一档？'])),
       schema: obj({ level: oneOf(['easy', 'medium', 'hard']), why: S }),
     },
@@ -1142,6 +1177,9 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
     const how = t.deep && params && params.mode === 'deep' ? t.deep : t;
     const body = { model: MODELS[t.tier], max_tokens: how.maxTokens, stream: true, output_config: { effort: how.effort }, system: b.system, messages: b.messages };
     if (t.thinking) body.thinking = t.thinking;
+    // 问 AI 选了「详细」「深入」：把想的过程也写成摘要给学生看（不加的话思考内容是空的）。想多深、收多少钱都不变；
+    // 摘要要等那一段想完才一次送到，所以「快速」不加，正文出得更早
+    else if (id === 'chat_deep' || (/^chat_/.test(id) && params && params.mode === 'deep')) body.thinking = { type: 'adaptive', display: 'summarized' };
     if (t.schema) body.output_config.format = { type: 'json_schema', schema: t.schema };
     return body;
   }

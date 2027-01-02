@@ -192,8 +192,9 @@ let root = el('div', '',
   el('p', '', el('code', '', '[12:30]'), el('a', '', '[12:30] 链接'), el('button', '', '[12:30] 按钮'), el('span', 'tref', '[12:30]'), el('span', 'x tref y', '（录音 12:30）')),
   el('p', '', '没有时间'),
 );
-// 紧包着时间的那对括号（[1:02:03]）换成按钮后收掉：按钮本身就是个小框，两边再各留半个括号不好看，换行时还会拆开
-const before = root.textContent.replace('重点 [1:02:03]', '重点 1:02:03');
+// 紧包着时间的那对括号（[1:02:03]）换成按钮后收掉：按钮本身就是个小框，两边再各留半个括号不好看，换行时还会拆开。
+// 括号里只多了「录音」两个字的（2.11）也整个收掉，不然剩下「（录音 [12:30] ）」
+const before = root.textContent.replace('重点 [1:02:03]', '重点 1:02:03').replace('（录音 12:30、15:20）。', '12:30 15:20。');
 assert.equal(Timeline.linkify(root, {}), 3);
 assert.equal(root.textContent, before, '换成按钮后，除了紧包着时间的那对括号，文字一个字不变');
 let made = trefs(root);
@@ -211,8 +212,23 @@ same(trefs(root).map(b => b.attrs['data-t']), ['750']);
 
 root = el('div', '', el('p', '', '见 [12:30]、【13:00】 和 ( 14:00 )，大概 (15:00 左右)，（录音 0:30）那句，[16:00 开始'));
 assert.equal(Timeline.linkify(root, {}), 6);
-assert.equal(root.textContent, '见 12:30、13:00 和 14:00，大概 (15:00 左右)，（录音 0:30）那句，[16:00 开始', '括号里只有时间才收掉括号；还有别的字、或者括号不成对的不动');
+assert.equal(root.textContent, '见 12:30、13:00 和 14:00，大概 (15:00 左右)，0:30那句，[16:00 开始', '括号里只有时间（或者只多了「录音」）才收掉括号；还有别的字、或者括号不成对的不动');
 same(trefs(root).map(b => b.textContent), ['12:30', '13:00', '14:00', '15:00', '0:30', '16:00']);
+
+// 整个括号换掉：几种写法都认，括号里还有别的字的不动
+for (const [t, want, n] of [
+  ['甲（第 2 段录音 12:30）乙', '甲12:30乙', 1], ['甲（录音第2段 12:30）乙', '甲12:30乙', 1], ['甲（录音：12:30，录音 15:20）乙', '甲12:30 15:20乙', 2], ['甲(录音 1:02:03)乙', '甲1:02:03乙', 1],
+  ['甲（录音 12:30 附近）乙', '甲（录音 12:30 附近）乙', 1], ['甲（见录音 12:30）乙', '甲（见录音 12:30）乙', 1], ['甲（录音 12:30 和课件第 3 页）乙', '甲（录音 12:30 和课件第 3 页）乙', 1], ['甲（录音 12:30', '甲（录音 12:30', 1],
+]) { root = el('div', '', t); assert.equal(Timeline.linkify(root, {}), n, t); assert.equal(root.textContent, want); }
+// 2.11 问 AI 的新回答：时间要正好是某一句的开头才变按钮（ok），对不上的留成普通文字，括号也留着
+{
+  const said = new Set([750, 920]), ok = t => said.has(t);
+  root = el('div', '', '对的（录音 12:30），差一秒（录音 12:31），一对一错（录音 15:20、15:21）');
+  assert.equal(Timeline.linkify(root, { loose: true, ok }), 2);
+  assert.equal(root.textContent, '对的12:30，差一秒（录音 12:31），一对一错（录音 15:20、15:21）');
+  same(trefs(root).map(b => b.attrs['data-t']), ['750', '920']);
+  root = el('div', '', '差一秒（录音 12:31）'); assert.equal(Timeline.linkify(root, { loose: true }), 1, '不传 ok 的（老回答、速览、待办）规则照旧');
+}
 
 root = el('div', '', '[0:05] 直接挂在 root 下的文字');
 assert.equal(Timeline.linkify(root, {}), 1);
@@ -229,5 +245,18 @@ assert.equal(T2.linkify(root, {}), 1);
 root = el('div', '', '（录音 12:30）'); root.ownerDocument = null;
 assert.equal(Timeline.linkify(root, {}), 0, '没有 document 时不报错');
 console.log('OK linkify：换成 .tref 按钮、跳过 code / pre / a / button / .tref、不重复换');
+
+/* rows：收不到声音的时段（micLost）按时间插一行；没有就原样返回 */
+{
+  const segs = [{ t: 0, en: 'a' }, { t: 100, en: 'b' }, { t: 160, en: 'c' }], lost = Object.freeze([{ t: 400, secs: 150 }, { t: 120, secs: 35.4 }, null, { t: 5 }]);
+  assert.equal(Timeline.rows({ segments: segs }), segs); assert.equal(Timeline.rows({ segments: segs, micLost: [] }), segs); same(Timeline.rows(null), []); same(Timeline.rows({ micLost: '坏的' }), []);
+  const out = Timeline.rows({ segments: segs, micLost: lost });
+  same(out.map(g => [g.t, g.zh || g.en]), [[0, 'a'], [100, 'b'], [120, '（这里约 35 秒没收到声音，没有录到）'], [160, 'c'], [400, '（这里约 3 分钟没收到声音，没有录到）']]);
+  assert.ok(out[2].gap && out[2].lost); assert.equal(segs.length, 3, '原来的转写不动');
+  console.log('OK rows：没收到声音的时段按时间占一行');
+}
+// 复制全文、AI 资料包、速览、问 AI 都要走 rows，不然看的人以为那一段没讲东西
+for (const [f, re] of [['app.js', /function sessionTranscript\(s\) \{\s*return Timeline\.rows\(s\)/], ['export.js', /return Timeline\.rows\(s\)\.map/], ['brief.js', /Timeline\.rows\(s\)/], ['study.js', /Timeline\.rows\(s\)/]])
+  assert.match(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), re, f);
 
 console.log('全部通过：check_timeline');

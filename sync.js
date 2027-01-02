@@ -402,16 +402,22 @@ const Sync = (() => {
             checkLocal(o, await DB.get(o.store, r.id));
             return DB.put(o.store, r, { fromSync: true });
           }
+          let sound = false;   // 这段录音的声音在不在这台设备上
+          if (o.store === 'sessions' && (r.hasAudio || o.loc.hasAudio)) try { sound = await DB.count('audio', 'sessionId', r.id) > 0; } catch (e) { sound = true; }
           const saved = await DB.patch(o.store, r.id, cur => {
             checkLocal(o, cur);
             // 2.8.0 起录音记录上多了课后速览（brief）和问这段录音的聊天记录（chat）。还在用旧版（2.7.x）的设备不认识这两栏：
             // 它手上是旧的就改了这段录音（改名、标重点）再传上来时，云端那份压根没有这两栏，整条换掉就把本机花钱整理的速览和聊天无声弄没了。
             // 所以：云端这份「没有这一栏」而本机有，就留本机的。清空聊天存的是空数组（不是没有这一栏），照常同步过来。
             // 保住的内容只在本机，要等本机下次改这段录音才会再传上云。
-            const keep = {};
-            if (o.store === 'sessions') for (const k of ['brief', 'chat']) if (r[k] === undefined && cur[k] !== undefined) keep[k] = cur[k];
+            const keep = {}, holes = cur.audioHoles;
+            // 录音的缺口（audioHoles）、没收到声音的时段（micLost）、这节课的速度（perf）也一样：旧版设备不认识。
+            // 缺口（audioHoles）说的是存在本机的声音：声音在这台设备上，就只信本机的（弄丢了，回放时后面的声音会整段提前；
+            // 补存成功、本机已经划掉的，也不能被别处的旧记录带回来）。声音不在这台设备上，就照云端的来，不留旧的
+            if (o.store === 'sessions') for (const k of ['brief', 'chat', 'micLost', 'perf']) if (cur[k] !== undefined && r[k] === undefined) keep[k] = cur[k];
             for (const k of Object.keys(cur)) delete cur[k];
             Object.assign(cur, r, keep);
+            if (sound) { if (holes === undefined) delete cur.audioHoles; else cur.audioHoles = holes; }
           }, { fromSync: true });
           if (!saved) throw new Error('本机已删除，跳过下载');
         }
@@ -656,16 +662,26 @@ const Sync = (() => {
 
   /* 两台设备之间搬设置（API key 等），通过剪贴板 / 隔空投送 */
   const MOVE_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'r2Account', 'r2KeyId', 'r2Secret', 'r2Bucket', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'translatePace', 'draftMode'];
-  function exportSettings() { const s = Settings.load(); const o = {}; MOVE_KEYS.forEach(k => { if (s[k]) o[k] = s[k]; }); return 'TKB1:' + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); }
+  /* 还没更新的设备不认「claude」这个值（翻译会变成模型池、草稿会没有），所以给它们看的写成 DeepSeek，没填 DeepSeek key 就写免费的那种；
+     真正的选择另放在 picks 里，新版先看它 */
+  function forOld(o, s) {
+    const picks = {};
+    for (const [k, free] of [['translateProvider', 'pool'], ['draftMode', 'free']]) if (o[k] === 'claude') { picks[k] = o[k]; o[k] = String(s.deepseekKey || '').trim() ? 'deepseek' : free; }
+    return picks;
+  }
+  function exportSettings() { const s = Settings.load(); const o = { migrated6: true }; MOVE_KEYS.forEach(k => { if (s[k]) o[k] = s[k]; }); o.picks = forOld(o, s); return 'TKB1:' + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); }
+  /* 旧版设备存的「DeepSeek」（翻译方式、草稿）：那时付费的只有它，放到现在就是「先 Claude，没额度再换 DeepSeek」。
+     新版存的带着 migrated6 记号，是自己选的，照收；本机自己选了 DeepSeek 的也不动 */
+  const fromOld = (k, value, marked) => (!marked && value === 'deepseek' && /^(translateProvider|draftMode)$/.test(k) && Settings.load()[k] !== 'deepseek' ? 'claude' : value);
   function importSettings(code) {
     const t = String(code).trim().replace(/^TKB1:/, '');
     const o = JSON.parse(decodeURIComponent(escape(atob(t))));
-    const patch = {}; MOVE_KEYS.forEach(k => { if (o[k]) patch[k] = o[k]; });
+    const patch = {}; MOVE_KEYS.forEach(k => { if (o[k]) patch[k] = (o.picks && o.picks[k]) || fromOld(k, o[k], o.migrated6); });
     Settings.save(patch); return Object.keys(patch).length;
   }
 
   /* ---------- 听课本云服务：密码登录 + 云端保管 API key ---------- */
-  // Claude 只带 key。用哪家、哪个模型、花费上限每台设备各自定，不然一台换了 Claude，另一台会跟着开始花钱
+  // Claude 只带 key。用哪家、哪个模型、每月上限和哪天重新算，每台设备各自定：花费本来就是每台各记各的
   const VAULT_KEYS = ['geminiKey', 'deepseekKey', 'claudeKey', 'groqKey', 'cerebrasKey', 'mistralKey', 'deepseekModel', 'groqModel', 'groqModel2', 'liveLanguage', 'liveMode', 'translatePace', 'draftMode', 'translateProvider', 'poolFallback', 'maxWaitSec', 'dsPriceIn', 'dsPriceHit', 'dsPriceOut'];
   /* 账号：云服务的主人只用密码；朋友用邀请码注册自己的用户名和密码，数据各存各的 */
   const login = (url, password, name) => enter(url, '/login', { password, name: String(name || '').trim().toLowerCase() });
@@ -727,7 +743,7 @@ const Sync = (() => {
     if (!v || !v.settings) return false;
     const s = Settings.load(), patch = {};
     VAULT_KEYS.forEach(k => {
-      const value = v.settings[k];
+      const value = (v.picks && v.picks[k]) || fromOld(k, v.settings[k], v.migrated6);
       if (value !== undefined && value !== '' && value !== s[k]) patch[k] = value;
     });
     vaultMute = true;
@@ -738,7 +754,7 @@ const Sync = (() => {
   async function uploadSettings() {
     const s = Settings.load(), data = {};
     for (const k of VAULT_KEYS) if (s[k] !== undefined) data[k] = s[k];
-    await putJSON('tingkeben/vault.json', { at: Date.now(), settings: data });
+    await putJSON('tingkeben/vault.json', { at: Date.now(), migrated6: true, picks: forOld(data, s), settings: data });
   }
   // 第一次由用户选定覆盖方向，下载不到配置时不能擅自改成上传。
   async function enableVault(direction) {

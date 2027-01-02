@@ -9,6 +9,7 @@
 加新功能的检查：写一个 check_xxx(browser, base)，登记到最下面的 CHECKS 里。不要动别人的段落。
 """
 import json
+import re
 import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -559,8 +560,9 @@ def check_recall(browser, base):
     start(p, base, RECALL_SEED)
     asks = lambda: [b for b in Fake.of('deepseek') if '【引用老师原话】' in b['messages'][0]['content']]
     chat = lambda: run("DB.get('courses','c').then(c => c.chat || [])")
-    done = "n => document.querySelectorAll('#chat-log > .msg').length === n && !document.querySelector('.msg.busy')"
+    done = "n => document.querySelectorAll('#chat-log .msg').length === n && !document.querySelector('.msg.busy')"
     SNIP = '## 按这次的问题在逐句转写里搜到的老师原话'
+    steps = lambda i: p.locator('#chat-log .msg.assistant').nth(i).locator('.think-steps').text_content()   # 第 i 条回答「分析过程」里写的步骤
 
     def ask(q, n):
         p.fill('#chat-text', q)
@@ -571,7 +573,8 @@ def check_recall(browser, base):
     # ---------- 1) 中文问题对上英文原话；材料里标清楚是哪段录音；每次都变的排在最后 ----------
     run("location.hash='ask-c'")
     wait('#chat-log .chat-empty')
-    assert '原话' in text('#ak-chat .chat-scope') and '原话' in text('#chat-log .chat-empty') and '出处可以点' in text('#chat-log .chat-empty')
+    p.wait_for_function("/1 份笔记、截止日期、1 段录音的速览/.test(document.querySelector('#ak-chat .chat-scope').textContent)")
+    assert '按你的问题去逐句转写里找老师的原话' in text('#chat-log .chat-empty'), text('#chat-log .chat-empty')
     Fake.recall_answer = '老师说商誉每年都要做减值测试，不摊销（录音2 0:24）。这两处是编的：（录音9 1:00）（录音2 99:00）。\n\n<追问>减值损失怎么算？</追问>'
     msgs = ask('老师讲过商誉减值怎么算吗', 2)
     sys1 = msgs[0]['content']
@@ -583,13 +586,15 @@ def check_recall(browser, base):
     assert '[0:36] The impairment loss is the carrying amount' in snip and 'another course' not in sys1 and '### 录音3' not in snip and '### 录音1（' not in snip, '只带相关的那几句，别的课的不带'
     for line in ('- 录音1：', '- 录音2：', '- 录音3：'):
         assert line in sys1, line
-    hint = text('#chat-log .msg.assistant .hint')
+    hint = chat()[1]['note']
     assert '1 段课堂录音的速览' in hint and '+ 1 段录音里搜到的 ' in hint and '句原话' in hint and '没搜到' not in hint, hint
+    assert '1 段录音的速览，另有 2 段还没整理' in steps(0) and re.search(r'搜到 1 段录音里的 \d+ 句', steps(0)) and '没搜到' not in steps(0), steps(0)
+    assert re.search(r'读了 1 段录音的速览、\d+ 句原话', text('#chat-log .msg.assistant .think-h')), text('#chat-log .msg.assistant .think-h')
     chips = p.locator('#chat-log .msg.assistant .cref')
-    assert chips.count() == 1 and chips.nth(0).inner_text().strip() == 'Week 3 Lecture · 0:24', chips.all_inner_texts()
+    assert chips.count() == 1 and chips.nth(0).inner_text().strip() == '9/28 · 0:24', chips.all_inner_texts()
     assert chips.nth(0).get_attribute('data-sid') == 'w3' and chips.nth(0).get_attribute('data-t') == '24'
     body = text('#chat-log .msg.assistant .msg-body')
-    assert '（录音9 1:00）' in body and '（录音2 99:00）' in body and '录音2 0:24' not in body, '不存在的录音、越界的时间保持普通文字：' + body
+    assert '（录音9 1:00）' in body and '（9/28 · 99:00）' in body and '录音2' not in body, '不存在的录音、越界的时间是普通文字；认得出是哪段录音的，编号换成日期：' + body
     saved = chat()
     assert saved[1]['cites'] == {'2': 'w3'} and saved[1]['next'] == ['减值损失怎么算？'] and '录音2 0:24' in saved[1]['content'], saved[1]
     print('OK 中文问题搜到英文原话，材料里标了录音编号和时间；回答里校验过的出处变成「录音名 · 时间」，编的两处还是普通文字')
@@ -602,8 +607,8 @@ def check_recall(browser, base):
     snip2 = sys2[sys2.index(SNIP):sys2.index('</材料>')]
     assert '### 录音3（' in snip2 and '[0:12] Just so you know, chapter three will not be in the final exam.' in snip2 and 'goodwill' not in snip2, snip2
     assert msgs[1]['role'] == 'user' and '（录音2 0:24）' in msgs[2]['content'] and '追问' not in msgs[2]['content'], '上一轮的问答照常带着'
-    assert '1 段录音里搜到的 ' in p.locator('#chat-log .msg.assistant .hint').nth(1).inner_text()
-    assert p.locator('#chat-log .cref').all_inner_texts() == ['Week 3 Lecture · 0:24', 'Week 5 Lecture · 0:12']
+    assert '1 段录音里搜到的 ' in chat()[3]['note'] and re.search(r'搜到 1 段录音里的 \d+ 句', steps(1))
+    assert p.locator('#chat-log .cref').all_inner_texts() == ['9/28 · 0:24', '10/12 · 0:12']
     print('OK 再问一个：不变的材料前缀一字不差，按新问题重新搜')
 
     # ---------- 3) 三种宽度、深浅色：不溢出、看得清、手指点得到 ----------
@@ -614,9 +619,12 @@ def check_recall(browser, base):
             p.wait_for_timeout(120)
             no_overflow(p, '#ak-chat .msg, #ak-chat .cref, #ak-chat .chat-scope')
         seen = run("""(() => {
-          const rgb = c => { const cv = document.createElement('canvas'); cv.width = cv.height = 1; const x = cv.getContext('2d'); x.fillStyle = c; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+          // 出处的底色是半透明的：从最外层一路叠上来，量的是屏幕上真看到的颜色
+          const cv = document.createElement('canvas'); cv.width = cv.height = 1; const x = cv.getContext('2d', { willReadFrequently: true });
+          const rgb = list => { x.fillStyle = '#fff'; x.fillRect(0, 0, 1, 1); list.forEach(c => { x.fillStyle = c; x.fillRect(0, 0, 1, 1); }); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+          const under = el => { const l = []; for (let n = el; n; n = n.parentElement) l.unshift(getComputedStyle(n).backgroundColor); return l; };
           const lum = c => { const f = v => { v /= 255; return v <= .03928 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4); }; const m = rgb(c); return .2126 * f(m[0]) + .7152 * f(m[1]) + .0722 * f(m[2]); };
-          const cs = getComputedStyle(document.querySelector('#chat-log .cref')), fg = lum(cs.color), bg = lum(cs.backgroundColor);
+          const el = document.querySelector('#chat-log .cref'), all = under(el), fg = lum(all.concat(getComputedStyle(el).color)), bg = lum(all);
           return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
         })()""")
         assert seen >= 3, f'{scheme} 下出处按钮的字和底色对比不够：{seen}'
@@ -628,6 +636,9 @@ def check_recall(browser, base):
 
     # ---------- 4) 点出处：跳到那段录音的那一句 ----------
     p.locator('#chat-log .cref').nth(1).click()
+    wait('#chat-log .quote-pop')
+    assert 'chapter three will not be in the final exam' in text('#chat-log .quote-pop') and '10/12 · Week 5 Lecture' in text('#chat-log .quote-pop') and run("location.hash") == '#ask-c', '先看原话和出自哪节课，不马上跳走'
+    click('#chat-log .quote-pop [data-hear]')
     p.wait_for_function("location.hash === '#session-w5'")
     wait('#s-caps .cap[data-i="1"].flash-hit')
     assert 'chapter three' in text('#s-caps .cap[data-i="1"]')
@@ -636,13 +647,13 @@ def check_recall(browser, base):
     p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 2")
     p.reload(wait_until='networkidle')
     p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 2")
-    assert p.locator('#chat-log .cref').all_inner_texts() == ['Week 3 Lecture · 0:24', 'Week 5 Lecture · 0:12']
+    assert p.locator('#chat-log .cref').all_inner_texts() == ['9/28 · 0:24', '10/12 · 0:12']
     print('OK 点出处跳到那段录音的那一句；刷新以后旧回答里的出处还在')
 
     # ---------- 5) 一句都没搜到：如实说 ----------
     Fake.recall_answer = '录音原话里没搜到，下面只根据速览回答。'
     msgs = ask('量子力学的薛定谔方程是什么', 6)
-    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in p.locator('#chat-log .msg.assistant .hint').nth(2).inner_text(), '前面问过别的：退回上一个问题搜，写明白'
+    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in chat()[5]['note'] and '没搜到' in steps(2) and '上一个问题' in steps(2) and '句原话（按前面的问题搜的）' in p.locator('#chat-log .think-h').nth(2).inner_text(), '前面问过别的：退回上一个问题搜，写明白：' + steps(2)
     assert '下面是按学生上一个问题搜到的' in msgs[0]['content'] and 'cites' not in chat()[5]
     # 另一门课，头一个问题（没有上一个问题可退）：就是一句都没搜到
     p.select_option('#ak-c', 'c2')
@@ -650,8 +661,10 @@ def check_recall(browser, base):
     msgs = ask('量子力学的薛定谔方程是什么', 2)
     sys3 = msgs[0]['content']
     assert '在这门课 1 段录音的逐句转写里没有搜到相关的句子' in sys3 and '不要编' in sys3 and '### 录音' not in sys3[sys3.index(SNIP):sys3.index('</材料>')], sys3[sys3.index(SNIP):]
-    hint = text('#chat-log .msg.assistant .hint')
+    hint = run("DB.get('courses','c2')")['chat'][1]['note']
     assert '1 段课堂录音的速览；原话里没搜到相关的句子，下面只根据速览回答' in hint and '搜到的' not in hint, hint
+    assert '没搜到' in steps(0) and '段录音里的' not in steps(0), steps(0)
+    assert '读了 1 段录音的速览，原话里没搜到' in text('#chat-log .msg.assistant .think-h'), '没搜到要在收起来的那一行就看得出来：' + text('#chat-log .msg.assistant .think-h')
     assert 'cites' not in run("DB.get('courses','c2')")['chat'][1] and p.locator('#chat-log .cref').count() == 0
     p.select_option('#ak-c', 'c')
     p.wait_for_function("location.hash === '#ask-c' && document.querySelectorAll('#chat-log .cref').length === 2")
@@ -668,16 +681,16 @@ def check_recall(browser, base):
     assert len(asks()) == n + 1 and len(chat()) == 8, '重新回答不多插消息'
     redo = asks()[-1]['messages']
     assert '[0:36] The impairment loss is the carrying amount' in redo[0]['content'][redo[0]['content'].index(SNIP):] and redo[-1]['content'] == 'impairment loss 怎么算'
-    assert [x.strip() for x in p.locator('#chat-log .msg.assistant').nth(3).locator('.cref').all_inner_texts()] == ['Week 3 Lecture · 0:36', '0:24'], '同一段录音接着写的第二个时间只显示时间'
+    assert [x.strip() for x in p.locator('#chat-log .msg.assistant').nth(3).locator('.cref').all_inner_texts()] == ['9/28 · 0:36', '0:24'], '同一段录音接着写的第二个时间只显示时间'
     p.locator('#chat-log .msg.assistant').nth(3).locator('[data-act="copy"]').click()
     p.wait_for_function("window.__clip.length === 1")
     assert run("window.__clip[0]") == '重新回答：账面价值减可收回金额（「Week 3 Lecture」 0:36、0:24）。', run("window.__clip[0]")
     Fake.recall_answer = '按公允价值减处置费用和使用价值里高的那个。'
-    p.locator('#chat-log .msg-next .chip', has_text='可收回金额怎么定？').click()
+    p.locator('#chat-log .msg-next [data-next]', has_text='可收回金额怎么定？').click()
     p.wait_for_function(done, arg=10)
     nxt = asks()[-1]['messages']
     assert nxt[-1]['content'] == '可收回金额怎么定？' and len(asks()) == n + 2
-    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in p.locator('#chat-log .msg.assistant .hint').nth(4).inner_text(), '追问里没有能搜的词（可收回金额不在术语表里）：退回上一个问题搜，并如实写'
+    assert '；这次的问题在原话里没搜到，按上一个问题在 1 段录音里搜到的' in chat()[9]['note'] and '上一个问题' in steps(4), '追问里没有能搜的词（可收回金额不在术语表里）：退回上一个问题搜，并如实写'
     assert '下面是按学生上一个问题搜到的' in nxt[0]['content'] and '[0:36] The impairment loss' in nxt[0]['content']
     print('OK 重新回答、追问都按各自的问题重新搜；复制出去的文字里编号换成了录音名')
 
@@ -690,7 +703,7 @@ def check_recall(browser, base):
     }""")
     p.reload(wait_until='networkidle')
     p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 3")
-    assert [(b.get_attribute('data-sid'), b.inner_text().strip()) for b in p.locator('#chat-log .cref').all()] == [('w3', 'Week 3 Lecture · 0:24'), ('w3', 'Week 3 Lecture · 0:36'), ('w3', '0:24')], '编号变了，旧回答还是指向原来那段录音'
+    assert [(b.get_attribute('data-sid'), b.inner_text().strip()) for b in p.locator('#chat-log .cref').all()] == [('w3', '9/28 · 0:24'), ('w3', '9/28 · 0:36'), ('w3', '0:24')], '编号变了，旧回答还是指向原来那段录音'
     assert '（录音3 0:12）' in p.locator('#chat-log .msg.assistant .msg-body').nth(1).inner_text(), '那段录音删掉了：出处变回普通文字'
     Fake.recall_answer = '第 0 周就预告过（录音1 0:00），第 3 周细讲（录音3 0:24）。'
     msgs = ask('goodwill 是哪周讲的', 12)
@@ -699,7 +712,15 @@ def check_recall(browser, base):
     assert '（已删除的录音 0:12）' in hist and '录音3 0:12' not in hist, '删掉的那段录音：上文里不留旧编号（不然会撞上现在的录音3）：' + hist
     last = p.locator('#chat-log .msg.assistant').nth(5)
     assert [b.get_attribute('data-sid') for b in last.locator('.cref').all()] == ['w0', 'w3']
-    assert '<img' in last.locator('.cref').nth(0).inner_text() and p.locator('#chat-log img').count() == 0 and run("window.__xss") is None, '录音标题里的 HTML 只当文字显示'
+    last.locator('.cref').nth(0).click()
+    wait('#chat-log .quote-pop')
+    assert '<img' in text('#chat-log .quote-pop .from') and '<img' in last.locator('.cref').nth(0).get_attribute('title')
+    p.keyboard.press('Escape')
+    p.wait_for_function("!document.querySelector('#chat-log .quote-pop')")
+    last.locator('[data-act="src"]').click()
+    wait('#chat-log .src-list .src')
+    assert '<img' in text('#chat-log .src-list') and p.locator('#chat-log img').count() == 0 and run("window.__xss") is None, '录音标题里的 HTML 只当文字显示'
+    last.locator('[data-act="src"]').click()
     assert chat()[11]['cites'] == {'1': 'w0', '3': 'w3'}
     # 点一个已经被删掉的录音（另一台设备刚删的）：说明白，不跳走
     run("DB.del('sessions', 'w0')")
@@ -713,7 +734,7 @@ def check_recall(browser, base):
     p.fill('#chat-text', 'goodwill impairment')
     click('#chat-send')
     p.wait_for_function(done, arg=14)
-    assert '出错了' in p.locator('#chat-log .msg.assistant').nth(6).inner_text() and p.locator('#chat-log .msg-acts [data-act="redo"]').count() == 1
+    assert '这次没答出来' in p.locator('#chat-log .msg.assistant').nth(6).inner_text() and chat()[13]['content'].startswith('（出错了：') and p.locator('#chat-log [data-act="redo"]').count() == 1
     Fake.recall_fail = False
     Fake.recall_answer = ''
     run("location.hash='session-w3'")
@@ -722,7 +743,7 @@ def check_recall(browser, base):
     click('#s-ask')
     wait('#drawer.open #chat-log')
     p.locator('#drawer #chat-quick button', has_text='这节课讲了什么？').click()
-    p.wait_for_function("document.querySelectorAll('#drawer #chat-log > .msg').length === 2 && !document.querySelector('#drawer .msg.busy')")
+    p.wait_for_function("document.querySelectorAll('#drawer #chat-log .msg').length === 2 && !document.querySelector('#drawer .msg.busy')")
     one = Fake.of('deepseek')[k]['messages'][0]['content']
     assert '【引用录音位置】' in one and '【引用老师原话】' not in one and SNIP not in one and '## 课堂录音转写' in one, '问这段录音照旧：读全部转写，不走翻原话'
     assert 'cites' not in run("DB.get('sessions','w3')")['chat'][1]
@@ -746,7 +767,7 @@ def check_recall_cites(browser, base):
     }""")
     asks = lambda: [b for b in Fake.of('deepseek') if '【引用老师原话】' in b['messages'][0]['content']]
     chat = lambda: run("DB.get('courses','c').then(c => c.chat || [])")
-    done = "n => document.querySelectorAll('#chat-log > .msg').length === n && !document.querySelector('.msg.busy')"
+    done = "n => document.querySelectorAll('#chat-log .msg').length === n && !document.querySelector('.msg.busy')"
     SNIP = '## 按这次的问题在逐句转写里搜到的老师原话'
 
     def ask(q, n):
@@ -754,8 +775,9 @@ def check_recall_cites(browser, base):
         p.click('#chat-send')
         p.wait_for_function(done, arg=n)
         last = p.locator('#chat-log .msg.assistant').last
+        # note 是存下来的那一行（老设备看的），显示的是「分析过程」里的步骤：两边都交出去核对
         return {'chips': [x.strip() for x in last.locator('.cref').all_inner_texts()], 'body': last.locator('.msg-body').inner_text().strip(),
-                'hint': last.locator('.hint').first.inner_text().strip(), 'saved': chat()[-1], 'sys': asks()[-1]['messages'][0]['content'], 'msgs': asks()[-1]['messages']}
+                'hint': chat()[-1]['note'], 'steps': last.locator('.think-steps').text_content(), 'saved': chat()[-1], 'sys': asks()[-1]['messages'][0]['content'], 'msgs': asks()[-1]['messages']}
 
     run("location.hash='ask-c'")
     p.wait_for_selector('#chat-log .chat-empty')
@@ -765,21 +787,21 @@ def check_recall_cites(browser, base):
     a = ask('老师讲过商誉减值怎么算吗', 2)
     assert '冲突副本' not in a['sys'] and '- 录音4：' not in a['sys'] and '- 录音3：' in a['sys'], '冲突副本不参加录音编号'
     assert a['sys'][a['sys'].index(SNIP):].count('Every year we test goodwill for impairment') == 1, '同一句原话只该搜到一遍'
-    assert a['chips'] == ['Week 3 Lecture · 0:24'], a['chips']
-    assert '（录音2 3:00）' in a['body'] and '（录音1 0:36）' in a['body'], '材料里没给过的时间（录音在、也没越界）不能变成按钮：' + a['body']
+    assert a['chips'] == ['9/28 · 0:24'], a['chips']
+    assert '（9/28 · 3:00）' in a['body'] and '（9/14 · 0:36）' in a['body'], '材料里没给过的时间（录音在、也没越界）不能变成按钮：' + a['body']
     assert a['saved']['cites'] == {'1': 'w1', '2': 'w3'} and a['saved'].get('citeT') == {'2': [24]}, a['saved']
     # 刷新以后（显示时重新校验）还是一样
     p.reload(wait_until='networkidle')
     p.wait_for_function("document.querySelectorAll('#chat-log .cref').length === 1")
-    assert '（录音2 3:00）' in p.locator('#chat-log .msg.assistant .msg-body').inner_text(), '刷新以后编的时间也不能变成按钮'
+    assert '（9/28 · 3:00）' in p.locator('#chat-log .msg.assistant .msg-body').inner_text(), '刷新以后编的时间也不能变成按钮'
     print('OK 出处接线：编的时间（录音在、没越界）不变按钮，刷新以后也不变；核对过的时间跟着回答存；冲突副本不参加编号')
 
     # ---------- 2) 追问：AI 复述上一条里核对过的出处，照样能点；差了几秒的、上一条里就是编的，不能点 ----------
     Fake.recall_answer = '在第 5 周说的（录音3 0:12）。前面说的商誉那句在（录音2 0:24），不是（录音2 0:30），也不是（录音2 3:00）。'
     b = ask('哪节课说了期末不考第 3 章', 4)
     assert 'goodwill' not in b['sys'][b['sys'].index(SNIP):], '这次的材料里没有商誉那一句（出处只能来自上文）'
-    assert b['chips'] == ['Week 5 Lecture · 0:12', 'Week 3 Lecture · 0:24'], '复述上文里核对过的出处应当能点：' + str(b['chips'])
-    assert '（录音2 0:30）' in b['body'] and '（录音2 3:00）' in b['body'], '上文里没核对过的时间不能点：' + b['body']
+    assert b['chips'] == ['10/12 · 0:12', '9/28 · 0:24'], '复述上文里核对过的出处应当能点：' + str(b['chips'])
+    assert '（9/28 · 0:30）' in b['body'] and '（9/28 · 3:00）' in b['body'], '上文里没核对过的时间不能点：' + b['body']
     assert b['saved'].get('citeT') == {'2': [24], '3': [12]}, b['saved']
     print('OK 追问时复述上一条回答里核对过的出处：能点；上文里带过来的只认一模一样的时间')
 
@@ -787,8 +809,8 @@ def check_recall_cites(browser, base):
     n0 = len(asks())
     Fake.recall_too_long = 1
     c = ask('期末不考第 3 章是哪节课说的', 6)
-    assert len(asks()) == n0 + 2 and Fake.recall_too_long == 0 and '已自动缩减' in c['hint'], '应当先回一次「材料太长」、缩减后再问一次（一共两次请求）：' + c['hint']
-    assert c['chips'] == ['Week 5 Lecture · 0:12', 'Week 3 Lecture · 0:24'], '缩减重问以后，上文里核对过的出处也要能点：' + str(c['chips'])
+    assert len(asks()) == n0 + 2 and Fake.recall_too_long == 0 and '已自动缩减' in c['hint'] and '已自动缩到三分之一' in c['steps'], '应当先回一次「材料太长」、缩减后再问一次（一共两次请求）：' + c['hint']
+    assert c['chips'] == ['10/12 · 0:12', '9/28 · 0:24'], '缩减重问以后，上文里核对过的出处也要能点：' + str(c['chips'])
     assert c['saved'].get('citeT') == {'2': [24], '3': [12]}, c['saved']
     print('OK 材料太长、自动缩减后重问：上文里核对过的出处照样能点')
 
@@ -796,7 +818,7 @@ def check_recall_cites(browser, base):
     Fake.recall_answer = '录音原话里没搜到。'
     ask('量子力学的薛定谔方程是什么', 8)
     d = ask('那海森堡呢', 10)
-    assert '按前面问过的问题在 1 段录音里搜到的' in d['hint'] and 'chapter three will not be in the final exam' in d['sys'][d['sys'].index(SNIP):], '应当退回到更早的问题去搜：' + d['hint']
+    assert '按前面问过的问题在 1 段录音里搜到的' in d['hint'] and '前面问过的问题' in d['steps'] and 'chapter three will not be in the final exam' in d['sys'][d['sys'].index(SNIP):], '应当退回到更早的问题去搜：' + d['hint']
     print('OK 连着两个搜不到的问题：退回到更早问过的问题去搜，并如实写')
 
     # ---------- 5) 新录 / 删除录音以后：编号跟着变，上文里核对过的出处按新编号照样能点，删掉的那段不能点 ----------
@@ -807,13 +829,13 @@ def check_recall_cites(browser, base):
       await DB.del('sessions', 'w5');
     }""")
     p.reload(wait_until='networkidle')
-    p.wait_for_function("document.querySelectorAll('#chat-log > .msg').length === 10")
+    p.wait_for_function("document.querySelectorAll('#chat-log .msg').length === 10")
     Fake.recall_answer = '商誉那句现在在（录音3 0:24），期末那句的录音删了（录音4 0:12），（录音2 0:24）不是。'
     e = ask('商誉那句在哪', 12)
     hist = ' '.join(m['content'] for m in e['msgs'][1:-1])
     assert '（录音3 0:24）' in hist and '（已删除的录音 0:12）' in hist, '上文里的编号要换成现在的：' + hist
-    assert e['chips'] == ['Week 3 Lecture · 0:24'], '编号变了以后按新编号能点；别的编号、删掉的录音不能点：' + str(e['chips'])
-    assert '（录音4 0:12）' in e['body'] and '（录音2 0:24）' in e['body'], e['body']
+    assert e['chips'] == ['9/28 · 0:24'], '编号变了以后按新编号能点；别的编号、删掉的录音不能点：' + str(e['chips'])
+    assert '（录音4 0:12）' in e['body'] and '（9/14 · 0:24）' in e['body'], e['body']
     assert e['saved']['cites'].get('3') == 'w3' and e['saved'].get('citeT') == {'3': [24]}, e['saved']
     print('OK 新录 / 删除录音以后：上文里核对过的出处按新编号照样能点，对不上的不能点')
 
@@ -836,8 +858,8 @@ def check_recall_cites(browser, base):
     p.set_viewport_size({'width': 1280, 'height': 900})
     p.wait_for_timeout(150)
     r = run(SEND)
-    assert r['hit'] == 'send' and abs(r['card'] - (900 - 190)) <= 2, f'宽屏上卡片高度照旧（屏高减 190）：{r}'
-    print('OK 小屏手机（390x568 / 390x667 / 360x640）：滚到最底「发送」点得到，消息多了照旧在消息区里滚；宽屏卡片高度没变')
+    assert r['hit'] == 'send' and abs(r['card'] - (900 - 100)) <= 2 and r['send'][1] <= 900, f'宽屏上聊天区占到屏高减 100，输入框整个在屏幕里：{r}'
+    print('OK 小屏手机（390x568 / 390x667 / 360x640）：滚到最底「发送」点得到，消息多了照旧在消息区里滚；宽屏整块放得下')
 
     # ---------- 6) 这门课一段带转写的录音都没有：不加「引用老师原话」那段规则 ----------
     run("""async () => {
@@ -1062,7 +1084,7 @@ def check_todos(browser, base):
     sizes('#agenda-due', '#agenda-due .td-due-row button, #dl-ics')
     # 听原话：跳到那段录音的那一句
     p.locator('#agenda-due .td-due-row').nth(0).locator('[data-td-act="hear"]').click()
-    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '8', '跳到老师说这件事的那一句'
     run("location.hash='home'")
     p.wait_for_function("document.querySelectorAll('#agenda-due .td-due-row').length === 3")
@@ -1272,7 +1294,7 @@ def check_todos(browser, base):
     one = Path(dl.value.path()).read_bytes().decode('utf-8').replace('\r\n ', '')
     assert one.count('BEGIN:VEVENT') == 2 and 'Essay draft' not in one, '课程页只存这门课老师交代的事'
     p.locator('.td-board > .td-group').nth(0).locator('[data-td-act="hear"]').nth(0).click()
-    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit')")
+    p.wait_for_function("location.hash === '#session-w3' && !!document.querySelector('#s-caps .cap.flash-hit') && !document.querySelector('#s-pane-text').hidden")
     assert run("document.querySelector('#s-caps .cap.flash-hit').dataset.i") == '10'
     # 一条都没有的课：说明白这里以后会有什么
     run("location.hash='course-c2~todos'")
@@ -1529,6 +1551,7 @@ def check_catchup(browser, base):
         rid = run("rec.record.id")
         click('#l-stop')
         p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        click('#s-tab-marks')   # 「没听懂」清单在「标记」里
         assert run("State.live") is None
         quick = p.locator('.confused-box .cf-quick')
         assert quick.count() == 6, quick.count()
@@ -1630,6 +1653,7 @@ def check_catchup(browser, base):
         rid = run("rec.record.id")
         click('#l-stop')
         p.wait_for_function("id => location.hash === '#session-' + id && !!document.querySelector('.confused-box')", arg=rid)
+        click('#s-tab-marks')   # 「没听懂」清单在「标记」里
         assert p.locator('.confused-box .cf-quick').count() == 0, '回答还没到'
         wait('.confused-box [data-cf="0"] .cf-quick')
         assert p.inner_text('.confused-box [data-cf="0"] .cf-quick').strip() == '课上看到的中文要点\n' + CU_ANSWER

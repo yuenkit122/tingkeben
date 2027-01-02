@@ -58,6 +58,8 @@ def check(browser, device, width, height, snapshot=None):
       location.hash='live-c';
     }""")
     wait('#l-interpret')
+    assert p.is_hidden('#l-terms') and p.is_visible('#l-start')   # 关键词、听写方式这些平时折在「更多设置」里
+    click('#l-more > summary')
     p.fill('#l-terms','cash flow, credit sale, IFRS')
     click('#l-interpret')
     assert p.input_value('#l-pace') == 'fast'
@@ -77,11 +79,16 @@ def check(browser, device, width, height, snapshot=None):
       Settings.save({deepseekKey:'simulated'});
       $('#l-start').click();
       if (State.startingCapture || State.live) throw Error('只用 DeepSeek 与本机限制冲突');
+      Settings.save({translateProvider:'claude'});
+      $('#l-start').click();
+      if (State.startingCapture || State.live) throw Error('只用 Claude Haiku，但没填 Claude key、DeepSeek 又被限制，仍开录');
       Settings.save({translateProvider:'pool'});
       window.starts=0;
       AudioCapture.prototype.start=async function(){starts++;this.stop=()=>{}};
       $('#l-start').onclick();$('#l-start').onclick();
     }''')
+    wait('#l-stop')
+    click('#l-aa > summary')   # 字号、双语、播报都在「Aa」里
     wait('#l-voice')
     assert run('starts===1')
     assert p.input_value('#l-view') == 'both'
@@ -113,10 +120,13 @@ def check(browser, device, width, height, snapshot=None):
     p.wait_for_function("document.querySelectorAll('#captions .zh').length===6")
     p.wait_for_timeout(280)
     assert run("!$('#tabbar').offsetHeight || $('#interim').getBoundingClientRect().bottom <= $('#tabbar').getBoundingClientRect().top + 1")
+    if p.is_hidden('#l-view'): click('#l-aa > summary')   # 刚才点了确认播报的小窗，「Aa」自己收起了
     p.select_option('#l-view','zh')
     assert p.locator('#captions .en').first.is_hidden()
     p.select_option('#l-view','both')
     assert p.locator('#captions .en').first.is_visible()
+    click('#l-aa > summary')
+    assert p.is_hidden('#l-view')
     run('document.querySelector("#l-clock")._syncClock()')
     shot('interpret')
     click('#l-focus')
@@ -212,11 +222,38 @@ def check(browser, device, width, height, snapshot=None):
     run("State.live.transcriber.onStatus('live')")
     assert p.is_hidden('#l-err')
     run("$('#toast').hidden=true")
-    click('#dk-stop')
-    p.wait_for_function("State.live===null")
+    # 停止时存储满了：说清楚还差多少秒，能再试；窗口关掉声音也还在，存上以后缺口划掉。工作台和录音页两个停止按钮都要有
+    def full_disk(stop):
+        run('''()=>{const real=DB.put;window.diskFull=true;
+          DB.put=(t,o,...r)=>t==='audio'&&diskFull?Promise.reject(Object.assign(Error('满了'),{name:'QuotaExceededError'})):real.call(DB,t,o,...r);
+          window.diskBack=()=>{DB.put=real};
+          const s=State.live;window.sid=s.record.id;s.newSamples+=16000*40;s.audioChunks.push(new Int16Array(16000*40).fill(500));}''')
+        click(stop)
+        p.wait_for_function("State.live===null", timeout=15000)
+        wait('#ua-try')
+        assert p.inner_text('#ua-n').startswith('40 秒') and '先别关这一页' in p.inner_text('#modal-box')
+        click('#ua-try')
+        p.wait_for_function("document.querySelector('#ua-msg').textContent.includes('还是存不进去')")
+        assert p.is_enabled('#ua-try') and run("dispatchEvent(new Event('beforeunload',{cancelable:true}))") is False
+        assert run("DB.get('sessions',sid).then(r=>r.audioHoles.length)") == 1
+        shot('unsaved')
+        run('diskFull=false')
+        click('#ua-try')
+        wait('#modal', state='hidden')
+        assert '都存好了' in p.inner_text('#toast') and run("dispatchEvent(new Event('beforeunload',{cancelable:true}))") is True
+        assert run("DB.get('sessions',sid).then(r=>!r.audioHoles)")
+        assert run("DB.all('audio').then(a=>a.filter(x=>x.sessionId===sid).reduce((n,x)=>n+(x.blob?.size||0),0))") == 16000 * 40 * 2
+        run("diskBack();document.querySelector('#toast').hidden=true")
+
+    full_disk('#dk-stop')
+    run("location.hash='live-c'")
+    wait('#l-start')
+    click('#l-start')
+    wait('#l-stop')
+    full_disk('#l-stop')
     assert not errors, errors
     ctx.close()
-    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻、断线横幅自动收起、麦克风失效后状态不回绿、工作台静音提醒')
+    print('OK', device, '同传节奏、双语切换、仅定稿模拟播报、流式缺句清理、停录及补翻、断线横幅自动收起、麦克风失效后状态不回绿、工作台静音提醒、停止时没存进去的录音能再存')
 
 
 if __name__ == '__main__':
