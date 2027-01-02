@@ -2538,7 +2538,7 @@ function bindInterpretation(root, prefix, redraw) {
     el('policy').textContent = classTranslationHint(Settings.load());
     el('pace-note').textContent = {
       fast:'成句即发送，请求较多。',
-      balanced: Settings.load().translateProvider === 'claude' && AI.classClaude() === 'ok' ? '一句一翻；换成 DeepSeek 顶着时两句一起翻。' : ['claude', 'deepseek'].includes(Settings.load().translateProvider) ? '每两句一起翻，最多等约 4.5 秒。' : '至少两个免费服务能用、今天还剩 1000 次以上时一句一翻，免费次数会用得快一些；不够时自动改成两句一起翻。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
+      balanced: Settings.load().translateProvider !== 'deepseek' && AI.classClaude() === 'ok' ? (Settings.load().translateProvider === 'claude' ? '一句一翻' : '一句一翻，免费的忙不过来就换 Claude Haiku 接着翻') + '；Claude 没额度时再看情况两句一起翻。' : ['claude', 'deepseek'].includes(Settings.load().translateProvider) ? '每两句一起翻，最多等约 4.5 秒。' : '至少两个免费服务能用、今天还剩 1000 次以上时一句一翻，免费次数会用得快一些；不够时自动改成两句一起翻。', saver:'最多等约 8 秒凑一批，关闭临时翻译。'
     }[pace.value];
   };
   explain();
@@ -4688,7 +4688,7 @@ async function renderSession(id) {
 }
 
 /* ---------- 设置 ---------- */
-/* Claude 的一档模型（主力 / 快的 / 深入回答）。存空字符串 = 用默认的，以后默认换新模型时跟着换 */
+/* Claude 的一档模型（主力 / 照着做的 / 快的 / 深入回答）。存空字符串 = 用默认的，以后默认换新模型时跟着换 */
 function claudeTier(tier, label, hint) {
   const now = Claude.modelOf(tier), def = ClaudePrompts.MODELS[tier], list = Object.keys(Claude.MODELS);
   if (!list.includes(now)) list.push(now);   // 别处带过来的、表里没有的模型：照样显示出来，别悄悄换掉
@@ -4746,7 +4746,7 @@ function renderSettings(cat = '') {
               <option value="balanced" ${(s.translatePace || 'balanced') === 'balanced' ? 'selected' : ''}>均衡（推荐） · 额度宽裕时一句一翻；快用完时自动改成两句一起翻</option>
               <option value="fast" ${s.translatePace === 'fast' ? 'selected' : ''}>极速：一句一翻，最快但最费额度</option>
               <option value="saver" ${s.translatePace === 'saver' ? 'selected' : ''}>省额度 · 等 3 句或约 8 秒再提交翻译</option>
-            </select><span class="hint">「均衡」要至少两个免费服务能用、今天还剩 1000 次以上才一句一翻，免费次数会用得快一些；翻译方式选了「只用 Claude Haiku」时也是一句一翻，选了「只用 DeepSeek」时一直是两句一起翻。灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
+            </select><span class="hint">「均衡」在 Claude Haiku 能帮忙时（填了 Claude key、还有额度）一句一翻；没有它的话，要至少两个免费服务能用、今天还剩 1000 次以上才一句一翻，不够时两句一起翻。选了「只用 DeepSeek」时一直是两句一起翻。灰色草稿（Chrome 内置翻译）不受影响，照样马上出来</span></div>
           <div class="field"><label for="w-max">老师一直不停时，最多几秒强制翻一次</label><input id="w-max" type="number" min="3" max="20" value="${s.maxWaitSec || 6}"><span class="hint">越小中文越及时，但句子会被切得更碎；建议 5–8</span></div>
         </div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="s-micraw" ${s.micRaw ? 'checked' : ''}>关掉麦克风降噪（老师离得远、字幕漏词时试试，下次录音生效）</label>
@@ -4795,9 +4795,10 @@ function renderSettings(cat = '') {
         ${keyField('k-claude', 'Claude API key', s.claudeKey, '默认只存在这台设备里。点「测试」会真的发一次最小的请求，花不到一分钱人民币。')}
         <p class="hint" style="margin:14px 0 0">下面的价格是每一百万 token 多少美元。整理一份笔记通常只用几千到几万。</p>
         <div class="two" style="margin-top:8px">
-          ${claudeTier('main', '主力', '整理笔记、问 AI、重点和测验、速览')}
+          ${claudeTier('main', '主力', '要想明白、写得好的：整理笔记、讲义、问 AI、速览、重点和测验、复盘。Opus 5.6 要求账号开着 30 天数据保留（一般默认就开着），报错说没开时换成 Opus 5.5，价钱一样')}
+          ${claudeTier('plain', '照着做的', '照着材料搬、不用多想的：课件翻译、识图、判断难度、挑生词、音标')}
           ${claudeTier('fast', '快的', '课上没跟上、查单词，要马上出字。换成 Sonnet 或 Opus 会先想再写，课上可能等不及')}
-          ${claudeTier('deep', '深入回答', '只在问 AI 的「回答方式」里选了「深入」时用。Opus 5.6 要求账号开着 30 天数据保留，没开会报错；Opus 5.5 没有这个要求')}
+          ${claudeTier('deep', '深入回答', '只在问 AI 的「回答方式」里选了「深入」时用。默认和主力是同一个型号，只是想得更久')}
         </div>
         <div class="two" style="margin-top:14px">
           <div class="field"><label for="cl-cap">每月最多花多少（美元）</label><input id="cl-cap" type="number" inputmode="decimal" min="1" step="1" value="${Claude.budget(s).cap}" ${s.claudeBudgetOff ? 'disabled' : ''}>
@@ -4901,7 +4902,7 @@ function renderSettings(cat = '') {
       : empty ? (ds ? `${empty}${again}。现在由 DeepSeek 顶着，恢复以后自动换回 Claude。` : `${empty}${again}。现在没有人能顶上，写字的功能先停着：在下面填一个 DeepSeek key，马上就能接着用。`)
       : '现在写字的功能都用 Claude。' + (ds ? '额度用完会自动换成 DeepSeek。' : spare);
     // 上面「讲课录音」那一栏里两个开关的说明：换了一家，价钱也跟着变
-    $('#s-autobrief-ai').textContent = now.id === 'claude' ? '用 Claude，一节课约 0.1 美元' : '用 DeepSeek，一节课约几分钱';
+    $('#s-autobrief-ai').textContent = now.id === 'claude' ? '用 Claude，一节课约 0.2 美元' : '用 DeepSeek，一节课约几分钱';
     $('#s-catchup-ai').textContent = now.id === 'claude' ? '用 Claude 里「快的」那一档，每点一次不到 1 美分。没填 key 或关掉以后，点「没听懂」只记位置' : '用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置';
     $('#cl-cap').value = b.cap; $('#cl-cap').disabled = !b.on; $('#cl-day').value = st.claudeResetDay || 1;
     $('#cl-spent').textContent = has || b.spent ? `这台设备上，这一期花了${b.spent ? Claude.about(b.spent) : ' $0'}${b.on ? `，上限 $${b.cap}` : '，没有设上限'}，${b.nextText}重新算。明细在「设置 → 用量和费用」。` : '';

@@ -390,7 +390,7 @@ const Brief = (() => {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
       const ai = who(), spent = !key && ai.id === 'claude';   // Claude 填了 key、只是没额度，又没有 DeepSeek 顶：说清楚为什么、填什么
       const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${spent ? '去设置填 DeepSeek key' : /Claude/.test(ai.need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
-      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">${spark()}课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${spent ? E(ai.need) : ai.id === 'claude' ? '约花 0.1 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
+      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">${spark()}课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${spent ? E(ai.need) : ai.id === 'claude' ? '约花 0.2 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';

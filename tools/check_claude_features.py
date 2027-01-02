@@ -309,7 +309,7 @@ def check_notes(browser, base):
     p.check('.file[data-id="f"] [type=checkbox]')
     p.click('#sel-gen')
     p.wait_for_selector('#g-go')
-    assert 'Sonnet 5.6' in w.text('#modal-box') and 'DeepSeek' not in w.text('#modal-box')
+    assert 'Opus 5.6' in w.text('#modal-box') and 'DeepSeek' not in w.text('#modal-box')
     for box in p.locator('#g-outs input').all():
         box.set_checked(box.get_attribute('value') == 'note')
     Cl.answer, Cl.think, Cl.delay = MD, '先看课件讲了什么，再分小节。', 0.05
@@ -323,10 +323,10 @@ def check_notes(browser, base):
     assert note['markdown'] == MD, note['markdown']
     p.wait_for_function("document.querySelector('.md') && document.querySelector('.md').textContent.includes('最后一句')")
     body = Cl.log[n0]
-    assert len(Cl.log) == n0 + 1 and body['model'] == SONNET and run('ids') == ['level', 'notes'], run('ids')
+    assert len(Cl.log) == n0 + 1 and body['model'] == OPUS and run('ids') == ['level', 'notes'], run('ids')
     sent = json.dumps(body, ensure_ascii=False)
     assert 'Slide 60: Goodwill' in sent and KEY not in sent
-    assert 'Sonnet 5.6' in json.dumps(run("id => DB.get('notes', id)", nid), ensure_ascii=False)
+    assert 'Opus 5.6' in json.dumps(run("id => DB.get('notes', id)", nid), ensure_ascii=False)
     spent = run('Claude.budget().spent')
     assert spent > spent0 > 0 and run("AI.Costs.all()[AI.Costs.month()].cl_notes.calls") == 1
     print('OK 选 Claude 生成笔记：材料都交过去了，正文一字不差存下来，花费记上了')
@@ -406,12 +406,12 @@ def check_chat(browser, base):
     w.how('[data-m="fast"]')
     one = w.ask('老师讲过商誉减值怎么算吗', 2)
     assert (one['output_config']['effort'], one['max_tokens']) == ('low', 6000)
-    assert one['model'] == SONNET and run('ids') == ['chat_course']
+    assert one['model'] == OPUS and run('ids') == ['chat_course']
     chips = p.locator('#chat-log .msg.assistant .cref')
     assert chips.count() == 1 and chips.nth(0).inner_text().strip() == '9/28 · 0:24', chips.all_inner_texts()
     assert run("DB.get('courses','c').then(c => c.chat[1].content)").count('\n|') == 3 and '减值测试' in w.text('#chat-log .msg.assistant .msg-body'), '表格原样留着（画表格的库走 CDN，测试里拦掉了）'
     assert '追问' not in w.text('#chat-log .msg.assistant .msg-body') and p.locator('#chat-log .msg-next [data-next]').all_inner_texts() == ['减值损失怎么算？']
-    assert w.text('#chat-log .msg.assistant .by') == 'Claude Sonnet 5.6'
+    assert w.text('#chat-log .msg.assistant .by') == 'Claude Opus 5.6'
     assert 'thinking' not in one, '「快速」不要思考摘要'
 
     Cl.answer = '在第 5 周说的（录音3 0:12）。'
@@ -440,22 +440,22 @@ def check_chat(browser, base):
     # 「详细思考」：还是主力那一档，但真的想得更细、写得更长
     w.how('[data-m="deep"]')
     more = run("() => Claude.build('chat_course', { mode: ChatOpt.get().mode, context: 'x', tail: '', q: 'q', history: [] })")
-    assert (more['model'], more['output_config']['effort'], more['max_tokens']) == (SONNET, 'medium', 12000), more['output_config']
+    assert (more['model'], more['output_config']['effort'], more['max_tokens']) == (OPUS, 'medium', 12000), more['output_config']
     assert more['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     w.how('[data-m="fast"]')
-    # 深入回答：换 Opus，只管这一次打开期间；写着是深入回答
+    # 深入回答：想得最久，只管这一次打开期间；写着是深入回答
     w.how('#chat-deeper')
     assert w.text('#chat-how') == '深入'
     Cl.answer = '想透了再答的内容。'
     deep = w.ask('把减值测试的道理讲透', 8)
-    assert deep['model'] == OPUS and run('ids')[-1] == 'chat_deep'
+    assert (deep['model'], deep['output_config']['effort'], deep['max_tokens']) == (OPUS, 'high', 32000) and run('ids')[-1] == 'chat_deep'
     assert deep['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     assert p.locator('#chat-log .msg.assistant .by').last.inner_text().strip() == 'Claude Opus 5.6'
     saved = run("DB.get('courses','c').then(c => c.chat)")
-    assert saved[1]['by'] == 'Claude Sonnet 5.6' and saved[7]['by'] == 'Claude Opus 5.6' and '深入回答' in saved[7]['note']
+    assert saved[1]['by'] == 'Claude Opus 5.6' and saved[7]['by'] == 'Claude Opus 5.6' and '深入回答' in saved[7]['note']
     w.how('[data-m="fast"]')
     assert p.get_attribute('#chat-deeper', 'aria-checked') == 'false'
-    print('OK 出处能点回原话；「深入回答」用 Opus 5.6，回答下面标明')
+    print('OK 出处能点回原话；「深入回答」想得更久，回答下面标明')
 
     # 停止：写出来的留着，标一下没写完
     Cl.answer, Cl.delay = '第一段已经写出来了。' * 12, 0.4
@@ -529,7 +529,7 @@ def check_chat(browser, base):
     assert [m['role'] for m in req['messages']][0] == 'system' and len(req['messages']) <= 10 and '<材料>' in req['messages'][0]['content'] and req['max_tokens'] == 3000
     assert 'by' not in run("DB.get('courses','c').then(c => c.chat.at(-1))")
     bys = p.locator('#chat-log .msg.assistant .by').all_inner_texts()
-    assert bys[0] == 'Claude Sonnet 5.6' and bys[-1] == 'DeepSeek', '以前 Claude 答的还标着，这条标 DeepSeek'
+    assert bys[0] == 'Claude Opus 5.6' and bys[-1] == 'DeepSeek', '以前 Claude 答的还标着，这条标 DeepSeek'
     w.close('切回 DeepSeek：走原来的接口，没有「深入回答」，以前的回答还标着是谁答的')
 
 
@@ -582,7 +582,7 @@ def check_rest(browser, base):
     p.click('#bf-go')
     p.wait_for_selector('#s-brief .brief-tldr')
     assert '减值测试' in w.text('.brief-tldr') and p.locator('.brief-chapters li').count() == 2 and p.locator('.brief-points li').count() == 1
-    assert run('ids') == ['brief'] and Cl.log[-1]['model'] == SONNET and '[0:24]' in json.dumps(Cl.log[-1], ensure_ascii=False)
+    assert run('ids') == ['brief'] and Cl.log[-1]['model'] == OPUS and '[0:24]' in json.dumps(Cl.log[-1], ensure_ascii=False)
     assert run("DB.get('sessions','w3').then(s => s.brief.chapters[1].t)") == 24
     # 「没听懂」用中文重讲：写到一半断了，写出来的留着看，下面说原因，不存；再点一次能重来
     Cl.reset()
@@ -628,8 +628,13 @@ def check_rest(browser, base):
     used = run('ids')
     for k in got:
         assert k in used, f'{k} 没有走到 Claude：{used}'
+    # 每条任务用的是不是自己那一档：查单词用快的，照着材料搬的用 Sonnet，要写得好的用 Opus
+    tiers = run("ids.map(k => ClaudePrompts.MODELS[ClaudePrompts.get(k).tier])")
     models = [b['model'] for b in Cl.log[log0:]]
-    assert models.count(HAIKU) == 1 and models.count(SONNET) == len(models) - 1, f'只有查单词用快的那档，别的都用主力：{models}'
+    assert sorted(models) == sorted(tiers[len(tiers) - len(models):]), (models, used)
+    plain = {k for k in used if run("k => ClaudePrompts.get(k).tier === 'plain'", k)}
+    assert {'doc_translate', 'ocr', 'hardest', 'ipa', 'pick_words'} <= plain and not plain & {'notes', 'study', 'recap', 'handout', 'doc_explain', 'brief'}, plain
+    assert models.count(HAIKU) == 1 and models.count(SONNET) and models.count(OPUS), models
     assert not [b for b in Fake.of('deepseek')[DS0:]], '选了 Claude 就不该再有请求去 DeepSeek'
     w.close(f'其余 {len(got) + len(more)} 处（难度、清单、重点、切段、音标、预习、要点、测验、课件翻译和讲解、识图、插进笔记、接着写、复盘、讲义、挑词、查词）：都走 Claude，请求合规，结果读得出来')
 

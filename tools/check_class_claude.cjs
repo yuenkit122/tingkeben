@@ -146,6 +146,15 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
   }
   console.log('OK Claude 没额度：同一句马上轮到 DeepSeek，只撞一次、只说一次，不罚歇着；没有别家时说清楚几号恢复、填什么');
 
+  // 9b. 模型池 + Haiku 能接班：「均衡」一直一句一翻，不看免费的还剩几次；它没额度、被关掉、没填 key 时，照老规矩看免费的
+  {
+    const POOL1 = { ...ON, cerebrasKey: 'c', cerebrasModel: 'm' };   // 只有一家免费的：没有 Haiku 就不够「一句一翻」
+    assert.equal(load(POOL1, () => haiku(GOOD)).AI.roomy(), true);
+    for (const s of [{ claudeKey: '' }, { classClaude: false }, { translateProvider: 'deepseek' }]) assert.equal(load({ ...POOL1, ...s }, () => haiku(GOOD)).AI.roomy(), false, JSON.stringify(s));
+    const p = load({ ...ON, ...DS }, LOW); assert.equal(p.AI.roomy(), true); await p.tr(); assert.equal(p.AI.roomy(), false, '没额度了就回到老规矩');
+  }
+  console.log('OK 「均衡」：Haiku 能接班时一直一句一翻，它用不了时看免费的还剩多少');
+
   // 10. 翻译方式「只用 Claude Haiku」：先 Haiku，不行就 DeepSeek，不碰免费的
   const ONLY = { ...ON, ...DS, translateProvider: 'claude', groqKey: 'g', geminiKey: 'm' };
   {

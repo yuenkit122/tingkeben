@@ -427,10 +427,11 @@ const AI = (() => {
     return POOL.reduce((n, p) => (p.paid || !enabled(p, s) || (resting(p, s) && cooldown[p.id] > Date.now() + 600e3) ? n : n + Math.max(0, Math.floor(p.rpd * 0.97) - (tally(u, p)[p.id] || 0))), 0);
   }
   // 额度宽不宽裕：「均衡」节奏据此决定要不要等第二句（live.js 的 pumpLoop）。
-  // 门槛 1000：只有 Gemini 的免费额度（三个型号一天共约 1450 次）时，原来的 500 会让一天三四节课的后半段提早走到付费的 DeepSeek
+  // Claude Haiku 能接班时（填了 key、有额度、没关）一直一句一翻：免费的用完就轮到它，一节课全靠它也就一毛美元上下。
+  // 没有它接班时的门槛 1000：只有 Gemini 的免费额度（三个型号一天共约 1450 次）时，原来的 500 会让一天三四节课的后半段提早走到付费的 DeepSeek
   function roomy() {
     const s = Settings.load(), mode = translateMode(s);
-    if (mode === 'claude') return canUse(POOL.find(p => p.kind === 'claude'), 900, s);
+    if (mode !== 'deepseek' && canUse(POOL.find(p => p.kind === 'claude'), 900, s)) return true;
     return mode === 'pool' && freeLeft(s) >= 1000 && POOL.filter(p => !p.paid && canUse(p, 900, s)).length >= 2;
   }
   // 网回来了：因为连不上才歇着的几家马上放出来。真限流（429）的不在这个名单里，照旧歇着

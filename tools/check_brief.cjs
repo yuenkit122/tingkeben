@@ -366,7 +366,7 @@ const goodRaw = () => ({
   assert.match(h, /<a class="btn" href="#settings~ai">先去设置填 DeepSeek key<\/a>/); assert.ok(!/bf-go/.test(h));
   // Claude 的 key 填好了但没换过去：说清楚要去换；换过去以后能用，花费写美元
   nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40)), /去设置里选好 AI/);
-  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.1 美元/);
+  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.2 美元/);
   // 出错（还没有速览）
   h = Brief.html(makeSession(40), { error: '连不上 <DeepSeek> & "网络"' });
   assert.match(h, /brief-empty/); assert.match(h, /id="bf-go"/);
