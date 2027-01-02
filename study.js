@@ -123,7 +123,13 @@ const Jobs = (() => {
         return api;
       },
       len(n) { if (n > j.len) j.moved = Date.now(); j.len = n; return api; },
-      sub(t) { j.sub = t; return api; },
+      sub(t) { j.sub = t; return api; },   // 也可以给一个函数：每次画的时候现算（比如想了几秒）
+      /* AI 在想：text 是它想的内容。DeepSeek 有字，按字数走；Claude 平时不给看，来的是空的，就按时间走、写想了几秒。
+         以前空的当成没开始想，进度条停在「正在连接」不动，像卡死了 */
+      think(text, label, lo, hi, expectLen) {
+        if (j.phaseLabel !== label || !text === !!j.baseLen) api.phase(label, lo, hi, text ? { expectLen } : { expectSec: 40 });
+        return text ? api.len(text.length).sub(`已思考 ${text.length} 字`) : api.sub(() => { const n = Math.round((Date.now() - j.pt0) / 1000); return '正在想…' + (n ? ` ${n} 秒` : ''); });
+      },
       done() { learn(j); map.delete(id); if (!map.size) pause(); paint(); return api; },
       get: () => j,
     };
@@ -137,6 +143,7 @@ const Jobs = (() => {
     return j.shown;
   }
   const secs = j => Math.round((Date.now() - j.t0) / 1000);
+  const subOf = j => (typeof j.sub === 'function' ? j.sub() : j.sub);
   // 剩余时间：正在写字时按这一次的真实写入速度算，其余按已用时间和进度推
   function left(j, p) {
     const now = Date.now(), used = (now - j.t0) / 1000, wrote = (now - j.pt0) / 1000;
@@ -153,7 +160,7 @@ const Jobs = (() => {
   function html(id, compact) {
     const j = map.get(id); if (!j) return '';
     const p = Math.round(cur(j) * 100);
-    return `<div class="prog${compact ? ' compact' : ''}" data-job="${esc(id)}"><div class="prog-top"><span class="prog-ring" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><svg viewBox="0 0 36 36" aria-hidden="true"><circle class="bg" cx="18" cy="18" r="15.5"/><circle class="fg" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${100 - p}"/></svg><em>${p}</em></span><b>${esc(compact ? j.label : j.phaseLabel)}</b><span class="grow"></span><span class="prog-n">${esc(note(j))}</span></div><div class="prog-bar"><i style="width:${p}%"></i></div><div class="hint prog-sub"${(compact ? j.phaseLabel : j.sub) ? '' : ' hidden'}>${esc(compact ? j.phaseLabel : j.sub)}</div></div>`;
+    return `<div class="prog${compact ? ' compact' : ''}" data-job="${esc(id)}"><div class="prog-top"><span class="prog-ring" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><svg viewBox="0 0 36 36" aria-hidden="true"><circle class="bg" cx="18" cy="18" r="15.5"/><circle class="fg" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${100 - p}"/></svg><em>${p}</em></span><b>${esc(compact ? j.label : j.phaseLabel)}</b><span class="grow"></span><span class="prog-n">${esc(note(j))}</span></div><div class="prog-bar"><i style="width:${p}%"></i></div><div class="hint prog-sub"${(compact ? j.phaseLabel : subOf(j)) ? '' : ' hidden'}>${esc(compact ? j.phaseLabel : subOf(j))}</div></div>`;
   }
   // 原地改数字：整块重写的话进度条的过渡动画永远播不出来，只会一格一格跳
   function update(el, j) {
@@ -168,7 +175,7 @@ const Jobs = (() => {
     const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     setText($('.prog-top b', el), compact ? j.label : j.phaseLabel);
     setText($('.prog-n', el), note(j));
-    const t = compact ? j.phaseLabel : j.sub, sub = $('.prog-sub', el);
+    const t = compact ? j.phaseLabel : subOf(j), sub = $('.prog-sub', el);
     setText(sub, t);
     if (sub.hidden !== !t) sub.hidden = !t;
   }
@@ -3046,6 +3053,7 @@ const Chat = (() => {
             <div class="chat-pop" id="chat-pop-how" role="menu" aria-label="回答方式" hidden>
               <div id="chat-mode">${['fast', 'deep'].map(m => `<button type="button" class="pop-row" role="menuitemradio" data-m="${m}"><b>${m === 'fast' ? '快速' : '详细'}</b>${I.ck}<small></small></button>`).join('')}</div>
               <div id="chat-deeper-row" hidden><button type="button" class="pop-row" role="menuitemradio" id="chat-deeper"><b>深入</b>${I.ck}<small id="chat-deeper-why"></small></button></div>
+              <div class="pop-note" id="chat-how-note" hidden></div>
             </div>
             <div class="chat-quote" id="chat-quote" hidden><span></span><button type="button" aria-label="去掉引用">${I.x}</button></div>
             <textarea id="chat-text" rows="1" placeholder="${PH[place]}" aria-label="输入问题（回车发送，Shift + 回车换行）" enterkeyhint="send"></textarea>
@@ -3166,16 +3174,21 @@ const Chat = (() => {
       }
       $$('#chat-win [data-w]', host).forEach(b => { const on = Number(b.dataset.w) === opt.win; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
       const t = $('.chat-teacher', host); if (t) { const w = opt.win || 60; t.title = `只读老师最近 ${w < 60 ? w + ' 秒' : w / 60 + ' 分钟'}讲的`; }
-      // 回答方式。「深入」只有选了 Claude 才出现
-      const claude = AI.textAI().id === 'claude'; if (!claude) opt.deeper = false;
+      // 回答方式。「深入」只有用 Claude 时才有；Claude 没额度、DeepSeek 顶着的这几天留着它，置灰并写明哪天恢复，不然会以为功能没了
+      const ai = AI.textAI(), claude = ai.id === 'claude'; if (!claude) opt.deeper = false;
       const how = opt.deeper ? 'deeper' : opt.mode;
       $('#chat-how', host).innerHTML = `<span>${how === 'deeper' ? '深入' : how === 'deep' ? '详细' : '快速'}</span>${I.cd}`;
       // 两档的说明：DeepSeek 是真的开关思考；Claude 一直会想，差别在想多细、写多长
       const why = claude ? { fast: '想得少、答得短，出字快一些', deep: '想得更细、写得更长，慢一些，也贵一点' } : { fast: '不思考，直接简短回答，出字最快', deep: '先想清楚再答，慢一些，讲得更细' };
       $$('#chat-mode [data-m]', host).forEach(b => { b.setAttribute('aria-checked', String(b.dataset.m === how)); $('small', b).textContent = why[b.dataset.m]; });
-      $('#chat-deeper-row', host).hidden = !claude;
+      $('#chat-deeper-row', host).hidden = !claude && !ai.spare;
+      $('#chat-deeper', host).disabled = !claude;
       $('#chat-deeper', host).setAttribute('aria-checked', String(how === 'deeper'));
-      if (claude) $('#chat-deeper-why', host).textContent = deeperWhy();
+      if (claude || ai.spare) $('#chat-deeper-why', host).textContent = claude ? deeperWhy() : `${Claude.spent()}，现在由 DeepSeek 顶着，先用不了`;
+      // Claude 刚读过的材料，5 分钟内接着问只收一点点；换一档就得整份重读。没在连着问的时候换，本来就要重读，不用提
+      const was = store.chat[store.chat.length - 1], hn = $('#chat-how-note', host);
+      hn.hidden = !(claude && !newTalk && pickd.k !== 'none' && was && was.role === 'assistant' && was.by && Date.now() - was.t < 300000);
+      hn.textContent = hn.hidden ? '' : '聊到一半换，材料要重读一遍，下一问约 0.2 到 0.4 美元';
       paintScopeLine();   // 空聊天框里「会读：…」要和胶囊说的是同一个范围
     };
     // 模型名和贵几倍都按设置里真选的两档算，不写死
@@ -3702,10 +3715,10 @@ const Chat = (() => {
     async function prepare(text, { recentOnly, label, read, redo, ds, was }) {
       if (elsewhere()) { toast('上一个问题还在回答，等它写完再问。'); return null; }
       const who = AI.textAI();
-      if (!who.ready) { toast(`还不能问 AI：${who.need}。刚才打的字还在输入框里。`, 5000); return null; }
+      if (!who.ready) { if ($('.chat-nokey', log)) toast('还不能问 AI，原因写在上面。打的字还在'); else toast(`还不能问 AI：${who.need}。刚才打的字还在输入框里。`, 5000); return null; }
       let sc = pickd.k === 'none' && (read || recentOnly) ? { k: 'all' } : pickd;
       const wantRead = sc.k !== 'none', noDoc = noDocs();
-      const deeper = who.id === 'claude' && !ds && opt.deeper && !recentOnly;   // 这次用不用「深入」那一档（只有 Claude 有；「老师刚才问了什么」图快，不用）
+      const deeper = who.id === 'claude' && !ds && opt.deeper && !recentOnly;   // 这次用不用「深入」那一档（只有 Claude 有；「老师刚才问了什么」图快，固定用快档，不看「回答方式」）
       const kind = !wantRead ? 'free' : session ? 'session' : recall ? 'course' : 'note';   // Claude 那边四种问法各有一份规则
       // 用库里最新的这份笔记：聊天框打开以后新录的音、新加的课件、改过的正文，手上这份旧的里都没有
       let cur = note;
@@ -3777,10 +3790,10 @@ const Chat = (() => {
         if (r.empty) { toast(live ? `最近 ${r.human}还没有转写内容` : '这份笔记还没有录音转写，没法知道老师刚才说了什么。', 6000); return null; }
         const context = `## 老师最近 ${r.human}说的话（语音识别，可能有错字）\n${segText(r.recent)}${r.draft}`
             + (pg && pg.text ? `\n\n## 学生正在看的课件页：${pg.name} 第${pg.page}页\n${pg.text}` : '')
-            + (cur && cur.markdown ? `\n\n## 这节课的笔记（参考）\n${cur.markdown.slice(0, 12000)}` : '');
+            + (cur && cur.markdown ? `\n\n## 这节课的笔记（参考）\n${cur.markdown.slice(0, 3000)}` : '');
         const where = live ? '，正在录的这段' : everything.length > 1 ? '，最近一段录音' : '';
         compose = async (scale, step) => {
-          const steps = [['录音', `老师最近 ${r.human}，${r.recent.length} 句${where}`], pg && pg.text && ['课件', `正在看的第 ${pg.page} 页`], cur && cur.markdown && ['笔记', `${cur.title}${cur.markdown.length > 12000 ? '，只读了开头' : ''}`]].filter(Boolean);
+          const steps = [['录音', `老师最近 ${r.human}，${r.recent.length} 句${where}`], pg && pg.text && ['课件', `正在看的第 ${pg.page} 页`], cur && cur.markdown && ['笔记', `${cur.title}${cur.markdown.length > 3000 ? '，只读了开头' : ''}`]].filter(Boolean);
           steps.forEach(step);
           return { context, base: '', fresh: context, steps, miss: [], sum: `读了最近 ${r.human}（${r.recent.length} 句）`,
             noteLine: `只用了老师最近 ${r.human}讲的（${r.recent.length} 句${where}）${pg && pg.text ? ` + 正在看的第 ${pg.page} 页` : ''}${cur && cur.markdown ? ' + 笔记开头' : ''}` };
@@ -3824,7 +3837,7 @@ const Chat = (() => {
       const { text, kind, wantRead, wantNext, compose } = g;
       // 由谁来答：claude = 是不是 Claude；deeper = 用「深入」那一档；by = 记在回答上的模型名。备好材料、真要发的时候再看一遍：备材料要几秒，这中间 Claude 可能刚好没额度了
       let claude, deeper, by, careful;   // careful：「详细」那一档。「深入」只有 Claude 有，换成 DeepSeek 答时用「详细」
-      const whoNow = (yes = !g.ds && AI.textAI().id === 'claude') => { claude = yes; deeper = claude && g.deeper; careful = opt.mode === 'deep' || (g.deeper && !claude); by = claude ? 'Claude ' + Claude.nameOf(Claude.modelOf(deeper ? 'deep' : 'main')) : ''; };
+      const whoNow = (yes = !g.ds && AI.textAI().id === 'claude') => { claude = yes; deeper = claude && g.deeper; careful = !g.recentOnly && (opt.mode === 'deep' || (g.deeper && !claude)); by = claude ? 'Claude ' + Claude.nameOf(Claude.modelOf(g.recentOnly ? 'fast' : deeper ? 'deep' : 'main')) : ''; };
       whoNow();
       let q, um, old = null, oldScope = null, restored = false;
       if (g.redo) {
@@ -3925,12 +3938,13 @@ const Chat = (() => {
             b0.text = t; paintBusy();
           },
           // Claude 没额度了，这一问由 DeepSeek 接着答：署名、带几条上文、怎么算写完都照 DeepSeek 的来
-          onSwitch: () => {
+          onSwitch: w => {
             whoNow(false); withPast(); Object.assign(ds, forDs());
+            b0.steps = b0.steps.concat([['AI', w && w.held ? '离 Claude 这个月的上限很近了，这次先用 DeepSeek' : 'Claude 没额度了，这次由 DeepSeek 来答']]);
             b0.think = ''; b0.thinkAt = 0; b0.thinkS = null; b0.phase = 'wait'; b0.waitAt = Date.now(); alive(); paintBusy();
           },
         };
-        return g.ds ? AI.deepseekStream(ds) : AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({
+        return g.ds ? AI.deepseekStream(ds) : AI.write(g.recentOnly ? 'chat_teacher' : deeper ? 'chat_deep' : 'chat_' + kind, () => ({
           kind, courseName: course && course.name, context: base, tail: fresh, history, q, mode: opt.mode, cite: cite && cite.full ? 'full' : !!cite, home: homeName, wantNext,
         }), ds);
       };
@@ -4409,8 +4423,8 @@ const DocEx = (() => {
     try { return await p; } finally { running.delete(f.id); }
   }
   const estimate = f => { const chars = (f.text || '').length; return Math.max(0.01, (chars / 3.5 * 2 + chars * 1.2 * 8) / 1e6); };
-  // 整份解析一遍大概多少钱（写给人看的）
-  const price = f => { const chars = (f.text || '').length; return AI.textAI().id === 'claude' ? '$' + Math.max(0.01, Claude.cost(Claude.modelOf('plain'), { in: chars / 3.5, read: 0, write: 0, out: chars * 1.2 })).toFixed(2) : '¥' + (estimate(f) * 7.2).toFixed(2); };
+  // 整份解析一遍大概多少钱（写给人看的）。用的是主力那一档；写出来的加上想的，约是课件字符数的一半
+  const price = f => { const chars = (f.text || '').length; return AI.textAI().id === 'claude' ? '$' + Math.max(0.01, Claude.cost(Claude.modelOf('main'), { in: chars / 3.5, read: 0, write: 0, out: chars * .5 })).toFixed(2) : '¥' + (estimate(f) * 7.2).toFixed(2); };
   return { explain, estimate, price, running };
 })();
 
@@ -5417,7 +5431,7 @@ function deskLive(note, course, el) {
     <div class="catchup" id="l-catchup" hidden></div>`;
   const box = $('#captions', el);
   box.style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px'); $('#interim', el).style.setProperty('--cap', Math.max(15, (s.captionSize || 20) - 3) + 'px');
-  $('#dk-mark', el).onclick = () => toast('已标记 ' + fmtTime(sess.mark()));
+  $('#dk-mark', el).onclick = e => flashMark(e.currentTarget, sess.mark());
   $('#dk-cf', el).onclick = () => {
     const t = sess.confused();   // 先照旧把位置记下来（不靠网络）
     // 再看要不要在字幕下面出一张「老师刚才在讲什么」的中文小卡片（catchup.js），出不出都不影响上面记位置

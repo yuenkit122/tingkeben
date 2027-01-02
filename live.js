@@ -1000,7 +1000,7 @@ class LiveSession {
         await cap.start();
         if (this.stopped) { cap.stop(); return; }
         this.capture = cap; this.record.audioSource = cap.source; this.lastChunkAt = Date.now();
-        this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '重新接上了，继续录。中间断开的那几秒没有录到。');
+        this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '重新接上了，继续录。中间断开的那几秒没有录到。', 'ok');
       } catch (e) {
         this.onError && this.onError((which === 'system' ? '电脑声音' : '麦克风') + '断开后重新打不开：' + (e.message || e) + '。现在没有在录音，请停止后再重新开始。');
         // 从这里起已经没有在收音。转写连接还活着，它以后每次重连、换线成功都会报「实时转写中」，不能让它把状态盖回绿色
@@ -1121,11 +1121,15 @@ class LiveSession {
     AI.netBack?.();
     this.gap = 0; this.lastCall = null;
     for (const g of this.tq) g.netTries = 0;
-    // 断网时试满三次、判成「没翻成」的：3 分钟以内的放回队首，按原来的先后，每句最多自动放回两次
+    this.takeBack();
+    this.pump();
+  }
+  /* 断网时试满三次、或者碰上对方太忙（5xx），判成「没翻成」的：3 分钟以内的放回队首，按原来的先后，每句最多自动放回两次 */
+  takeBack() {
+    const now = Date.now();
     const again = this.segments.filter(g => g.netFailed && g.status === 'failed' && now - g.netFailed < 180000 && (g.netBacks || 0) < 2);
     for (const g of again) { g.netBacks = (g.netBacks || 0) + 1; g.netFailed = 0; g.netTries = 0; g.status = 'pending'; g.error = ''; }
     if (again.length) { this.tq.unshift(...again); this.emit(this.segments.indexOf(again[0])); }   // 从第一句起重画：不然翻好了，屏幕上还写着「还没翻」
-    this.pump();
   }
   /* 静音看门狗（借鉴 Otter 的 NO_SPEECH 计时）：
      下课了忘了点停止、或者麦克风被系统静音，会一直录下去——两个半小时的空录音很常见。
@@ -1610,8 +1614,9 @@ class LiveSession {
           if (!this.turn || (seg.voiceToken && this.segments.indexOf(seg) < this.turn.first)) this.speakFinal(seg);
         });
         (r.terms || []).forEach(t => { if (t.en && t.zh && !this.glossary[t.en]) this.glossary[t.en] = t.zh; });
-        const held = this.rateLimited || this.netDown || this.goneSaid;   // 刚才翻不了、挂着提示：报一次状态，让界面把它收起来
-        this.netHeld = this.goneSaid = false;
+        const held = this.rateLimited || this.netDown || this.goneSaid || this.keyBad || this.busyRuns > 1;   // 刚才翻不了、挂着提示：报一次状态，让界面把它收起来
+        this.netHeld = this.goneSaid = this.keyBad = false; this.busyRuns = 0;
+        if (LIVE_FLAGS.netBack && !this.stopped && !this.closed) this.takeBack();   // 又翻得出来了：刚才因为对方太忙没翻成的接着补
         if (held) { this.rateLimited = this.netDown = false; this.report(this.connectionStatus || 'live'); }
         // 限流过去了就尽快回到正常节奏。以前成功一次只降一成，歇过 60 秒要七八分钟才追平；
         // 模型池自己已经按每家的次数和冷却限速，这里不需要再慢慢恢复。
@@ -1620,10 +1625,12 @@ class LiveSession {
         batch.forEach(g => { g.zh = ''; });
         if (e.offline) this.netHeld = true;   // 状态码是 429，其实是断网：网回来时要接着翻（见 netBack）
         const cut = !e.status && !e.invalidTranslation && (e.timeout || /^(TypeError|AbortError|TimeoutError)$/.test(e.name || '')), byNet = cut || e.offline;
-        if (e.status === 429 && !this.closed && !this.stopped) {
+        if (e.status === 429 && !e.gone && !this.closed && !this.stopped) {
+          if (!this.rateLimited) this.limitedAt = this.limitSaidAt = Date.now();
           this.rateLimited = true;
-          // 额度到了：放慢节奏，把这批放回队列稍后再翻
-          this.gap = Math.min(Math.max(this.gap, 3000) * 2, 60000);
+          // 额度到了：放慢节奏，把这批放回队列稍后再翻。
+          // ai.js 说得出最近一家还要歇多久的（waitMs，几家都在歇，请求根本没发出去）：几秒后再看一眼，不翻倍。以前空等也翻倍，那家早就能用了，这边还要再等半分钟
+          this.gap = e.waitMs ? Math.min(5000, Math.max(1000, e.waitMs)) : Math.min(Math.max(this.gap, 3000) * 2, 60000);
           batch.forEach(s => { s.status = 'pending'; });
           const retry = batch.filter(g => !g.superseded);
           this.tq.unshift(...retry);
@@ -1631,14 +1638,18 @@ class LiveSession {
           if (this.gap >= 60000) {
             batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet) s.netFailed = Date.now(); });
             this.tq.splice(0, retry.length);
-            this.onError && this.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow');   // slow：翻译恢复了，界面自己收起这条
+          }
+          // 满一分钟还没好就说一声，之后每分钟更新一次。转写也断着的时候不说：那边有自己的提示
+          if ((this.gap >= 60000 || Date.now() - this.limitSaidAt >= 60000) && !(e.offline && /^(reconnecting|connecting)$/.test(this.connectionStatus || ''))) {
+            this.limitSaidAt = Date.now();
+            this.onError && this.onError(e.offline ? '翻译服务连不上。原文仍在记录，连上后会接着翻，没翻完的停止后可在回看页补翻。' : '翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow');   // slow：翻译恢复了，界面自己收起这条
           }
         } else if (e.gone && !this.closed && !this.stopped) {
           // 开着的几家型号全没了（404），或者 Claude 没额度、别家也顶不上：不是这几句的问题。留在队列里，隔几秒看一眼（不发请求），改好设置就接着翻；提醒只弹一次
           batch.forEach(g => { g.status = 'pending'; });
           this.tq.unshift(...batch.filter(g => !g.superseded));
           this.gap = 5000;
-          if (!this.goneSaid) { this.goneSaid = true; this.onError && this.onError(e.message, 'tr'); }
+          if (!this.goneSaid) { this.goneSaid = true; this.onError && this.onError(e.message, 'tr'); this.report(this.connectionStatus || 'live'); }
         } else if (cut && !this.closed && !this.stopped && batch.every(g => (g.netTries || 0) < 2)) {
           // 连不上（断网、超时）：不是这几句的问题。放回队列过几秒再试，同一句最多试 3 次。
           // 网「卡住」时 ai.js 抛的是带 timeout 记号的超时错误（名字不是 AbortError），也算在这里；
@@ -1650,8 +1661,12 @@ class LiveSession {
           this.tq.unshift(...batch.filter(g => !g.superseded));
           this.report('offline');
         } else {
-          batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet) s.netFailed = Date.now(); });
-          if (e.status === 401 || e.status === 403 || e.gone) this.onError && this.onError(e.message);
+          // 对方太忙（529）、临时出错（5xx）：先算没翻成、不挡后面的句子，等又翻得出来了再自动补（见 takeBack）
+          const busy = e.status >= 500;
+          batch.forEach(s => { s.status = 'failed'; s.error = e.message; if (byNet || busy) s.netFailed = Date.now(); });
+          const going = !this.closed && !this.stopped;
+          if (busy && (this.busyRuns = (this.busyRuns || 0) + 1) > 1 && going) this.report('busy');
+          if (e.status === 401 || e.status === 403 || e.gone) { this.keyBad = going; this.onError && this.onError(e.message, 'tr'); if (going) this.report(this.connectionStatus || 'live'); }
         }
       }
       this.inFlight = 0;
@@ -1942,7 +1957,7 @@ class LiveSession {
       }
       if (this.audioRetry.length) return;
       this.audioWarned = this.lostWarned = false;
-      if (!this.stopped) this.onError?.(this.audioLost ? `录音又能存进本机了。中间有约 ${Math.round(this.audioLost)} 秒没存下来，回听时那里是静音。` : '刚才没存进本机的录音已经补存好了。');
+      if (!this.stopped) this.onError?.(this.audioLost ? `录音又能存进本机了。中间有约 ${Math.round(this.audioLost)} 秒没存下来，回听时那里是静音。` : '刚才没存进本机的录音已经补存好了。', 'ok');
       this.audioLost = 0;
     })();
     try { await this.retryingAudio; } finally { this.retryingAudio = null; }

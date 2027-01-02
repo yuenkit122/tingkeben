@@ -37,9 +37,9 @@ const Claude = (() => {
   /* ---------- 花费和上限 ----------
      按天记在这台设备上（本机日期 → 美元），上限管的是「这一期」加起来的数。一期从设置里选的那一天开始，默认 1 号。
      用量页的按月账（AI.Costs）另记一份，那边不管上限。
-     并发：发之前先按「最坏情况」占个位（材料全按没命中缓存算、输出写满上限），写完再换成实际花的。
+     并发：发之前先占个位（材料全按没命中缓存算，输出按写到上限的一半算），写完再换成实际花的。输出很少写满，按写满占的话，离上限还有好几美元就会把第二个请求挡下来。
      边界：
-     · 同一个页面里，最多超出上限「最后放行的那一个请求」的钱，平常几美分，最坏一两美元（一份写满 6.4 万 token 的笔记）。
+     · 同一个页面里，最多超出上限「最后放行的那一两个请求」的钱，平常几美分，最坏一两美元（一份写满 6.4 万 token 的笔记）。
      · 同时开几个标签页时，别的标签页正在跑的看不到，最多再各超出一个请求。
      · Mac 和 iPad 各记各的，两台都用的话要自己把上限分一分。
      · 中途停掉 / 断线的请求，接口来不及报思考用了多少，只能按写出来的字数估，会比账单少一点。
@@ -121,7 +121,7 @@ const Claude = (() => {
     if (!b.on) return;
     let held = 0, n = 0;
     for (const [t, v] of flying) if (t !== own) { held += v; n++; }
-    if (b.spent + held >= b.cap) throw fail(`离 Claude 这个月的上限（$${b.cap}）很近了，前面还有 ${n} 个请求没写完，这次先不发。等它们写完再点一次；${fillDs()}想多用，${RAISE}。`, 0, { capped: true });
+    if (b.spent + held >= b.cap) throw fail(`离 Claude 这个月的上限（$${b.cap}）很近了，前面还有 ${n} 个请求没写完，这次先不发。等它们写完再点一次；${fillDs()}想多用，${RAISE}。`, 0, { capped: true, held: true });   // held：钱还没花完，只是别的请求占着。换 DeepSeek 时不能说成「没额度了」
   }
   function nudge() {
     const s = Settings.load(), b = budget(s);
@@ -162,8 +162,8 @@ const Claude = (() => {
       get info() { return { model, usd, usage: { ...u } }; },
     };
   }
-  // 粗估 token：一个英文词约 1.3 个、一个汉字约 1.2 个，折下来都差不多是每个 UTF-8 字节 0.4 个
-  const tokens = s => Math.ceil(new TextEncoder().encode(String(s || '')).length * .4);
+  // 粗估 token，宁可多算一点：英文、数字约 3.3 个字符 1 个，中文每个字约 1.2 个
+  const tokens = s => { s = String(s || ''); const zh = (s.match(/[^\x00-\x7f]/g) || []).length; return Math.ceil((s.length - zh) * .3 + zh * 1.2); };
   function sizeOf(body) {
     let n = 0;
     const add = b => {
@@ -175,7 +175,8 @@ const Claude = (() => {
     [].concat(body.system || [], ...body.messages.map(m => m.content)).forEach(add);
     return Math.ceil(n);
   }
-  const worst = body => cost(body.model, { in: 0, read: 0, write: sizeOf(body), out: body.max_tokens });
+  const worst = body => cost(body.model, { in: 0, read: 0, write: sizeOf(body), out: body.max_tokens });   // 最坏要花多少：输出写满
+  const seat = body => cost(body.model, { in: 0, read: 0, write: sizeOf(body), out: body.max_tokens / 2 });   // 占位按这个
 
   /* ---------- 报错说人话 ----------
      字段：status（接口状态码；没收到回应、上限拦下的是 0）、partial（已经写出来的字）、detail（英文原文，给「详情」用，已经去掉 key）
@@ -353,7 +354,7 @@ const Claude = (() => {
     const key = readKey(), json = !!(body.output_config && body.output_config.format), me = {};
     const opts = { signal, json, purpose, text: t => call(onText, t), think: t => call(onThinking, t), alive: () => call(onAlive) };
     gate(me, purpose);
-    flying.set(me, worst(body));
+    flying.set(me, seat(body));
     try {
       let tries = 0, redo = false, r;
       for (;;) {
@@ -403,7 +404,7 @@ const Claude = (() => {
   }
   const run = (id, params, opts) => send(build(id, params), opts);
 
-  /* 设置里的「测试」：真的发一次最小的请求。最多写 64 个 token，最贵也就半分钱人民币；写没写完不要紧，有回应就说明 key、余额、网络、模型都通 */
+  /* 设置里的「测试」：真的发一次最小的请求。最多写 64 个 token，用最贵的 Opus 也不到 1 分钱人民币；写没写完不要紧，有回应就说明 key、余额、网络、模型都通 */
   async function test() {
     const model = modelOf('main');
     let usd = 0;

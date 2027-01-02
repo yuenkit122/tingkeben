@@ -21,7 +21,7 @@ process.on('uncaughtException', e => { console.error('没通过：', e.message);
 const ok = (v, why) => { checks++; assert.ok(v, why); };
 const eq = (a, b, why) => { checks++; assert.deepEqual(J(a === undefined ? null : a), J(b === undefined ? null : b), why); };
 const pass = [];
-const IDS = ['notes', 'insert', 'recap', 'handout', 'doc_translate', 'doc_explain', 'ocr', 'my_notes', 'chat_free', 'chat_note', 'chat_session', 'chat_course', 'chat_deep',
+const IDS = ['notes', 'insert', 'recap', 'handout', 'doc_translate', 'doc_explain', 'ocr', 'my_notes', 'chat_free', 'chat_note', 'chat_session', 'chat_course', 'chat_deep', 'chat_teacher',
   'confused', 'catchup', 'brief', 'confused_list', 'topics', 'study', 'exam_marks', 'page_points', 'prep_pack', 'word', 'pick_words', 'ipa', 'hardest', 'level'];
 const sysOf = (id, p) => { const t = C.get(id); return typeof t.system === 'function' ? t.system(p || {}) : t.system; };
 const blocksOf = b => [...b.system.map(x => ({ role: 'system', ...x })), ...b.messages.flatMap(m => m.content.map(x => ({ role: m.role, ...x })))];
@@ -66,6 +66,7 @@ const SAMPLE = {
   chat_session: [chatP, { ...chatP, history: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }] }],
   chat_course: [chatP, { ...chatP, cite: false }, { ...chatP, history: Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'm' + i })) }],
   chat_deep: ['free', 'note', 'session', 'course'].map(kind => ({ ...chatP, kind })),
+  chat_teacher: [{ courseName: '市场营销', context: '', tail: '## 老师最近 1 分钟说的话\n[1:00] what is the recoverable amount', q: '老师刚才问了什么问题？', mode: 'deep', wantNext: true, history: [{ role: 'user', content: '前面问的' }, { role: 'assistant', content: '前面答的' }] }],
   confused: [{ courseName: '微观经济', around: '[1:00] x', at: 60 }, { near: 'x' }],
   catchup: [{ courseName: '微观经济', lines: [{ t: 60, en: 'sunk cost' }], draft: 'and then', at: 70, glossary: { 'sunk cost': '沉没成本' } }, { lines: [], at: 5 }],
   brief: [{ courseName: '微观经济', title: 't', dur: 3600, n: 30, day: '录音日期：2026 年 12 月 18 日', marks: '他标了 2 处', text: TR }, { text: 'x', compact: true, sampled: true }],
@@ -84,7 +85,7 @@ for (const t of C.TASKS) {
   ok(SAMPLE[t.id], '没有样例：' + t.id);
   ok(typeof t.where === 'string' && /\.js:\d+/.test(t.where), t.id + ' 没写原提示词在哪');
   ok(['main', 'plain', 'fast', 'deep'].includes(t.tier) && ['low', 'medium', 'high'].includes(t.effort) && Number.isInteger(t.maxTokens), t.id);
-  ok(t.tier === 'fast' ? ['catchup', 'word'].includes(t.id) : true, '快档只给课上没跟上和查单词');
+  ok(t.tier === 'fast' ? ['catchup', 'word', 'chat_teacher'].includes(t.id) : true, '快档只给课上没跟上、老师刚才问了什么和查单词');
   ok(t.tier === 'deep' ? t.id === 'chat_deep' && t.effort === 'high' : t.effort !== 'high', '深档只给深入回答，也只有它想得最久');
   ok((t.tier === 'plain') === ['doc_translate', 'ocr', 'topics', 'pick_words', 'ipa', 'hardest', 'level'].includes(t.id), t.id + '：照着材料搬的用便宜一半的那一档，要想明白的用主力');
   ok(!t.thinking || (t.tier === 'fast' && t.thinking.type === 'disabled'), t.id + '：只有快档能关思考');
@@ -108,8 +109,14 @@ for (const t of C.TASKS) {
 }
 // 问 AI 选了「详细」「深入」：要思考摘要（不加的话思考内容是空的）；快速和别的任务都不加
 for (const t of C.TASKS) for (const mode of ['fast', 'deep']) {
-  const want = t.id === 'chat_deep' || (/^chat_/.test(t.id) && mode === 'deep') ? { type: 'adaptive', display: 'summarized' } : t.thinking;
+  const want = t.id === 'chat_deep' || (/^chat_/.test(t.id) && t.id !== 'chat_teacher' && mode === 'deep') ? { type: 'adaptive', display: 'summarized' } : t.thinking;
   eq(C.request(t.id, { ...SAMPLE[t.id][0], mode }).thinking, want, `${t.id} · ${mode} 的思考参数不对`);
+}
+// 「老师刚才问了什么」：人在等着接话，要的是第一个字快。不管他选了「详细」还是聊了多久，都是快档、不思考、写得短、不带上文
+{
+  const r = C.request('chat_teacher', SAMPLE.chat_teacher[0]), all = words(r);
+  eq([r.model, r.thinking, r.output_config.effort, r.messages.length], ['claude-haiku-5-5', { type: 'disabled' }, 'low', 1]); ok(r.max_tokens <= 1500, '写得短');
+  ok(all.includes('他选了「快速」') && !all.includes('他选了「详细」') && !all.includes('<追问>') && !all.includes('前面答的') && all.includes('what is the recoverable amount'), '按快速答、不给追问、不带上文');
 }
 // 版式：两家说的是同一套（公式写成 ```公式、不写 LaTeX、表格最多 3 列、引用用 >）；只有「详细」可以用 ### 小标题
 for (const id of ['chat_free', 'chat_note', 'chat_session', 'chat_course', 'chat_deep']) {
@@ -292,7 +299,7 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
     prep_pack: ['2–3 句', '最关键的 3 个', '2–4 条', '3–5 条', '15–35 个', '先后|顺序', 'the、and', '英式音标', '留空字符串', '例句'],
     word: ['上下文', '大白话', '英文句子'], pick_words: ['15–30 个', '顺序', 'the、and', '大白话', '课件里的原句'], ipa: ['RP', '留空字符串', '照抄原词', '不漏'], hardest: ['最难的 3 页', '概念最密、公式最多', '一句中文', '2 条'], level: ['easy', 'medium', 'hard', '15 个字以内'],
   };
-  eq(Object.keys(RULES).length, IDS.length - 1, '问这段录音和围绕笔记同一份规则，其他每条都要点名'); eq(sysOf('chat_session', chatP), sysOf('chat_note', chatP));
+  eq(Object.keys(RULES).length, IDS.length - 2, '问这段录音、老师刚才问了什么和围绕笔记同一份规则，其他每条都要点名'); eq(sysOf('chat_teacher', { ...chatP, mode: 'deep' }), sysOf('chat_note', { ...chatP, mode: 'fast', wantNext: false })); eq(sysOf('chat_session', chatP), sysOf('chat_note', chatP));
   // 让学生换范围时，说的是这个聊天框菜单上真有的那一项（课程页叫「整门课」，没有「整节课」）
   for (const home of ['整节课', '全部资料', '整门课']) ok(sysOf('chat_free', { ...chatP, home }).includes('把分析范围换回「' + home + '」再问'), 'chat_free 没按 ' + home + ' 说');
   // 挑几节课细读：给的是逐句转写，不再说「搜到的片段」「录音原话里没搜到」；引用的写法照旧
@@ -305,15 +312,15 @@ C.TASKS.forEach(t => t.schema && walk(t.schema, t.id));
 
   /* ---------- 覆盖：写字的功能都走 AI.write，每一处都带着自己的编号 ---------- */
   const all = fs.readdirSync(REPO).filter(f => /\.js$/.test(f));
-  const calls = all.flatMap(f => repo(f).split('\n').map((l, i) => [f, i + 1, l]).filter(x => (f === 'ai.js' ? /await write\('/ : /AI\.write\((?:'|deeper)/).test(x[2])));
-  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (now.id !== 'claude') { if (now.spare) swap(); return AI.deepseekStream(ds); }", 'return AI.deepseekStream(ds);', "return g.ds ? AI.deepseekStream(ds) : AI.write(deeper ? 'chat_deep' : 'chat_' + kind, () => ({"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
+  const calls = all.flatMap(f => repo(f).split('\n').map((l, i) => [f, i + 1, l]).filter(x => (f === 'ai.js' ? /await write\('/ : /AI\.write\((?:'|g\.recentOnly)/).test(x[2])));
+  eq(all.flatMap(f => repo(f).split('\n').map((l, i) => `${f}:${i + 1} ${l.trim()}`).filter(l => /deepseekStream\(/.test(l) && !/async function deepseekStream/.test(l))).map(l => l.replace(/^\S+ /, '')), ["if (now.id !== 'claude') { if (now.spare) swap(); return AI.deepseekStream(ds); }", 'return AI.deepseekStream(ds);', "return g.ds ? AI.deepseekStream(ds) : AI.write(g.recentOnly ? 'chat_teacher' : deeper ? 'chat_deep' : 'chat_' + kind, () => ({"], '有地方绕过 AI.write 直接调了 DeepSeek：选 Claude 时那里不会换过去');
   // 唯一的例外：Claude 出错时学生自己点「用 DeepSeek 重答」。只有那个按钮会带 ds，而且配了 DeepSeek 的 key 才有这个按钮
   ok((repo('study.js').match(/ds: true/g) || []).length === 2 && repo('study.js').includes("else if (act === 'redo-ds') redoLast({ ds: true });") && /dsReady\(\) \? '<button[^>]*data-act="redo-ds"/.test(repo('study.js')), '除了「用 DeepSeek 重答」，别处不许带 ds');
   // 按出现顺序写明每一处归哪条管；多一处、少一处都会报错
   const OWNER = { 'ai.js': ['ocr', 'study', 'prep_pack', 'ipa', 'page_points'], 'app.js': ['notes', 'notes', 'insert', 'recap', 'confused'], 'study.js': ['chat_*', 'my_notes', 'doc_translate', 'doc_explain', 'word', 'pick_words', 'hardest', 'level', 'confused_list', 'exam_marks', 'topics'], 'brief.js': ['brief'], 'catchup.js': ['catchup'], 'export.js': ['handout'] };
   for (const [f, ids] of Object.entries(OWNER)) { eq(calls.filter(x => x[0] === f).length, ids.length, f + ' 里的调用处数量变了，看看是不是多了新功能：' + calls.filter(x => x[0] === f).map(x => x[1]).join(' ')); 
-    calls.filter(x => x[0] === f).forEach((x, i) => ok(ids[i] === 'chat_*' ? x[2].includes("write(deeper ? 'chat_deep' : 'chat_' + kind,") : x[2].includes(`write('${ids[i]}',`) && C.get(ids[i]), `${f}:${x[1]} 应该用 ${ids[i]}`)); }
-  eq([...new Set(Object.values(OWNER).flat())].filter(x => x !== 'chat_*').length + 5, IDS.length, '每条提示词都有用处（问 AI 一处对应 5 条）');
+    calls.filter(x => x[0] === f).forEach((x, i) => ok(ids[i] === 'chat_*' ? x[2].includes("write(g.recentOnly ? 'chat_teacher' : deeper ? 'chat_deep' : 'chat_' + kind,") : x[2].includes(`write('${ids[i]}',`) && C.get(ids[i]), `${f}:${x[1]} 应该用 ${ids[i]}`)); }
+  eq([...new Set(Object.values(OWNER).flat())].filter(x => x !== 'chat_*').length + 6, IDS.length, '每条提示词都有用处（问 AI 一处对应 6 条）');
   pass.push(`覆盖：仓库里 ${calls.length} 处调用都有对应的提示词`);
 
   /* 注释和 where 里的行号是 2.9.0 的，接线以后都往后移了：要找就按名字找，所以这些名字得还在 */

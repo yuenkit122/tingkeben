@@ -25,7 +25,7 @@ const ClaudePrompts = (() => {
   /* 四档模型，按「要动多少脑子、等不等得起」分：
        main   要想明白、写得好的：笔记、问 AI、速览、重点和测验、讲义……
        plain  照着材料搬、不用怎么想的：课件翻译、识图、标难度、挑词、音标。便宜一半，也快
-       fast   上课等不起的：课上没跟上、查单词。只有 Haiku 能关掉思考，一问就出字；课堂翻译也固定用它（型号写在 ai.js 的 POOL 里）
+       fast   上课等不起的：课上没跟上、「老师刚才问了什么」、查单词。只有 Haiku 能关掉思考，一问就出字；课堂翻译也固定用它（型号写在 ai.js 的 POOL 里）
        deep   问 AI 的「深入」：和 main 同一个型号，差别在想得更久
      每条任务想多深（effort）写在各自那一行 */
   const MODELS = { main: 'claude-opus-5-6', plain: 'claude-sonnet-5-6', fast: 'claude-haiku-5-5', deep: 'claude-opus-5-6' };
@@ -507,6 +507,7 @@ ${full ? CHAT_CITE_READ : CHAT_CITE_FOUND}
     if (p.wantNext) out.push(CHAT_NEXT);
     return out.join('\n\n');
   }
+  const quickOf = p => Object.assign({}, p, { mode: 'fast', wantNext: false, history: [] });
   function buildChat(kind, p) {
     p = p || {};
     // 让读资料、但一点资料都没有：和现在一样（ai.js:837）当直接聊处理
@@ -906,7 +907,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
       system: p => chatSystemText('free', p), build: p => buildChat('free', p),
     },
 
-    /* 问 AI · 围绕笔记 / 工作台（也管「老师刚才问了什么」）
+    /* 问 AI · 围绕笔记 / 工作台
        改了什么：材料从 system 挪到第一条消息并标明是资料；正在看的页、最近几句挪到最后一条消息，翻一页不会让整份材料重读；
          「最多 3 点」和「考考我」「总结」原来打架，写明例外；识别错的关键数字要提醒回听；考试和作业信息只认写明的，没有时告诉他去哪确认。
          盲评后改了一处：一次问好几件事时分开答，别全挤进第一句。
@@ -916,6 +917,15 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
       id: 'chat_note', where: 'ai.js:848 chatSystem（读资料）+ study.js:3069 + study.js:2745 NEXT_ASK',
       tier: 'main', effort: 'low', maxTokens: 6000, deep: CHAT_MORE,
       system: p => chatSystemText('note', p), build: p => buildChat('note', p),
+    },
+
+    /* 问 AI ·「老师刚才问了什么？」（快档）
+       老师点了人在等，或者马上要讲下一页了：要的是第一个字快，所以用快档、关掉思考，也不看他选的「详细 / 深入」。
+       材料只有老师最近一两分钟的话、正在看的那页课件、笔记开头，全在 tail 里；上文不带。规则和围绕笔记那条同一份。 */
+    {
+      id: 'chat_teacher', where: 'study.js:4047 runQuick 的 teacher（以前走 chat_note）',
+      tier: 'fast', effort: 'low', thinking: { type: 'disabled' }, maxTokens: 1500,
+      system: p => chatSystemText('note', quickOf(p)), build: p => buildChat('note', quickOf(p)),
     },
 
     /* 问 AI · 问这段录音
@@ -939,7 +949,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
 
     /* 问 AI · 深入回答（Opus）
        同一份规则，只把篇幅那段换成「详细」。参数多一个 kind：'free' | 'note' | 'session' | 'course'，和当前聊天框一致。
-       缓存按模型分开存，快速和深入来回切会各存一份，第一次切换时材料要整份重读。
+       型号和主力档一样也读不到对方的缓存：想多深（effort）一变，材料那一段缓存就作废。所以一段对话里从快速换到深入，第一次材料要整份重读，按全价算。
        谁解析输出：和对应的那一种聊天一样。 */
     {
       id: 'chat_deep', where: 'study.js:3069 的「详细思考模式」',
@@ -1124,7 +1134,7 @@ en 照抄原词，一个字母都不改，程序靠它对回去。按给的顺�
     },
 
     /* 补音标（JSON）
-       改了什么：说明为什么宁可留空（他会照着跟读）；词组怎么标；en 必须原样照抄，程序用它对回原来的词。上限 2000 → 8000，60 个词原来可能写一半被截断。不赶时间、标错了会练错，所以用主力档。
+       改了什么：说明为什么宁可留空（他会照着跟读）；词组怎么标；en 必须原样照抄，程序用它对回原来的词。上限 2000 → 8000，60 个词原来可能写一半被截断。照着标就行，不用怎么想，所以用 plain 那一档。
        参数：words（英文词数组）
        谁解析输出：ai.js:826 按 en 的小写对回去，app.js:5038 写进术语表；对不上或为空的跳过。 */
     {

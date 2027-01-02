@@ -558,6 +558,37 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
   }
   console.log('OK 中途卡住 5 秒换下一家并翻完；只用 DeepSeek 时不提前放弃');
 
+  // 10b. 几家都在歇：按最近一家还要歇多久等（waitMs），不翻倍；满一分钟才说一声，之后每分钟一次。转写也断着时不说
+  {
+    const errs = [], st = []; let busy = true;
+    const t = live(FAST, o => { if (busy) throw Object.assign(new Error('都在歇'), { status: 429, waitMs: 2500 }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin({ onError: (m, k) => errs.push(k + m), onStatus: x => st.push(x) });
+    s.onFinalText('First sentence here.'); await settle(); assert.equal(s.gap, 2500);
+    await t.advance(56e3); assert.equal(s.gap, 2500, '空等不翻倍'); assert.equal(s.segments[0].status, 'pending', '句子一直留在队列里'); assert.equal(errs.length, 0);
+    await t.advance(6e3); assert.equal(errs.length, 1); assert.match(errs[0], /^slow翻译服务暂时受限/); await t.advance(60e3); assert.equal(errs.length, 2, '一分钟一次');
+    busy = false; await t.advance(2600); assert.equal(s.segments[0].status, 'done', '最近一家一歇完就翻出来'); assert.equal(st.at(-1), 'live'); s.closed = true;
+    const off = live(FAST, () => { throw Object.assign(new Error('连不上'), { status: 429, offline: true, waitMs: 5000 }); }), said = [], v = off.begin({ onError: m => said.push(m) }); v.connectionStatus = 'reconnecting';
+    v.onFinalText('First sentence here.'); await settle(); await off.advance(130e3); assert.equal(said.length, 0, '转写也断着：那边有自己的提示，不说两遍'); v.connectionStatus = 'live'; await off.advance(6e3); assert.match(said.join(), /翻译服务连不上/); v.closed = true;
+  }
+  // 10c. 对方太忙（529）：先算没翻成、不挡后面的；又翻得出来了自动补，每句最多补两次；连着两次都忙，状态说「忙」
+  {
+    const st = [], down = new Set([1, 2]);
+    const t = live(FAST, (o, n) => { if (down.has(n)) throw Object.assign(new Error('忙'), { status: 529 }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin({ onStatus: x => st.push(x) });
+    s.onFinalText('First sentence here.'); await settle(); await t.advance(500); assert.equal(s.segments[0].status, 'failed'); assert.ok(!st.includes('busy'), '偶尔一次不说');
+    s.onFinalText('Second sentence here.'); await settle(); await t.advance(500); assert.equal(st.at(-1), 'busy', '连着两次：说一声对方忙');
+    s.onFinalText('Third sentence here.'); await settle(); await t.advance(3000); assert.ok(s.segments.every(g => g.status === 'done'), '又翻得出来了：前面没翻成的自己补上'); assert.equal(st.at(-1), 'live'); s.closed = true;
+    const only = o => o.items.some(i => /First/.test(i.en)), u = live(FAST, o => { if (only(o)) throw Object.assign(new Error('忙'), { status: 500 }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), v = u.begin();
+    for (const w of ['First', 'Second', 'Third', 'Fourth', 'Fifth']) { v.onFinalText(w + ' sentence here.'); await settle(); await u.advance(4000); }
+    assert.equal(v.segments[0].status, 'failed'); assert.equal(u.calls.filter(c => c.some(x => /First/.test(x))).length, 3, '同一句最多自动补两次'); assert.ok(v.segments.slice(1).every(g => g.status === 'done'), '不连累别的句子'); v.closed = true;
+  }
+  // 10d. key 被拒：提示能自己收（kind 是 tr），状态不再是绿的，翻出一句就报恢复
+  {
+    const errs = [], st = []; let bad = true;
+    const t = live(FAST, o => { if (bad) throw Object.assign(new Error('key 不对'), { status: 401 }); return { items: o.items.map(i => ({ id: i.id, zh: '译文' })) }; }), s = t.begin({ onError: (m, k) => errs.push(k), onStatus: x => st.push(x) });
+    s.onFinalText('First sentence here.'); await settle(); assert.deepEqual(errs, ['tr']); assert.equal(s.keyBad, true); bad = false; const n = st.length;
+    s.onFinalText('Second sentence here.'); await settle(); await t.advance(500); assert.equal(s.keyBad, false); assert.ok(st.length > n, '报一次状态，界面好把提示收起来'); s.closed = true;
+  }
+  console.log('OK 几家都在歇时按最近一家等、不翻倍；对方太忙没翻成的自动补翻，最多两次；key 被拒的提示改好就收');
+
   // 11. 真的 ai.js + 真的 live.js 连在一起：网「卡住」（请求发出去不回，被 4 秒超时掐掉）时句子放回队列，网好了自己翻出来。
   //     以前只用假的 translateBatch 抛 AbortError 测过，而 ai.js 实际抛的是包过的超时错误，那条重试从没生效
   {
@@ -587,7 +618,7 @@ const FAST = { ...BALANCED, translatePace: 'fast' };
     const pump = s.pump.bind(s); s.pump = () => pump().catch(() => {});
     s.onFinalText('First sentence here.'); await settle(20);
     await c.advance(25000, 20);
-    assert.equal(s.segments[0].status, 'pending', '网卡住时这一句还在排队，没有被判成翻译失败');
+    assert.notEqual(s.segments[0].status, 'failed', '网卡住时这一句还在排队（或者正在再试），没有被判成翻译失败');
     assert.ok(s.segments[0].netTries >= 1); assert.ok(st.includes('offline'), '状态写的是连不上');
     stuck = false;
     await c.advance(60000, 20);

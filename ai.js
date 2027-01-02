@@ -13,7 +13,11 @@ const AI = (() => {
     // Gemini 的 key 填错时回的是 400 + 一段英文，不是 401
     if (status === 400 && /api[ _]key/i.test(detail)) return `${provider} 不认这个 API key。去「设置」检查 key 有没有填错、有没有多复制空格。`;
     if (status === 401 || status === 403) return `${provider} 拒绝了这个 API key（${status}）。去「设置」检查 key 是否正确、是否已开通。${detail ? '\n' + detail : ''}`;
-    if (status === 402) return `${provider} 账户余额不足（402），充值后再试。`;
+    if (status === 402) {
+      // 本来就是 Claude 没额度才换过来顶的：两家都要说，不然只看到 DeepSeek 没钱，会以为是 DeepSeek 的事
+      const st = provider === 'DeepSeek' ? textAI().spare : '';
+      return !st ? `${provider} 账户余额不足（402），充值后再试。` : `${Claude.spent()}，顶着的 DeepSeek 也没余额了。${st === 'cap' ? '给 DeepSeek 充值，或者去设置把 Claude 的每月上限调高，就能继续。' : '给其中一家充值就能继续。'}`;
+    }
     if (status === 429) return `${provider} 请求太频繁或额度用完（429），等一会儿再试。${detail ? '\n' + detail : ''}`;
     if (status === 404) return `${provider} 找不到这个模型（404）。去「设置」换一个模型名。${detail ? '\n' + detail : ''}`;
     return `${provider} 出错（${status}）：${detail || '未知错误'}`;
@@ -92,12 +96,12 @@ const AI = (() => {
      ds      给 DeepSeek 的整份参数，原样交给 deepseekStream（选 DeepSeek 时和 2.9.0 一字不差）。
              回调、signal、purpose 两家共用这里面的；提示词、json、maxTokens、thinking 是 DeepSeek 自己的，Claude 那边写在提示词文件里
      Claude 一个字还没写就说没额度了：这一次马上改由 DeepSeek 写，不用再点一遍。写到一半的不换（写好的字会突然没了）；别的出错照旧报出来，不换。
-     ds.onSwitch(现在写的是谁，同 writer())：DeepSeek 顶替 Claude 时，发请求之前叫一次，署名、进度文字、ds 里的字段都可以在里面改。
+     ds.onSwitch(现在写的是谁，同 writer()，多一个 held：额度没用完、只是别的请求占着位置)：DeepSeek 顶替 Claude 时，发请求之前叫一次，署名、进度文字、ds 里的字段都可以在里面改。
      一开头就在顶替的也会叫：调用方先看了用哪家、过一会儿才发，这中间可能刚好换了 */
   async function write(id, params, ds) {
-    const swap = () => {
+    const swap = e => {
       if (ds.signal && ds.signal.aborted) throw Object.assign(new Error('已取消'), { name: 'AbortError' });
-      try { if (ds.onSwitch) ds.onSwitch(writer('deepseek')); } catch (e) {}   // 页面那边画界面出错，不能连累这次写作
+      try { if (ds.onSwitch) ds.onSwitch(Object.assign(writer('deepseek'), { held: !!(e && e.held) })); } catch (err) {}   // 页面那边画界面出错，不能连累这次写作
     };
     const now = textAI();
     if (now.id !== 'claude') { if (now.spare) swap(); return AI.deepseekStream(ds); }
@@ -105,7 +109,7 @@ const AI = (() => {
     try { return await Claude.run(id, typeof params === 'function' ? params() : params, { onText, onThinking, onAlive, onFinish, signal, purpose }); }
     catch (e) {
       if (!(e.capped || e.out) || String(e.partial || '').trim() || !String(Settings.load().deepseekKey || '').trim()) throw e;
-      swap();
+      swap(e);
     }
     return AI.deepseekStream(ds);
   }
@@ -258,7 +262,7 @@ const AI = (() => {
         // Claude 没额度了、DeepSeek 又没接上的，也整份交给 Gemini，不用再点一遍。账号没开权限这些也是 400：那是账号的事，直接告诉用户，别不声不响地换一家
         const spent = !!(e.out || e.capped);
         if (s.geminiKey && (spent || ((from === 1 || swapped) && [400, 404, 415, 422].includes(e.status) && !e.account))) {
-          if (e.provider === 'claude' && typeof toast === 'function') toast(`Claude ${spent ? '没额度了，' : '没读成'}「${name || '这份课件'}」${spent ? '' : '，这份'}改用 Gemini 识别。`, 6000);
+          if (e.provider === 'claude' && typeof toast === 'function') toast(`Claude ${e.held ? '这个月的上限快到了，' : spent ? '没额度了，' : '没读成'}「${name || '这份课件'}」${spent ? '' : '，这份'}改用 Gemini 识别。`, 6000);
           return { text: await geminiOcr(blob, mimeType), pages: null };
         }
         throw e;
@@ -328,7 +332,7 @@ const AI = (() => {
   // 给「这节课的速度」记数（live.js 提供，没有就算了）。记数出错不能影响翻译
   const note = (name, value) => { try { globalThis.LivePerf?.note(name, value); } catch (e) {} };
   const recent = {}, recentTok = {}, cooldown = {}, strikes = {}, slow = {};
-  const restedAs = {}, gone = {};      // 歇着的是哪个「型号 + key」（只在内存里）；是不是因为型号下架才歇的
+  const restedAs = {}, gone = {}, dayOut = {};   // 歇着的是哪个「型号 + key」（只在内存里）；是不是因为型号下架、今天的额度用完才歇的
   const netCooled = new Set();         // 因为连不上才歇着的几家：网一回来就能放出来（netBack）
   const modelOf = (p, s) => String((p.modelField && s[p.modelField]) || '').trim() || p.defModel || (!flag('quota') && p.oldModel) || '';
   const sigOf = (p, s) => modelOf(p, s) + '\n' + String(s[p.keyField] || '').trim();
@@ -340,26 +344,28 @@ const AI = (() => {
      · 型号下架 / 名字写错（404）→ 6 小时，再撞多少次都一样。用户改了型号或 key 马上能用，见 resting()
      · 太慢或其他错误 → 20 秒、40 秒、80 秒、最多 2 分钟。以前固定 20 秒，这家一直慢的话每隔二十多秒就白等一次 4 秒 */
   const wordsOf = e => [e.message, e.raw, e.detail].filter(Boolean).join(' ');   // detail 是 Claude 那边的英文原文
+  const isDaily = e => e.status === 429 && /per[ _-]?day|daily|\b[RT]PD\b/i.test(wordsOf(e));   // 说的是「今天的额度用完」
   // 型号真的没了：要接口自己说「没有这个 model」才算。校园网登录页、网关吐出来的「404 Not Found」网页不算，照别的出错歇一会儿就再试
   const isGone = e => e.status === 404 && flag('quota') && /\bmodels?\b/i.test(e.raw != null ? (/^\s*[[{]/.test(e.raw) ? e.raw : '') : e.detail || '');
   function rest(p, e) {
+    // 付费的 Claude 限流：每次都按它说的时间歇。越歇越久是给免费额度准备的，用在它身上，限流早就过去了还在干等
+    if (p.kind === 'claude' && e.status === 429 && e.wait != null) return Math.min(60, Math.max(5, Math.ceil(e.wait))) * 1000 + 1000;
     // 限流和「太慢 / 出错」分开数：一家先慢了两次、再碰上一次普通的每分钟限流，不该直接停半小时
     if (e.status === 429) {
       const n = strikes[p.id] = (strikes[p.id] || 0) + 1;
       // 「每天」的标记常常只在原始报错里（Gemini 写在 quotaId：…PerDay…；Groq 写 tokens per day (TPD)），所以连原文一起看
       const text = wordsOf(e);
-      if (/per[ _-]?day|daily|\b[RT]PD\b/i.test(text)) return 6 * 3600e3;
+      if (isDaily(e)) return 6 * 3600e3;
       // 对方明说多少秒后再试，就按它说的来（Gemini：retry in 36s；Groq：try again in 7.66s）
       const asked = /(?:retry|try again) in (\d+(?:\.\d+)?)\s*s/i.exec(text);
       if (n === 1 && asked && +asked[1] <= 120) return Math.ceil(+asked[1]) * 1000 + 1000;
-      if (n === 1 && e.wait != null && e.wait <= 120) return Math.ceil(e.wait) * 1000 + 1000;   // Claude 把秒数写在响应头里
-      return [60e3, 300e3, 1800e3][n - 1] || 6 * 3600e3;
+      return p.kind === 'claude' ? (n === 1 ? 60e3 : 300e3) : [60e3, 300e3, 1800e3][n - 1] || 6 * 3600e3;
     }
     if (isGone(e)) return 6 * 3600e3;
     const n = slow[p.id] = (slow[p.id] || 0) + 1;
     return Math.min(20e3 * 2 ** (n - 1), 120e3);
   }
-  function cool(p, ms, as) { cooldown[p.id] = Date.now() + ms; restedAs[p.id] = as; gone[p.id] = false; }
+  function cool(p, ms, as) { cooldown[p.id] = Date.now() + ms; restedAs[p.id] = as; gone[p.id] = dayOut[p.id] = false; }
   // 还在歇着吗。歇着的时候用户换了型号或 key，就当没歇过：不然改好了还要再等 6 小时
   function resting(p, s) {
     if (!((cooldown[p.id] || 0) > Date.now())) return false;
@@ -434,6 +440,10 @@ const AI = (() => {
     if (mode !== 'deepseek' && canUse(POOL.find(p => p.kind === 'claude'), 900, s)) return true;
     return mode === 'pool' && freeLeft(s) >= 1000 && POOL.filter(p => !p.paid && canUse(p, 900, s)).length >= 2;
   }
+  // 这家免费的今天用不了了：对方说今天的额度用完，或者本机数到了每天的次数
+  const doneToday = (p, s) => !p.paid && ((!!dayOut[p.id] && resting(p, s)) || (tally(usage(), p)[p.id] || 0) >= p.rpd * 0.97);
+  // 都在歇的时候，最近一家还要多久（毫秒）：录音页按它等，不用自己越猜越久。没在歇、只是这一分钟的次数用满了的，过几秒再看
+  const soonest = (on, s) => Math.max(1000, Math.min(5000, ...on.map(p => (resting(p, s) ? cooldown[p.id] - Date.now() : 5000))));
   // 网回来了：因为连不上才歇着的几家马上放出来。真限流（429）的不在这个名单里，照旧歇着
   function netBack() {
     for (const id of netCooled) { cooldown[id] = 0; slow[id] = 0; }
@@ -468,14 +478,23 @@ const AI = (() => {
   const canTranslate = opts => !translateBlocker(opts);
   /* Claude 没额度（或者没填 key）、别家也顶不上：差什么说什么，填了的不再叫人填。报错和界面上的弹窗都用它。
      正在录音时（只有录音页传 hedge）那个开关是开录时定下的，关掉了也要下一次录音才算数，见 live.js */
+  const dsFix = (s, opts) => {
+    const ds = !!s.deepseekKey?.trim(), off = blockClassDeepSeek(opts, s);
+    return [ds ? '' : '填一个 DeepSeek key', off ? '关掉「课堂翻译不用 DeepSeek」' + (opts.hedge ? '（重新开始录音后生效）' : '') : ds ? '把模型池里的 DeepSeek 打开' : ''].filter(Boolean).join('、');
+  };
   function noBackup(s = Settings.load(), opts = { classroom: true }) {
     const ds = !!s.deepseekKey?.trim(), off = blockClassDeepSeek(opts, s), only = s.translateProvider === 'claude';
     const why = !only ? '别的翻译服务也没有能用的' : ds ? 'DeepSeek 又被「课堂翻译不用 DeepSeek」挡住了' : '也没填 DeepSeek key' + (off ? '，「课堂翻译不用 DeepSeek」还开着' : '');
-    const fix = [ds ? '' : '填一个 DeepSeek key', off ? '关掉「课堂翻译不用 DeepSeek」' + (opts.hedge ? '（重新开始录音后生效）' : '') : ds ? '把模型池里的 DeepSeek 打开' : ''].filter(Boolean).join('、');
-    return { head: Claude.spent(s) || (only ? '翻译选了「只用 Claude Haiku」，但还没填 Claude 的 API key' : 'Claude 现在用不了'), why, fix: fix + (only ? '，或者把翻译方式改成模型池' : '，或者填一个免费翻译服务的 key（Gemini 的免费 key 就行）') };
+    return { head: Claude.spent(s) || (only ? '翻译选了「只用 Claude Haiku」，但还没填 Claude 的 API key' : 'Claude 现在用不了'), why, fix: dsFix(s, opts) + (only ? '，或者把翻译方式改成模型池' : '，或者填一个免费翻译服务的 key（Gemini 的免费 key 就行）') };
   }
   // gone：等多久都没用，录音页把句子留在队列里、提醒只弹一次，改好设置（或者额度回来了）就接着翻，见 live.js 的 pumpLoop
   const noBackupError = (s, opts, status) => { const b = noBackup(s, opts); return Object.assign(new AIError(`${b.head}，${b.why}。去设置${b.fix}。`, status), { gone: true }); };
+
+  // 今天免费的都用完了，付费的又没有一家能接：要等到明天，和上面一样留在队列里，说清楚填什么就能接上
+  const freeDoneError = (s, opts) => {
+    const cl = typeof Claude !== 'undefined' && flag('classClaude'), spent = cl ? Claude.spent(s) : '', mine = spent || !cl ? '' : s.claudeKey?.trim() ? '打开「免费的忙不过来时用 Claude Haiku」' : '填一个 Claude key';
+    return Object.assign(new AIError(`今天免费的翻译额度用完了${spent ? '，' + spent : ''}。去设置${[mine, dsFix(s, opts)].filter(Boolean).join('，或者')}，就能接上。`, 429), { gone: true });
+  };
 
   /* 某一家这次没翻成：记账、定它歇多久。run 是这一批的账，as 是发出去时用的「型号 + key」，others() 问此刻还有没有别家能用 */
   function fault(run, p, e, as, others) {
@@ -489,10 +508,12 @@ const AI = (() => {
     if (again && e.status !== 429) return;   // 同一家的两份都没成（Haiku 自己陪自己跑）：算一次，不加倍罚
     // 只剩它一家能用、头一次超时或 5xx：只歇 3 秒。照常歇 20 秒的话，这 20 秒就一句中文都没有。
     // 条件一个都不能少：网卡住时每家都会超时，放宽了会很快把句子的三次机会用完
-    const alone = flag('lastOne') && (e.timeout || e.status >= 500) && run.ids.size === 1 && !slow[p.id] && !others();
+    // （前面试过的别家里有明确回了话的，比如 529，说明网是通的，这一家照样算「只剩它」）
+    const alone = flag('lastOne') && (e.timeout || e.status >= 500) && (run.ids.size === 1 || run.netFails < run.tried) && !slow[p.id] && !others();
     const ms = rest(p, e);           // 歇多久见 rest()
     cool(p, alone ? 3000 : ms, as);
-    gone[p.id] = isGone(e);
+    gone[p.id] = isGone(e); dayOut[p.id] = isDaily(e);
+    if (p.kind === 'claude' && e.status === 429) holdDraft();   // 正式翻译都被限流了：草稿让路
     if (e.status !== 429 && !alone && !gone[p.id]) run.slowed.push(p);
   }
   function worked(run, p) {
@@ -646,9 +667,11 @@ const AI = (() => {
     if (lastErr && lastErr.status !== 429) throw lastErr;
     if (!list.some(p => enabled(p, s)) && list.some(p => p.kind === 'claude') && /cap|out/.test(classClaude(s))) throw noBackupError(s, opts, 403);
     if (!list.some(p => enabled(p, s))) throw new AIError('还没有可用的翻译模型，请到设置检查模型开关和 API key。', 401);
+    if (!onlyDs && on.every(p => doneToday(p, s))) throw freeDoneError(s, opts);
+    const waitMs = soonest(on, s);
     // 刚才每一家都连不上、现在都在歇：不是额度的事。状态码照旧是 429（各处照旧「等一会儿再试」），多带一个 offline 记号，界面上才不会写成「限流」
-    if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true });
-    throw new AIError('可用的翻译服务暂时受限' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429);
+    if (!lastErr && netDownUntil > Date.now()) throw Object.assign(new AIError('翻译服务暂时连不上，可能是断网了。过一会儿再试', 429), { offline: true, waitMs });
+    throw Object.assign(new AIError('可用的翻译服务暂时受限' + (lastErr ? '（' + lastErr.message.slice(0, 80) + '）' : ''), 429), { waitMs });
   }
 
   const OUT_FORMAT = `
@@ -853,6 +876,15 @@ const AI = (() => {
   /* 草稿翻译：句子还没说完就先翻已经说出来的部分（灰色字幕）
      免费模式用 Chrome 内置翻译；Claude Haiku 和 DeepSeek 更准。选了 Claude Haiku 但没填 key、没额度时，按 DeepSeek 那一档走 */
   let draftRest = 0;   // Haiku 说忙、限流：到这个时间之前不出草稿。只管草稿，正式翻译照常
+  // 碰到过限流（10 分钟内）：说明这个账号每分钟的次数不多，草稿和正式翻译加起来快到 35 次就先停一分钟草稿，把次数留给正式翻译
+  let tightAt = 0, draftSent = [];
+  const holdDraft = () => { tightAt = Date.now(); draftRest = tightAt + 60e3; };
+  function draftRoom() {
+    const now = Date.now(), fresh = t => now - t < 60e3;
+    draftSent = draftSent.filter(fresh);
+    if (now - tightAt < 600e3 && draftSent.length + (recent.claude || []).filter(fresh).length >= 35) { draftRest = now + 60e3; return false; }
+    draftSent.push(now); return true;
+  }
   // 选了 Claude Haiku 的草稿这会儿归谁：'claude' | 'rest' 先停一会儿 | 'deepseek'
   const draftBy = (s = Settings.load()) => (!flag('classClaude') || typeof Claude === 'undefined' || Claude.state(s) !== 'ok' ? 'deepseek' : Date.now() < draftRest ? 'rest' : 'claude');
   async function translateDraft(opts) {
@@ -886,6 +918,7 @@ const AI = (() => {
   }
   // 忙就停一会儿，不排队重试：下一秒又有新的草稿了
   async function translateDraftClaude(opts) {
+    if (!draftRoom()) return '';
     try {
       const out = await Claude.send({
         model: 'claude-haiku-5-5', max_tokens: 200, stream: true, thinking: { type: 'disabled' }, output_config: { effort: 'low' },
@@ -893,7 +926,8 @@ const AI = (() => {
       }, { purpose: 'draft', signal: opts.signal, retries: 0, emptyOk: true, onText: t => opts.onPartial?.(t.trim()) });
       return out.trim();
     } catch (e) {
-      if (!e.out && (e.status === 429 || e.status === 529)) draftRest = Date.now() + 60e3;
+      if (!e.out && e.status === 429) holdDraft();
+      else if (!e.out && e.status === 529) draftRest = Date.now() + 60e3;
       throw e;
     }
   }

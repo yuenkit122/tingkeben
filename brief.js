@@ -215,18 +215,20 @@ const Brief = (() => {
       if (typeof document !== 'undefined' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('tkb-brief', { detail }));
     } catch (e) {}
   }
-  const noJob = () => { const j = { phase: () => j, len: () => j, sub: () => j, done: () => j }; return j; };
+  const noJob = () => { const j = { phase: () => j, think: () => j, len: () => j, sub: () => j, done: () => j }; return j; };
   // 这么久连接上一点动静都没有：当作连接挂住了，自己停下（不然卡片会永远停在「正在整理」）。
   // AI 服务忙的时候会先发一阵「还在排队」的心跳、或者先输出思考内容，这些都算动静，不会被误当成挂住
   const QUIET_MS = 45000;
   const HARD_MS = 240000;   // 一直有动静但这一次请求 4 分钟还没写完：也停下，不无限等。每发一次请求各算各的（太长少带一些重试、写不完换精简版重试，都会再等一轮）
+  // 用 Claude 时放宽：它一定会先想一会儿，一般要一两分钟；写 JSON 时两次动静之间也可能隔三十秒。掐早了钱照样花，东西没拿到
+  const QUIET_CLAUDE = 120000, HARD_CLAUDE = 360000;
   const MAX_OUT = 8000;     // 输出上限（按实际写出来的字数计费，上限高不多花钱）；4000 时长课偶尔写不完
   const TIMED_OUT = '等太久没有回应，已经停下，没有改动原来的速览。可能是网络不好，也可能是 AI 服务正忙，过一会儿再点一次试试';
   const CUT_OFF = '这节课内容太多，速览写到一半被截断了（换成精简版又试了一次，还是没写完），没有改动原来的速览。过一会儿再点一次试试';
   const ctls = new Map();   // 录音 id → { stop() }：给「停止」按钮用
   /* 看门狗：外面取消、点了停止、或者太久没有新字，都把这次请求掐掉。lost 只会 reject，用来和请求赛跑 */
   function watchdog(id, outer) {
-    let timer = null, hard = null, late = false, off = null, kill = null;
+    let timer = null, hard = null, late = false, off = null, kill = null, slow = false;
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const abortErr = () => { const e = new Error('已取消'); e.name = 'AbortError'; return e; };
     const lost = new Promise((_, reject) => { kill = why => { try { ctl && ctl.abort(); } catch (e) {} reject(why); }; });
@@ -238,13 +240,14 @@ const Brief = (() => {
     const feed = () => {
       if (typeof setTimeout !== 'function') return;
       if (timer) clearTimeout(timer);
-      timer = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, QUIET_MS);
+      timer = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, slow ? QUIET_CLAUDE : QUIET_MS);
     };
-    // 每发一次请求调一次：两个表都从头算。4 分钟不是几次请求加起来的总数——换精简版重试的那一次要是只剩前一次用剩的时间，多半刚开始就被掐掉，白花一次钱
+    // 每发一次请求调一次：两个表都从头算，等多久看现在用哪家。4 分钟不是几次请求加起来的总数——换精简版重试的那一次要是只剩前一次用剩的时间，多半刚开始就被掐掉，白花一次钱
     const arm = () => {
       if (typeof setTimeout !== 'function') return;
       if (hard) clearTimeout(hard);
-      hard = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, HARD_MS);
+      slow = who().id === 'claude';
+      hard = setTimeout(() => { late = true; kill(new Error(TIMED_OUT)); }, slow ? HARD_CLAUDE : HARD_MS);
       feed();
     };
     const w = {
@@ -269,14 +272,16 @@ const Brief = (() => {
       let cut = false;   // 最近一次请求是不是写到输出上限被掐断了
       const ask = (budget, compact) => {
         job.phase('正在整理这节课的速览', .05, .95, { expectLen: 1800, expectSec: 20 });
+        let thought = false;
         const p = prompt(cur, course, budget, compact);
         cut = false;
         dog.arm();
         return Promise.race([AI.write('brief', () => material(cur, course, budget, compact), {
           system: p.system, user: p.user, json: true, thinking: false, maxTokens: MAX_OUT, purpose: 'brief', signal: dog.signal,
-          onText: t => { dog.feed(); job.len(String(t || '').length); },
+          onThinking: t => { dog.feed(); thought = true; job.think(t, '正在读转写、理清思路', .05, .4, 1800); },   // 只有 Claude 会先想
+          onText: t => { dog.feed(); if (thought) { thought = false; job.phase('正在写速览', .4, .95, { expectLen: 1800 }); } job.len(String(t || '').length); },
           onAlive: dog.feed,
-          onSwitch: dog.arm,   // Claude 没额度，换 DeepSeek 从头写：时间也从头算
+          onSwitch: () => { thought = false; dog.arm(); },   // Claude 没额度，换 DeepSeek 从头写：时间也从头算
           onFinish: why => { cut = why === 'length'; },
         }), dog.lost]).catch(e => { if (dog.timedOut()) throw new Error(TIMED_OUT); throw e; });
       };
@@ -385,12 +390,12 @@ const Brief = (() => {
     if (!b && !usable(s)) return '';
     const key = hasKey();
     const err = error ? `<div class="brief-error">没整理成：${E(error)}</div>` : '';
-    const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，一般十几秒。可以先看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
+    const busyHtml = busy ? `<div class="brief-busy"><div data-job-slot="${E('brief:' + s.id)}"></div><span class="hint">正在整理这节课的速览，${who().id === 'claude' ? '一般一两分钟' : '一般十几秒'}。可以先看转写。</span><button type="button" class="btn small" id="bf-stop">停止</button></div>` : '';
     if (!b) {
       if (busy) return `<section class="card pad brief" id="s-brief">${busyHtml}</section>`;
       const ai = who(), spent = !key && ai.id === 'claude';   // Claude 填了 key、只是没额度，又没有 DeepSeek 顶：说清楚为什么、填什么
       const go = key ? '<button class="btn primary" id="bf-go">整理速览</button>' : `<a class="btn" href="#settings~ai">${spent ? '去设置填 DeepSeek key' : /Claude/.test(ai.need) ? '去设置里选好 AI、填 key' : '先去设置填 DeepSeek key'}</a>`;
-      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">${spark()}课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${spent ? E(ai.need) : ai.id === 'claude' ? '约花 0.2 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
+      return `<section class="card pad brief" id="s-brief"><div class="brief-empty"><div class="grow"><b class="brief-title">${spark()}课后速览</b><div class="hint">让 AI 把这节课整理成：一段总结、分段目录、重点、老师交代的作业和考试信息。${!key ? E(ai.need) : ai.id === 'claude' ? '用 Claude 整理，约花 0.1 到 0.2 美元' : '约花几分钱'}。</div></div>${go}</div>${err}</section>`;
     }
     const chapters = list(b.chapters), points = list(b.points), todos = list(b.todos), terms = list(b.terms), questions = list(b.questions);
     const off = busy ? ' disabled' : '';

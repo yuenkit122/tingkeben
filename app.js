@@ -20,11 +20,27 @@ const COLORS = ['#2C47A5', '#2B7A4B', '#B5532A', '#7A4BB0', '#A23B62', '#1F7A8C'
 const State = { courses: [], live: null, gens: new Map(), studyGens: new Set() };
 
 /* ---------- 小工具 ---------- */
-let toastTimer;
+let toastTimer, toastAt = 0, toastLong = false;
 function toast(msg, ms = 2800) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  toastAt = Date.now(); toastLong = ms >= 8000; placeToast();
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
+// 会压到问 AI 的输入框、生成窗口里「还不能生成」那行原因时，挪到它上面：不然刚打的字、发送按钮、原因都被盖住
+function placeToast() {
+  const t = $('#toast'); t.style.bottom = '';
+  if (t.hidden) return;
+  const a = t.getBoundingClientRect();
+  const hit = $$('.chat-in, #g-est').map(x => x.getBoundingClientRect()).filter(r => r.height && r.left < a.right && r.right > a.left && r.top < a.bottom + 10 && r.bottom > a.top - 10);
+  if (hit.length) t.style.bottom = Math.round(document.documentElement.clientHeight - Math.min(...hit.map(r => r.top)) + 10) + 'px';
+}
+/* 换页：上一页的提示条收掉，不然它说的事和眼前这一页对不上。两种留着：刚弹出来的（多半是「做好了」然后自动跳页）；
+   写明要停 8 秒以上的（额度用完、写到一半断了），不属于哪一页，没看完不能丢 */
+window.addEventListener('hashchange', () => {
+  const t = $('#toast'); if (t.hidden) return;
+  if (!toastLong && Date.now() - toastAt > 1000) { t.hidden = true; return; }
+  setTimeout(placeToast, 400);   // 新页面画出来以后再看一眼位置
+});
 // 一段录音有几句话：「这里断网了」「没有听出字」那种记号行不算
 const saidCount = s => ((s && s.segments) || []).filter(g => g && !g.gap && (g.en || g.zh)).length;
 const fmtTime = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
@@ -138,7 +154,7 @@ function keysReady() { const s = Settings.load(); return { gemini: !!s.geminiKey
 /* Claude 没额度时的一句话，没事时是空的。设置、开屏检查、主页、录音页都用它，话在 claude.js 里拼 */
 const claudeEmpty = s => Claude.spent(s);
 /* 写之前刚好没额度、换成 DeepSeek 写：进度条说一声，字数从头数（用在 AI.write 的 onSwitch 里） */
-const swapPhase = (job, w) => job.phase(`Claude 没额度了，改由 ${w.label} 来写`, 0, .05, { expectSec: 3 });
+const swapPhase = (job, w) => job.phase(w.held ? `离 Claude 这个月的上限很近了，这次先用 ${w.label} 写` : `Claude 没额度了，改由 ${w.label} 来写`, 0, .05, { expectSec: 3 }).sub('');
 
 /* ---------- 导航 ---------- */
 async function loadCourses() {
@@ -327,7 +343,11 @@ function homeHint(k) {
   // Claude key 填了、只是没额度，又没有 DeepSeek 顶：不能说成「还没配置」。记号带上日期，下个月再用完还会提醒
   const empty = k.notes ? '' : claudeEmpty();
   if (empty) items.push({ id: 'empty-' + Claude.budget().nextText, t: empty, s: '填一个 DeepSeek key，以后就能自动接上。', cta: '去设置', href: '#settings~ai' });
-  else if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
+  else if (Settings.load().newClaude && AI.textAI().id === 'claude') {
+    // 升级后自动改成先用 Claude 的（见 db.js 的 migrated6）：要花美元，得说一声
+    const b = Claude.budget();
+    items.push({ id: 'claude6', t: '现在默认用 Claude', s: `笔记、问 AI 这些${b.on ? `每月最多花 ${b.cap} 美元，用完${Settings.load().deepseekKey ? '自动换 DeepSeek' : '就停下来'}` : '按用量付美元'}。要改去「设置 → AI 和 API key」。`, cta: '去看看', href: '#settings~ai' });
+  } else if (!k.notes) items.push({ id: 'guide', t: '配置 AI 笔记', s: '手写与本地导入无需配置。', cta: '开始', act: 'guide' });
   if ((!k.notes && !empty) || !k.gemini) items.push({ id: 'key', t: 'AI 服务设置', s: `${!k.notes && !empty ? '生成笔记要 Claude 或 DeepSeek（有一个就行）' : ''}${!k.notes && !empty && !k.gemini ? '，' : ''}${!k.gemini ? '实时转写要 Gemini' : ''}。可在设置里配置。`, cta: '去设置', href: '#settings~ai' });
   if (!Sync.ready()) items.push({ id: 'sync', t: '云同步没开', s: '登录之后 Mac 和 iPad 的课程、笔记、录音会自动对上（没登录也能正常用）。', cta: '登录', act: 'login' });
   const pick = items.find(x => !done?.[x.id]);
@@ -337,6 +357,15 @@ function homeHint(k) {
     ${pick.href ? `<a class="btn small primary" href="${pick.href}">${esc(pick.cta)}</a>` : `<button class="btn small primary" data-hint-act="${pick.act}">${esc(pick.cta)}</button>`}
     <button class="btn small ghost" data-hint-x aria-label="不再提示">✕</button>
   </div>`;
+}
+
+/* 点了「标记重点」：按钮自己写上记在几分几秒，过一会儿变回来。不弹提示条：它正好压着最新那两行字幕。
+   按钮宽度先钉住，旁边的「没听懂」不会挪到手指底下 */
+function flashMark(btn, t, lead = '✓ ') {
+  if (!btn._word) { btn._word = btn.innerHTML; btn.setAttribute('aria-live', 'polite'); btn.style.width = btn.getBoundingClientRect().width + 'px'; btn.style.flex = 'none'; }
+  btn.classList.add('marked'); btn.textContent = lead + fmtTime(t);
+  clearTimeout(btn._tm);
+  btn._tm = setTimeout(() => { btn.innerHTML = btn._word; btn._word = null; btn.style.width = btn.style.flex = ''; btn.classList.remove('marked'); }, 1800);
 }
 
 /* 新手引导：4 步，做到哪一步记在本机（tingkeben.guide），关掉再打开接着做 */
@@ -1373,6 +1402,8 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       const sids = $$('#g-sess input:checked', box).map(i => i.value);
       const sChars = sessions.filter(s => sids.includes(s.id)).reduce((n, s) => n + (s.segments || []).reduce((m, g) => m + (g.en || '').length + (g.zh || '').length, 0), 0);
       const wan = (chars + sChars) / 10000;
+      const ai = AI.textAI();
+      if (!ai.ready) { $('#g-est', box).innerHTML = `还不能生成：<a href="#settings~ai">${esc(ai.need)}</a>`; $('#g-est a', box).onclick = () => close(); return; }
       $('#g-est', box).textContent = `用 ${p.label}（${p.name}）· 材料约 ${wan >= 1 ? wan.toFixed(1) + ' 万字' : Math.round(chars + sChars) + ' 字'}` + (o.length > 1 || (o.length && !o.includes('note')) ? ' · 只生成勾选的，不会多出别的' : '');
     };
     $$('input,select', box).forEach(i => i.addEventListener('change', est)); est();
@@ -1388,7 +1419,7 @@ async function generateModal({ course, preselect = [], sessionId = null, noteId 
       if (!o.includes('note') && !ids.length) { toast('只出重点 / 卡片 / 测验时要选课件（录音要先生成笔记）'); return; }
       // 没填 key、额度用完又没人顶：窗口留着，直接说差哪一步，别先建一份出错的笔记
       const ai = AI.textAI();
-      if (!ai.ready) { toast(`还不能生成：${ai.need}。弄好以后再点一次「开始生成」。`, 7000); return; }
+      if (!ai.ready) { est(); toast('还不能生成，原因写在按钮旁边'); return; }
       const title = $('#g-title', box).value.trim() || (sid ? '课堂笔记' : files.find(f => f.id === ids[0]).name.replace(/\.[^.]+$/, ''));
       const style = $('input[name=g-style]:checked', box).value;
       const extra = $('#g-extra', box).value.trim(); // 关窗之前先读，关了就读不到了
@@ -1510,7 +1541,7 @@ async function appendFromFiles(note, course, fileIds, after) {
     // 「这是续写」Claude 那边用 append 说，extra 里只留学生自己写的要求
     const text = await AI.write('notes', { ...mat, extra: note.extra || '', append: true }, {
       system: AI.NOTES_SYSTEM, user, purpose: 'notes', onSwitch: w => { writing = false; swapPhase(job, w); },
-      onThinking: t => { job.len(t.length).sub(`已思考 ${t.length} 字`); },
+      onThinking: t => { if (!writing) job.think(t, '正在读课件、理清思路', .05, .35, 4000); },
       onText: t => { if (!writing) { writing = true; job.phase('正在写笔记', .35, .98, { expectLen: 8000 }); } job.len(t.length).sub(`已写 ${t.length} 字`); },
     });
     let add = String(text || '').trim().replace(/^#\s[^\n]*\n+/, '');   // 去掉续写里多出来的一级大标题
@@ -1560,7 +1591,7 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   try {
     await setNoteSessions(note, noteSessionIds(note).concat(sessions.map(x => x.id)), { creating: !noteId, generating:true, append:true });
   } catch (e) { markLocalGen(note.id,false); toast('未能开始生成。' + e.message,6000); return null; }
-  const gen = { text: '', think: '', ctl: new AbortController(), listeners: new Set() };
+  const gen = { text: '', think: '', thought: false, ctl: new AbortController(), listeners: new Set() };
   State.gens.set(note.id, gen);
   // 进度条：连接 → 读课件思考 → 写笔记（按已写字数估算）
   const job = Jobs.start('note:' + note.id, '生成笔记：' + title);
@@ -1569,9 +1600,9 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
   let phase = 0;
   const ping = () => {
     if (gen.text && phase < 2) { phase = 2; job.phase('正在写笔记', .35, .98, { expectLen: expectWrite }); }
-    else if (gen.think && phase < 1) { phase = 1; job.phase('正在读课件、理清思路', .05, .35, { expectLen: 4000 }); }
+    else if (gen.thought && phase < 1) phase = 1;   // 开始想了就算，不看有没有字：Claude 平时不给看它想了什么
     if (phase === 2) job.len(gen.text.length).sub(`已写 ${gen.text.length} 字`);
-    else if (phase === 1) job.len(gen.think.length).sub(`已思考 ${gen.think.length} 字`);
+    else if (phase === 1) job.think(gen.think, '正在读课件、理清思路', .05, .35, 4000);
     gen.listeners.forEach(fn => fn());
   };
   job.phase('正在连接 ' + p.label, 0, .05, { expectSec: 3 });
@@ -1592,8 +1623,8 @@ async function startGeneration({ course, fileIds, sessionId, sessionIds, title, 
       const text = await AI.write('notes', { ...mat, hw, extraNotes }, {
         system: AI.NOTES_SYSTEM, user, signal: gen.ctl.signal, purpose: 'notes',
         // Claude 刚好没额度了，这份改由 DeepSeek 写：笔记上记的、进度条上写的都跟着改
-        onSwitch: w => { mine.model = w.label + ' ' + w.name; gen.think = ''; phase = 0; swapPhase(job, w); },
-        onThinking: t => { gen.think = t; ping(); },
+        onSwitch: w => { mine.model = w.label + ' ' + w.name; gen.think = ''; gen.thought = false; phase = 0; swapPhase(job, w); },
+        onThinking: t => { gen.think = t; gen.thought = true; ping(); },
         onText: t => { gen.text = t; ping(); },
       });
       res = Object.assign({ markdown: text, status: 'done', error: '' }, mine);
@@ -1800,7 +1831,7 @@ async function insertFromClass(note, course, sel, after) {
     const transcript = sessions.length ? Chat.fitTranscripts(sessions, 300000).text : '';
     const user = `课程：${course ? course.name : ''}\n笔记标题：${base.title}\n\n<笔记板块（最后一块是 #${list[list.length - 1].i}）>\n${noteTxt}\n</笔记板块>\n\n<学生标记的重点时间>\n${marks.join('\n') || '（没有）'}\n</学生标记的重点时间>\n\n<学生没听懂的地方>\n${cfs.join('\n') || '（没有）'}\n</学生没听懂的地方>\n\n<学生手写>\n${hw || '（没有）'}\n</学生手写>\n\n<学生课后补充的笔记（他自己记的，优先采用）>\n${sel.extra || '（没有）'}\n</学生课后补充的笔记>\n\n<录音转写>\n${transcript || '（没有）'}\n</录音转写>${refTxt ? `\n\n<课件原文（只做参考，对上术语和位置）>\n${refTxt}\n</课件原文>` : ''}`;
     let started = false;
-    const out = await AI.write('insert', { courseName: course ? course.name : '', title: base.title, noteTxt, lastNo: list[list.length - 1].i, marks, cfs, hw, extra: sel.extra, transcript, refTxt }, { system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onSwitch: w => { started = false; swapPhase(job, w); }, onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
+    const out = await AI.write('insert', { courseName: course ? course.name : '', title: base.title, noteTxt, lastNo: list[list.length - 1].i, marks, cfs, hw, extra: sel.extra, transcript, refTxt }, { system: INSERT_SYSTEM, user, thinking: false, maxTokens: 8000, purpose: 'recap', onSwitch: w => { started = false; swapPhase(job, w); }, onThinking: t => { if (!started) job.think(t, '正在对照笔记和课堂内容', .05, .35, 3000); }, onText: t => { if (!started) { started = true; job.phase('正在把课堂内容插进笔记', .35, .97, { expectLen: 3500 }); } job.len(t.length).sub(`已写 ${t.length} 字`); } });
     const ins = parseInserts(out, list);
     if (!ins.length) { toast('对照下来，笔记里都已经有了，没有要补的', 4000); return; }
     await flush();
@@ -2190,7 +2221,7 @@ async function renderRecap(note, course, pane, id, rerender) {
       const mat = recapMaterial(note, session);
       const out = await AI.write('recap', { courseName: course ? course.name : '', title: note.title, markdown: String(note.markdown || ''), ...mat }, {
         system: RECAP_SYSTEM, user: recapInput(note, course, mat), purpose: 'notes', onSwitch: w => { txt = ''; swapPhase(job, w); },
-        onThinking: t => job.len(t.length).sub(`已思考 ${t.length} 字`),
+        onThinking: t => { if (!txt) job.think(t, '正在理清这节课的逻辑', .02, .3, 3000); },
         onText: t => { if (!txt) job.phase('正在写复盘', .3, .98, { expectLen: 7000 }); txt = t; job.len(t.length).sub(`已写 ${t.length} 字`); const el = pane.isConnected && $('#rc-body', pane); if (el) el.innerHTML = md(t); },
       });
       const n = await DB.patch('notes', id, cur => {
@@ -2802,6 +2833,7 @@ const liveUI = {
       ids.forEach(id => State.live?.retry(id));
     };
     this.interim({ en: sess.draftEn, zh: sess.draftZh });
+    if (sess.notices?.passing) { sess.notices.other = ''; sess.notices.passing = false; }
     this.queue(box);
   },
   update(segs, fromIndex) {
@@ -2882,24 +2914,44 @@ const liveUI = {
     });
   },
   status(st) {
-    const el = $('#l-status'); if (!el) return;
-    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], offline: ['warn', '翻译连不上，稍后重试'], nosound: ['bad', '收不到声音'] };
-    const [cls, txt] = map[st] || ['mute', st];
-    el.className = 'pill ' + cls; el.textContent = txt;
-    // 连接恢复了：把「断开了，正在重连」那类横幅收起来。以前它会一直挂到下课，旁边却是绿色的「实时转写中」，两句话互相矛盾。
-    // 别的横幅（存不进本机、麦克风重新打不开等）不是连接的事，照旧留着
-    // 「收不到声音」那条（kind 是 mic）等声音回来了再收；「翻译暂时受限」（slow）等翻译恢复了收；「翻译翻不了」（tr）等又翻出来了再收
-    const err = $('#l-err');
-    if (err && ((st === 'live' && /^(link|slow)$/.test(err.dataset.kind || '')) || (err.dataset.kind === 'tr' && !State.live?.goneSaid) || (st !== 'nosound' && err.dataset.kind === 'mic'))) { err.hidden = true; err.dataset.kind = ''; }
+    const sess = State.live, n = sess?.notices || {};
+    // 已经解除的提示划掉：「收不到声音」（mic）等声音回来；「断开了，正在重连」（link）等连上；「翻译翻不了」（tr）、「翻译暂时受限」（slow）等翻译恢复。换线、重连成功不算翻译恢复
+    if (st !== 'nosound') delete n.mic;
+    if (st === 'live') delete n.link;
+    if (!sess?.goneSaid && !sess?.keyBad) delete n.tr;
+    if (!sess?.rateLimited) delete n.slow;
     const quiet = $('#l-quiet');
     if (st !== 'nosound' && quiet && quiet.dataset.kind === 'mic') { quiet.hidden = true; quiet.dataset.kind = ''; }
+    this.banner();
+    const el = $('#l-status'); if (!el) return;
+    // 听写好好的、翻译却停着：别写绿色的「实时转写中」
+    if (sess && /^(live|rotating)$/.test(st)) st = sess.goneSaid || sess.keyBad ? 'notr' : sess.rateLimited ? (sess.netHeld ? 'offline' : 'slow') : sess.busyRuns > 1 ? 'busy' : st;
+    const map = { connecting:['mute','连接中…'], live: ['ok', '实时转写中'], reconnecting: ['warn', '重新连接中…'], rotating: ['ok', '实时转写中'], error: ['bad', '转写已停止'], slow: ['warn', '翻译暂时限流'], busy: ['warn', '翻译服务忙，稍后补翻'], notr: ['warn', '翻译停了'], offline: ['warn', '翻译连不上，稍后重试'], nosound: ['bad', '收不到声音'] };
+    const [cls, txt] = map[st] || ['mute', st];
+    el.className = 'pill ' + cls; el.textContent = txt;
   },
-  // kind = 'link'：这条说的是「转写连接正断着」，连上以后自动收起（见上面的 status）；不传就一直留着
-  // 页面上看得到这条横幅，就不再弹提示条：同一句话说两遍，提示条还正好盖住最下面的字幕。在别的页面、或者工作台右栏关着时照旧弹
+  /* 横幅。还没解除的提示都记在这节课上（sess.notices），这里只管画：后来的盖不丢前面的，切走再回来也还在。
+     同时有好几条时只显示最要紧的：收不到声音 > 转写断线 > 翻译停了 > 翻译限流，它解除了就换成下一条。
+     没有分类的（存不进本机、麦克风重新打不开）另起一行，一直留着 */
+  banner() {
+    const el = $('#l-err'), n = State.live?.notices, quiet = $('#l-quiet'); if (!el || !n) return;
+    const asked = !!quiet && !quiet.hidden && quiet.dataset.kind === 'mic';   // 「已经 10 分钟没声音」那条已经说了没录到，不说两遍
+    const kind = ['mic', 'link', 'tr', 'slow'].find(k => n[k] && !(k === 'mic' && asked)) || '';
+    el.textContent = [n[kind], n.other].filter(Boolean).join('\n');
+    el.dataset.kind = kind; el.hidden = !el.textContent;
+  },
+  // kind 见上面；不传的一直留着；'ok' 是好消息（重新接上了、补存好了），切走再回来就不留了
+  // 页面上看得到横幅，就不再弹提示条：同一句话说两遍，提示条还正好盖住最下面的字幕。在别的页面、或者工作台右栏关着时才弹，同一件事没解除之前只弹第一次
   error(m, kind) {
-    const el = $('#l-err');
-    if (el) { el.hidden = false; el.textContent = m; el.dataset.kind = kind || ''; }
-    if (!el || !el.getClientRects().length) toast(m, 7000);
+    const el = $('#l-err'), sess = State.live, k = /^(mic|link|tr|slow)$/.test(kind || '') ? kind : 'other';
+    let again = false;
+    if (sess) {
+      const n = sess.notices = sess.notices || {};
+      again = k !== 'other' && !!n[k]; n[k] = m;
+      if (k === 'other') n.passing = kind === 'ok';
+      this.banner();
+    } else if (el) { el.hidden = false; el.textContent = m; }
+    if (!again && (!el || !el.getClientRects().length)) toast(m, 7000);
   },
   // 给出麦克风和网络两种不同的提示。只检测持续近静音或过强，不根据音量猜测字词。
   signal(sess) {
@@ -2929,9 +2981,9 @@ const liveUI = {
   },
   /* 10 分钟没听到声音：不自动停，问一句（学 Otter 的 NO_SPEECH，但决定权留给人） */
   quiet(mins) {
-    const el = $('#l-quiet'), err = $('#l-err');
+    const el = $('#l-quiet');
     // 「收不到声音，这段时间没有录到」还挂着：别再说「录音还在继续」，两句话对不上。收成一条，照实说没录到
-    const out = !!(State.live && State.live.micOut) || !!(err && !err.hidden && err.dataset.kind === 'mic');
+    const out = !!State.live?.micOut || !!State.live?.notices?.mic;
     const why = out ? '这段时间没有录到声音。是不是下课了？也可能在通话，或者麦克风被静音了。' : '是不是下课了？也可能麦克风被静音了。录音还在继续。';
     // 笔记工作台里没有这条横幅（那里地方小）：用一条停留久一点的提示代替。以前在工作台里录音永远收不到这个提醒
     if (!el) toast(`已经 ${mins} 分钟没识别到声音。${why}要结束请点停止。`, 15000);
@@ -2939,8 +2991,8 @@ const liveUI = {
       const t = $('#l-quiet-t'), w = $('#l-quiet-w'); if (t) t.textContent = `已经 ${mins} 分钟没识别到声音`;
       if (w) w.textContent = why;
       el.dataset.kind = out ? 'mic' : '';
-      if (out && err) err.hidden = true;
       el.hidden = false;
+      this.banner();
     }
     try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('听课本还在录音', { body: `${mins} 分钟没听到声音，是不是下课了？`, tag: 'tkb-quiet' }); } catch (e) {}
   },
@@ -3015,7 +3067,7 @@ function renderLiveRunning() {
   };
   $('#l-minus').onclick = () => { s.captionSize = Math.max(14, s.captionSize - 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
   $('#l-plus').onclick = () => { s.captionSize = Math.min(40, s.captionSize + 2); Settings.save({ captionSize: s.captionSize }); applyView(); };
-  $('#l-mark').onclick = () => { const t = sess.mark(); toast('已标记 ' + fmtTime(t)); };
+  $('#l-mark').onclick = e => flashMark(e.currentTarget, sess.mark(), '已记 ');
   $('#l-confused').onclick = () => {
     const t = sess.confused();   // 先照旧把位置记下来（不靠网络）
     // 再看要不要在字幕下面出一张「老师刚才在讲什么」的中文小卡片（catchup.js）。它出不出、成不成都不影响上面记位置
@@ -3023,7 +3075,7 @@ function renderLiveRunning() {
     try { card = typeof CatchUp !== 'undefined' && CatchUp.after(sess, t) === true; } catch (e) {}
     if (!card) toast('记下了 ' + fmtTime(t) + '，课后在录音页点「用中文重讲」');   // 出了卡片就不弹提示条：提示条正好会盖住卡片，「记下了」写在卡片标题里
   };
-  $('#l-quiet-cont').onclick = () => { $('#l-quiet').hidden = true; sess.quietWarned = false; sess.quietSnoozeUntil = Date.now() + 10 * 60000; };
+  $('#l-quiet-cont').onclick = () => { $('#l-quiet').hidden = true; sess.quietWarned = false; sess.quietSnoozeUntil = Date.now() + 10 * 60000; liveUI.banner(); };
   $('#l-quiet-stop').onclick = () => { $('#l-quiet').hidden = true; $('#l-stop').click(); };
   liveUI.attach(box, sess);
   liveUI.status(sess.connectionStatus || 'connecting');
@@ -4692,7 +4744,7 @@ async function renderSession(id) {
 function claudeTier(tier, label, hint) {
   const now = Claude.modelOf(tier), def = ClaudePrompts.MODELS[tier], list = Object.keys(Claude.MODELS);
   if (!list.includes(now)) list.push(now);   // 别处带过来的、表里没有的模型：照样显示出来，别悄悄换掉
-  const text = m => { const p = Claude.MODELS[m]; return p ? `${p.name}（输入 $${p.price.in} / 输出 $${p.price.out}）${m === def ? ' · 默认' : ''}` : m; };
+  const text = m => { const p = Claude.MODELS[m]; return p ? `${m === def ? '默认 · ' : ''}${p.name}（$${p.price.in} / $${p.price.out}）` : m; };   // 「默认」写在最前面：手机上下拉框窄，后半截会被截掉
   return `<div class="field"><label for="cl-${tier}">${label}</label><select id="cl-${tier}">${list.map(m => `<option value="${m === def ? '' : esc(m)}" ${m === now ? 'selected' : ''}>${esc(text(m))}</option>`).join('')}</select><span class="hint">${hint}</span></div>`;
 }
 function renderSettings(cat = '') {
@@ -4793,11 +4845,11 @@ function renderSettings(cat = '') {
         <h2>Claude</h2>
         <p>到 <a href="https://platform.claude.com" target="_blank" rel="noopener">platform.claude.com</a> 注册、充值，再建一个 API key 贴到下面。有些 claude.ai 会员每月送 API 额度，要先去 claude.ai 的「设置 → Billing」领，领到了就不用另外充。</p>
         ${keyField('k-claude', 'Claude API key', s.claudeKey, '默认只存在这台设备里。点「测试」会真的发一次最小的请求，花不到一分钱人民币。')}
-        <p class="hint" style="margin:14px 0 0">下面的价格是每一百万 token 多少美元。整理一份笔记通常只用几千到几万。</p>
+        <p class="hint" style="margin:14px 0 0">整理一份笔记大约 0.2 到 0.7 美元，一节课的速览约 0.1 到 0.2 美元，问 AI 连着问每次 2 到 5 美分（估算）。括号里是每一百万 token 的美元单价：前面是它读的，后面是它写的。</p>
         <div class="two" style="margin-top:8px">
           ${claudeTier('main', '主力', '要想明白、写得好的：整理笔记、讲义、问 AI、速览、重点和测验、复盘。Opus 5.6 要求账号开着 30 天数据保留（一般默认就开着），报错说没开时换成 Opus 5.5，价钱一样')}
           ${claudeTier('plain', '照着做的', '照着材料搬、不用多想的：课件翻译、识图、判断难度、挑生词、音标')}
-          ${claudeTier('fast', '快的', '课上没跟上、查单词，要马上出字。换成 Sonnet 或 Opus 会先想再写，课上可能等不及')}
+          ${claudeTier('fast', '快的', '课上没跟上、「老师刚才问了什么」、查单词，要马上出字。换成 Sonnet 或 Opus 会先想再写，课上可能等不及')}
           ${claudeTier('deep', '深入回答', '只在问 AI 的「回答方式」里选了「深入」时用。默认和主力是同一个型号，只是想得更久')}
         </div>
         <div class="two" style="margin-top:14px">
@@ -4902,7 +4954,7 @@ function renderSettings(cat = '') {
       : empty ? (ds ? `${empty}${again}。现在由 DeepSeek 顶着，恢复以后自动换回 Claude。` : `${empty}${again}。现在没有人能顶上，写字的功能先停着：在下面填一个 DeepSeek key，马上就能接着用。`)
       : '现在写字的功能都用 Claude。' + (ds ? '额度用完会自动换成 DeepSeek。' : spare);
     // 上面「讲课录音」那一栏里两个开关的说明：换了一家，价钱也跟着变
-    $('#s-autobrief-ai').textContent = now.id === 'claude' ? '用 Claude，一节课约 0.2 美元' : '用 DeepSeek，一节课约几分钱';
+    $('#s-autobrief-ai').textContent = now.id === 'claude' ? '用 Claude，一节课约 0.1 到 0.2 美元' : '用 DeepSeek，一节课约几分钱';
     $('#s-catchup-ai').textContent = now.id === 'claude' ? '用 Claude 里「快的」那一档，每点一次不到 1 美分。没填 key 或关掉以后，点「没听懂」只记位置' : '用 DeepSeek，每点一次不到 1 分钱；和「课堂翻译不用 DeepSeek」那个开关无关。没填 DeepSeek key 或关掉以后，点「没听懂」只记位置';
     $('#cl-cap').value = b.cap; $('#cl-cap').disabled = !b.on; $('#cl-day').value = st.claudeResetDay || 1;
     $('#cl-spent').textContent = has || b.spent ? `这台设备上，这一期花了${b.spent ? Claude.about(b.spent) : ' $0'}${b.on ? `，上限 $${b.cap}` : '，没有设上限'}，${b.nextText}重新算。明细在「设置 → 用量和费用」。` : '';
@@ -4915,7 +4967,7 @@ function renderSettings(cat = '') {
   };
   $('#t-text').onchange = e => useText(e.target.value);
   $('#t-text-go').onclick = () => useText('claude');
-  $('#t-text-retry').onclick = () => { Claude.retryNow(); paintText(); refreshPolicy(); renderPool(); toast('下一次会先试 Claude；它还是说没额度的话，会自动再换回 DeepSeek。', 6000); };
+  $('#t-text-retry').onclick = () => { Claude.retryNow(); paintText(); refreshPolicy(); renderPool(); toast(Settings.load().deepseekKey ? '下一次会先试 Claude；它还是说没额度的话，会自动再换回 DeepSeek。' : '下一次会先试 Claude。它还是说没额度的话，要先充值，或者在下面填一个 DeepSeek key 备用。', 6000); };
   for (const id of ['#k-claude', '#k-deepseek', '#cl-cap', '#cl-cap-on', '#cl-day']) $(id).addEventListener('change', paintText);
   paintText();
   bind('#m-live', 'liveModel', v => v.trim()); bind('#m-smart', 'geminiSmartModel', v => v.trim());
@@ -4963,7 +5015,7 @@ function renderSettings(cat = '') {
     $('#haiku-row').hidden = !AI.poolStatus().some(p => p.kind === 'claude');
     box.disabled = (!key || !!only) && !box.checked;
     $('#s-classclaude-st').innerHTML = '默认开，排在 DeepSeek 前面，算进 Claude 的每月上限。一节 50 分钟的课全靠它翻，估计约 1 毛美元，课越长越多。只管上课和课后的翻译，和「课堂翻译不用 DeepSeek」那个开关无关；上面选了「暂停翻译，只保留原文」也照样会用它，不想用就关掉这里。只在这台设备上生效。'
-      + (!key ? '<br>还没填 Claude key，现在不会用它。去 <a href="#settings~ai">设置 → AI 和 API key</a> 的 Claude 那一栏填。' : only ? `<br>翻译方式选了「${only}」，这个开关现在不起作用。` : empty ? `<br>${empty}，现在不会用它。上限在 <a href="#settings~ai">设置 → AI 和 API key</a> 里调。` : '');
+      + (!key ? '<br>还没填 Claude key，现在不会用它。去 <a href="#settings~ai">设置 → AI 和 API key</a> 的 Claude 那一栏填。' : only ? `<br>翻译方式选了「${only}」，这个开关现在不起作用。` : empty ? `<br>${empty}，现在不会用它。` + (Claude.state(st) === 'cap' ? '想接着用，到 <a href="#settings~ai">设置 → AI 和 API key</a> 把每月上限调高。' : '去充值，或者等每月送的额度到；充好以后，到 <a href="#settings~ai">设置 → AI 和 API key</a> 点「现在就试试 Claude」。') : '');
   };
   bind('#s-classclaude','classClaude');
   $('#s-classclaude').addEventListener('change', () => renderPool());
@@ -5389,11 +5441,12 @@ function settingsCategories(cat) {
   const head = $('.head', view);
   if (!cat || !SET_CATS.some(c => c[0] === cat)) {
     secs.forEach(sec => { sec.hidden = true; });
-    const s = Settings.load(), st = Sync.status(), text = AI.textAI(s), miss = [!s.geminiKey && 'Gemini', text.lack].filter(Boolean), idle = claudeIdle(s, text);
+    const s = Settings.load(), st = Sync.status(), text = AI.textAI(s), idle = claudeIdle(s, text); let miss = [!s.geminiKey && 'Gemini', text.lack].filter(Boolean);
     const status = {
       device: ({ auto: '跟随系统', light: '浅色', dark: '深色' }[s.theme || 'auto']) + ' · ' + { ipad: 'iPad 版', desktop: 'Mac 版', phone: '手机版' }[Device.kind],
       schedule: Schedule.load().length ? `${Schedule.load().length} 节课${Schedule.remindOn() ? ' · 会提醒' : ''}` : '还没填',
-      ai: [miss.length && '还没填：' + miss.join('、'), idle].filter(Boolean).join(' · ') || `✓ ${text.label} 和 Gemini 都填了`,
+      // 这一格窄，只写短的；几号恢复、怎么办，点进去写着
+      ai: [idle && claudeEmpty(s) && s.textProvider !== 'deepseek' ? `Claude 没额度，${text.ready ? 'DeepSeek 顶着' : '要填 DeepSeek'}` : idle, (miss = miss.filter(x => text.ready || !claudeEmpty(s) || x !== 'DeepSeek')).length && '还没填：' + miss.join('、')].filter(Boolean).join(' · ') || `✓ ${text.label} 和 Gemini 都填了`,
       translate: s.blockClassDeepSeek ? '已限制 DeepSeek' : s.translateProvider === 'claude' && AI.translateProvider() !== 'claude' ? (claudeEmpty(s) ? 'Claude 没额度了' : '没填 Claude key') + (s.deepseekKey ? '，用 DeepSeek' : '') : { pool: '模型池', claude: 'Claude Haiku', deepseek: 'DeepSeek', gemini: 'Gemini' }[s.translateProvider] || s.translateProvider || '',
       sync: !st.ready ? '还没登录' : st.counts && (st.counts.up + st.counts.down + st.counts.del) ? `${st.counts.up + st.counts.down + st.counts.del} 个没同步` : '✓ 已登录',
       usage: '', data: '',

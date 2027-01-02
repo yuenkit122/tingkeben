@@ -135,6 +135,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 
 .banner { display: flex; gap: 12px; align-items: center; padding: 12px 16px; border-radius: var(--radius); background: var(--marker-soft); border: 1px solid color-mix(in srgb, var(--marker) 60%, transparent); flex-wrap: wrap; }
 .banner .grow { min-width: 200px; }
+#l-err { white-space: pre-line; }   /* 两条提示各占一行 */
 
 .toast {
   position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(24px + env(safe-area-inset-bottom)); z-index: 50;
@@ -2293,6 +2294,7 @@ h1 .ren-x:hover { opacity: 1; }
   .sheet .md h4 { font-size: var(--fs-body); font-weight: 600; color: var(--accent); margin: 16px 0 4px; }
   .sheet .md li::marker { color: var(--faint); }
   .sheet .md strong, .rv-body .md strong { font-weight: 600; background: linear-gradient(transparent 60%, var(--marker-soft) 60%); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+  .sheet .md .empty strong, .rv-body .md .empty strong { background: none; }   /* 「生成失败」这类提示不是课文里的重点，不画荧光笔 */
   .sheet .md mark, .rv-body .md mark { padding: 0 .15em; border-radius: 3px; }
   .sheet .md blockquote, .rv-body .md blockquote { margin: 14px 0; padding: 2px 0 2px 14px; background: none; border-radius: 0;
     border-left: 3px solid color-mix(in srgb, var(--accent) 40%, transparent); color: var(--ink-2); }
@@ -2754,7 +2756,7 @@ h1 .ren-x:hover { opacity: 1; }
   .wrap[data-page="review"] .wk-card .wk-n { font-size: 35px; }
   .wrap[data-page="review"] { gap: 14px; }
   .settings .set-cat { padding-block: 13px; gap: 5px 9px; }
-  .settings .set-cat .pill { max-width: 125px; text-align: center; white-space: normal; }
+  .settings .set-cat .pill { max-width: 125px; text-align: center; white-space: normal; border-radius: 12px; }   /* 字会折行，全圆的角会把第一个、最后一个字挤到边上 */
   .sched-item { flex-wrap: wrap; gap: 6px; }
   .sched-item .grow { min-width: 80px; font-size: 13px; }
   .modal .box.finder { padding: 16px; }
@@ -3321,6 +3323,7 @@ html.is-touch .tref.td-hear::after { display: none; }
    · 条子本身不挡点击（它在手机上常常压着下面一排按钮，点不动又没反应），只有里面的「撤回」这类按钮能点。 */
 .toast { width: max-content; border-radius: 20px; pointer-events: none; }
 .toast button, .toast a { pointer-events: auto; }
+.btn.marked, .btn.small.marked { padding-inline: 0; justify-content: center; white-space: nowrap; color: var(--accent); font-variant-numeric: tabular-nums; }   /* 「已记 1:02:03」：宽度钉住了，字长一点也要放得下 */
 /* 提示条里的「撤回」 */
 .toast .td-undo {
   -webkit-appearance: none; appearance: none; margin: -6px -8px -6px 10px; min-height: 38px; padding: 0 12px; border: 0; border-radius: 999px;
@@ -3759,6 +3762,9 @@ html.is-touch .chat-menu button { min-height: 44px; }
 .pop-row svg { grid-column: 2; grid-row: 1 / span 2; width: 17px; height: 17px; color: var(--accent); }
 .pop-row svg.go { color: var(--muted); width: 15px; height: 15px; }
 .pop-row[aria-checked=false] svg.ck { visibility: hidden; }
+.pop-row:disabled { background: none; cursor: default; }
+.pop-row:disabled b { color: var(--muted); }
+.pop-note { margin: 4px 6px 2px; padding: 8px 6px 6px; border-top: 1px solid var(--line); font-size: 13px; line-height: 19px; color: var(--muted); }
 .pop-sep { height: 1px; margin: 6px 12px; background: var(--line); }
 .pop-sec { padding: 8px 12px 10px; }
 .pop-sec > b { display: block; font: 500 15px/22px var(--font); }

@@ -311,6 +311,7 @@ const Settings = (() => {
       let mine = null; try { mine = JSON.parse(localStorage.getItem(PICKS)); } catch (e) {}
       if (mine) Object.assign(cache, mine);
       else {
+        if (saved.claudeKey && saved.textProvider !== 'claude') cache.newClaude = true;   // 首页说一声（app.js 的 homeHint）：不是他自己选的，又要花美元
         cache.textProvider = 'claude'; cache.classClaude = true;
         for (const k of ['translateProvider', 'draftMode']) if (cache[k] === 'deepseek') cache[k] = 'claude';
       }

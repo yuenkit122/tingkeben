@@ -450,14 +450,42 @@ def check_extras(browser, w, h, device):
     click('#rec-back')
     wait('#l-stop')
     assert run('location.hash') == '#live' and not p.locator('#rec-back').count()
-    # 翻译限流那条横幅：恢复了自己收；别的横幅不收
-    run("State.live.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow')")
+    # 翻译限流那条横幅：定时换线、重连成功都不算恢复；翻译恢复了自己收；别的横幅不收
+    run("State.live.rateLimited = true; State.live.onError('翻译服务暂时受限。原文仍在记录，停止后可在回看页补翻。', 'slow')")
     assert shown('#l-err')
-    run("liveUI.status('live')")
-    assert not shown('#l-err'), '翻译恢复了，横幅还挂着'
+    run("State.live.transcriber.onStatus('rotating'); State.live.transcriber.onStatus('live')")
+    assert shown('#l-err') and p.inner_text('#l-status') == '翻译暂时限流', ('换线把限流提示收掉了', p.inner_text('#l-status'))
+    run("State.live.rateLimited = false; liveUI.status('live')")
+    assert not shown('#l-err') and p.inner_text('#l-status') == '实时转写中', '翻译恢复了，横幅还挂着'
+    # 「翻译翻不了」：后来的提示盖不丢它，切走再回来也还在，胶囊不写绿色的「实时转写中」；翻译恢复了才收
+    run("State.live.goneSaid = true; State.live.onError('Claude 说额度用完了，也没填 DeepSeek key。', 'tr'); State.live.report('live')")
+    assert shown('#l-err') and p.inner_text('#l-status') == '翻译停了', p.inner_text('#l-status')
+    run("State.live.transcriber.onStatus('reconnecting'); State.live.onError('实时转写断开了，正在重连。', 'link')")
+    assert p.inner_text('#l-err') == '实时转写断开了，正在重连。', '断线更要紧，先显示它'
+    run("State.live.transcriber.onStatus('live')")
+    assert '额度用完了' in p.inner_text('#l-err'), '连上以后翻译那条没回来'
+    run("State.live.micOut = { lost: { secs: 1 }, from: Date.now() }; State.live.onError('收不到声音，这段时间没有录到。', 'mic'); liveUI.status('nosound')")
+    assert '收不到声音' in p.inner_text('#l-err') and '额度' not in p.inner_text('#l-err')
+    run("State.live.micOut = null; liveUI.status('live')")
+    assert '额度用完了' in p.inner_text('#l-err')
+    run("State.live.onError('转写内容存不进本机：满了。')")
+    assert '额度用完了' in p.inner_text('#l-err') and '存不进本机' in p.inner_text('#l-err'), '两件事都要看得到'
+    run("window.toasts = []; window.toast = (t => (m, ...a) => { toasts.push(m); return t(m, ...a); })(toast); 0")
+    x.go('home', '.study-home')
+    for i in range(3):
+        run("State.live.onError('Claude 说额度用完了，也没填 DeepSeek key。', 'tr')")
+    assert run("toasts.length") == 0, '同一件事还没解除，别的页面上不再弹第二次'
+    run("State.live.rateLimited = true; State.live.onError('翻译服务暂时受限。', 'slow'); State.live.onError('翻译服务暂时受限。', 'slow')")
+    assert run("toasts.length") == 1, run('toasts')
+    click('#rec-back')
+    wait('#l-stop')
+    assert shown('#l-err') and '额度用完了' in p.inner_text('#l-err') and '存不进本机' in p.inner_text('#l-err') and p.inner_text('#l-status') == '翻译停了', ('切页回来提示没了', p.inner_text('#l-status'))
+    run("State.live.goneSaid = State.live.rateLimited = false; State.live.notices.other = ''; liveUI.status('live')")
+    assert not shown('#l-err') and p.inner_text('#l-status') == '实时转写中'
     run("State.live.onError('录音没能存进本机')")
     run("liveUI.status('live')")
     assert shown('#l-err')
+    run("State.live.notices = {}")
     # 收不到声音满 10 分钟：只留一条，话不打架；声音回来自己收
     run("State.live.micOut = { t: 1 }; State.live.onError('收不到声音，这段时间没有录到。', 'mic'); liveUI.quiet(10)")
     assert not shown('#l-err') and shown('#l-quiet') and '没有录到声音' in p.inner_text('#l-quiet') and '还在继续' not in p.inner_text('#l-quiet'), p.inner_text('#l-quiet')

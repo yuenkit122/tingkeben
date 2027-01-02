@@ -297,10 +297,20 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
     const worst = env.Claude.worst(env.Claude.build('notes', { courseName: 'x', title: 'y', sources: [{ name: 'a', text: 'b' }], style: 'detailed' }));
     assert.ok(worst > .64 && worst < .7, '笔记最坏情况约 0.65 美元：' + worst);
     const ps = Array.from({ length: 10 }, () => go(env, {}, 'notes', { courseName: 'x', title: 'y', sources: [{ name: 'a', text: 'b' }], style: 'detailed' }));
-    await tick(); assert.equal(env.calls.length, 1, '剩 0.5 美元时十个一起点，只放行一个');
+    // 占位按写到上限的一半算（每个约 0.33 美元）：剩 0.5 美元时放行两个。按写满占的话，离上限还有好几美元就会把第二个请求挡下来
+    await tick(); assert.equal(env.calls.length, 2, '剩 0.5 美元时十个一起点，只放行两个');
     env.hold.forEach(f => f()); const rs = await Promise.all(ps);
-    assert.equal(rs.filter(x => x.err && x.err.capped && /没写完/.test(x.err.message)).length, 9);
+    assert.equal(rs.filter(x => x.err && x.err.capped && x.err.held && /没写完/.test(x.err.message)).length, 8);
     const again = go(env); await tick(); env.hold.at(-1)(); assert.equal((await again).text, 'x', '前面的写完了，就能再发');
+    // 钱还剩着、只是别的请求占着：换 DeepSeek 时带 held，页面上不能说「没额度了」；真到上限的不带
+    {
+      env = makeEnv({ now, store: month(99.9), settings: { deepseekKey: 'd' }, script: [o => new Promise((_, no) => o.signal.addEventListener('abort', () => no(new Error('aborted'))))] }), stop = new AbortController();
+      const got = [], ds = { system: 'S', user: 'U', purpose: 'notes', onSwitch: w => got.push(w.held) }, big = { hw: 'x'.repeat(200000) };
+      const one = env.AI.write('my_notes', big, { ...ds, signal: stop.signal }).catch(() => {}); await tick(); assert.equal(await env.AI.write('my_notes', big, ds), 'DS 写的'); same(got, [true]); assert.equal(env.Claude.state(), 'ok'); stop.abort(); await one;
+      env = makeEnv({ now, store: month(100), settings: { deepseekKey: 'd' } }); await env.AI.write('my_notes', big, { ...ds, onSwitch: w => got.push(w.held) }); same(got, [true, false]);
+    }
+    // 粗估 token：英文不能按字节算成中文那么贵
+    { const est = text => env.Claude.worst({ model: 'claude-sonnet-5-6', max_tokens: 0, messages: [{ role: 'user', content: text }] }) / 2.5 * 1e6, en = est('a'.repeat(10000)), zh = est('字'.repeat(10000)); assert.ok(en >= 2500 && en <= 3500 && zh >= 10000 && zh <= 13000, en + ' / ' + zh); }
 
     // 本机存储写不进去：上限照样管用
     env = makeEnv({ settings: { claudeBudget: .006 }, broken: true, script: [reply('x')] });
@@ -393,6 +403,12 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
     // onSwitch 里改的 ds 字段算数；它自己出错也不连累这次写作
     env = makeEnv({ now: JAN, settings: BOTH, script: [bad(400, LOW)] }); const ds = { system: 'S', user: 'U', purpose: 'chat', thinking: false, onSwitch: () => { ds.maxTokens = 777; ds.user = '改过'; throw new Error('页面没了'); } };
     assert.equal(await env.AI.write('my_notes', { text: 'x' }, ds), 'DS 写的'); same([env.dsCalls[0].json.max_tokens, env.dsCalls[0].json.messages[1].content], [777, '改过']);
+
+    // 顶着的 DeepSeek 也没余额：两家都要说，不能只说 DeepSeek
+    const POOR = () => new Response('{}', { status: 402 });
+    env = makeEnv({ now: JAN, settings: BOTH, script: [bad(400, LOW)], ds: POOR }); r = await ask(env); assert.equal(r.err.message, 'Claude 说额度用完了（每月送的额度预计 2 月 1 日到），顶着的 DeepSeek 也没余额了。给其中一家充值就能继续。');
+    env = makeEnv({ now: JAN, settings: BOTH, store: { 'tingkeben.claudeDays': JSON.stringify({ '2027-01-05': 100 }) }, ds: POOR }); r = await ask(env); assert.match(r.err.message, /^Claude 这个月的额度用完了（2 月 1 日恢复），顶着的 DeepSeek 也没余额了。给 DeepSeek 充值，或者.*调高/);
+    env = makeEnv({ now: JAN, settings: { ...BOTH, textProvider: 'deepseek' }, ds: POOR }); r = await ask(env); assert.equal(r.err.message, 'DeepSeek 账户余额不足（402），充值后再试。', '自己选的 DeepSeek：照旧');
 
     // 写到一半的不换；别的出错也不换
     env = makeEnv({ now: JAN, settings: BOTH, script: [[start(), open(0, 'text'), say(0, '半句'), sse({ type: 'error', error: { type: 'billing_error', message: 'x' } })]] });
@@ -658,7 +674,7 @@ const ledger = env => Object.values(JSON.parse(env.store['tingkeben.costs'] || '
       ['全用 DeepSeek', { textProvider: 'deepseek', classClaude: false, translateProvider: 'deepseek', draftMode: 'deepseek' }, ['claude', true, 'claude', 'claude']],
       ['免费的为主', { textProvider: 'deepseek', translateProvider: 'pool', draftMode: 'free' }, ['claude', true, 'pool', 'free']], ['草稿关着', { translateProvider: 'pool', draftMode: 'off' }, ['claude', true, 'pool', 'off']],
     ]) for (const claudeKey of ['', 'c']) {
-      const d = openDb({ ...OLD, ...had, claudeKey }); same(four(d.S.load()), want, name); same(four(d.kept()), want, '马上存下来'); assert.equal(d.kept().migrated6, true);
+      const d = openDb({ ...OLD, ...had, claudeKey }); same(four(d.S.load()), want, name); same(four(d.kept()), want, '马上存下来'); assert.equal(d.kept().migrated6, true); assert.equal(!!d.kept().newClaude, !!claudeKey, '填了 Claude key 的，首页要说一声');
       // 有 Claude key 就用 Claude；没填的和搬家前一样用 DeepSeek
       const e = makeEnv({ ...now, settings: d.S.load() }), before = makeEnv({ ...now, settings: { ...OLD, ...had, claudeKey: '' } }), see = x => [x.AI.textAI().id, x.AI.textAI().ready, x.AI.translateProvider(), x.AI.translateBlocker({ classroom: true }), x.AI.roomy()];
       if (claudeKey) same([e.AI.textAI().id, e.AI.translateProvider()], ['claude', want[2]], name); else { same(see(e), see(before), name + '：没填 Claude key，实际效果不变'); if (want[3] === 'claude') assert.equal(e.AI.draftBy(), 'deepseek'); }

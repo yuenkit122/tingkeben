@@ -59,7 +59,7 @@ function makeEnv(over = {}) {
       start(id, label) {
         const j = { id, label, phases: [], lens: [], done: 0 };
         env.jobs.push(j);
-        const api = { phase(l, lo, hi, o) { j.phases.push({ l, lo, hi, o }); return api; }, len(n) { j.lens.push(n); return api; }, sub() { return api; }, done() { j.done++; return api; } };
+        const api = { phase(l, lo, hi, o) { j.phases.push({ l, lo, hi, o }); return api; }, len(n) { j.lens.push(n); return api; }, sub() { return api; }, think(t, l) { (j.thinks = j.thinks || []).push([t, l]); return api; }, done() { j.done++; return api; } };
         return api;
       },
     },
@@ -366,7 +366,10 @@ const goodRaw = () => ({
   assert.match(h, /<a class="btn" href="#settings~ai">先去设置填 DeepSeek key<\/a>/); assert.ok(!/bf-go/.test(h));
   // Claude 的 key 填好了但没换过去：说清楚要去换；换过去以后能用，花费写美元
   nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40)), /去设置里选好 AI/);
-  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.2 美元/);
+  nokey.settings.textProvider = 'claude'; h = nokey.Brief.html(makeSession(40)); assert.match(h, /id="bf-go"/); assert.match(h, /约花 0\.1 到 0\.2 美元/);
+  // 两家都没 key：说差什么，不报价；整理中说的时间看现在用哪家
+  nokey.settings.claudeKey = ''; h = nokey.Brief.html(makeSession(40)); assert.ok(!/约花/.test(h) && h.includes(nokey.sandbox.AI.textAI().need), h);
+  nokey.settings.claudeKey = 'test-key-not-real'; assert.match(nokey.Brief.html(makeSession(40), { busy: true }), /一般一两分钟/); assert.match(Brief.html(makeSession(40), { busy: true }), /一般十几秒/);
   // 出错（还没有速览）
   h = Brief.html(makeSession(40), { error: '连不上 <DeepSeek> & "网络"' });
   assert.match(h, /brief-empty/); assert.match(h, /id="bf-go"/);
@@ -589,6 +592,16 @@ const goodRaw = () => ({
     live.opts.onFinish('stop'); live.res(JSON.stringify(goodRaw()));
     b = await p;
     assert.equal(b.chapters.length, 3); assert.equal(timers.length, 0);
+    // 用 Claude：它一定先想一会儿，一般要一两分钟，掐早了钱照样花。两个表放宽到 2 分钟 / 6 分钟；想的时候进度写「理清思路」，开始写了才换成「正在写速览」
+    Object.assign(env.settings, { textProvider: 'claude', claudeKey: 'test-key-not-real' }); live = null;
+    p = env.Brief.generate(clone(old), course);
+    for (let k = 0; k < 50 && !live; k++) await new Promise(r => setImmediate(r));
+    same(timers.map(t => t.ms).sort((a, b) => a - b), [120000, 360000]);
+    live.opts.onThinking(''); same(env.jobs.at(-1).thinks, [['', '正在读转写、理清思路']], '想的内容是空的也要报进度');
+    assert.ok(!env.jobs.at(-1).phases.some(x => x.l === '正在写速览')); live.opts.onText('{'); live.opts.onText('{"'); assert.equal(env.jobs.at(-1).phases.filter(x => x.l === '正在写速览').length, 1);
+    // 中途没额度换成 DeepSeek：表也换回它那一套
+    Object.assign(env.settings, { textProvider: 'deepseek' }); live.opts.onSwitch(); same(timers.map(t => t.ms).sort((a, b) => a - b), [45000, 240000]);
+    live.opts.onFinish('stop'); live.res(JSON.stringify(goodRaw())); assert.equal((await p).chapters.length, 3); assert.equal(timers.length, 0);
   }
   // 写到输出上限被掐断（JSON 不完整）：换精简版（段数减半）再试一次，不原样重来
   {

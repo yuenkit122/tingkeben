@@ -133,6 +133,7 @@ const CatchUp = (() => {
   function why(e) {
     const st = e && e.status, ai = e && e.provider === 'claude' ? 'Claude' : 'DeepSeek';
     if (e && e.out && e.partial && /DeepSeek 顶着/.test(e.message || '')) return 'Claude 写到一半没额度了，再点一次就由 DeepSeek 来写。';
+    if (e && e.held) return '离 Claude 这个月的上限很近了，前面的还没写完。过一会儿再点一次。';
     if (e && (e.capped || e.out)) return 'Claude 这个月的额度用完了，下课后去「设置」填一个 DeepSeek key，以后就能自动接上。';   // 填了的早就换过去了，走不到这里
     if (st === 403 && ai === 'Claude') return '现在的网络或账号用不了 Claude，下课后去「设置」看看，或者换回 DeepSeek。';
     if (st === 401 || st === 403) return ai + ' 不认现在这个 key，下课后去「设置」检查一下。';

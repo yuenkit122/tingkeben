@@ -83,7 +83,16 @@ const DeskHome = (() => {
   const create = () => `<button class="btn primary" id="new-course">${icon('plus')}新建课程</button>`;
   const sync = () => `<button class="btn" id="sync-moodle">${icon('sync')}同步 Moodle</button>`;
   const search = () => `<button class="find-open" data-find aria-label="搜索课程、课件、笔记和录音">${icon('search')}<span>搜索学习资料</span><kbd>${/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl '}K</kbd></button>`;
+  // 设置 AI 那一格：已经填好的不能还写「设置」，只差一家就写明差哪一家
+  function aiReady() {
+    const s = Settings.load(), ai = AI.textAI(s), gem = !!s.geminiKey;
+    if (ai.ready && gem) return ['AI 已经配好', `${s.claudeKey && s.deepseekKey ? 'Claude、DeepSeek、Gemini' : `${ai.label}、Gemini`} 都填了，点这里可以改`, true];
+    if (ai.ready) return ['还差 Gemini 的 key', `${ai.label} 填好了；上课实时转写要 Gemini`];
+    if (gem) return [`还差 ${ai.lack || 'DeepSeek'} 的 key`, 'Gemini 填好了；' + ai.need];
+    return ['设置 AI 笔记和转写', '按需配置 Claude（或 DeepSeek）、Gemini'];
+  }
   function welcome() {
+    const ai = aiReady();
     return `<section class="campus welcome">
       <div class="campus-copy">
         <small>${ICON.book} 欢迎使用听课本</small>
@@ -94,7 +103,7 @@ const DeskHome = (() => {
     </section>
     <div class="quick-start">
       <button id="welcome-cloud">${icon('sync')}<span><b>从其他设备恢复课程</b><small>登录已设置的云服务</small></span>${icon('arrow')}</button>
-      <button id="welcome-guide">${ICON.spark}<span><b>设置 AI 笔记和转写</b><small>按需配置 Claude（或 DeepSeek）、Gemini</small></span>${icon('arrow')}</button>
+      <button id="welcome-guide">${ICON.spark}<span><b>${esc(ai[0])}</b><small>${esc(ai[1])}</small></span>${icon('arrow')}</button>
       <button id="welcome-ext">${icon('paper')}<span><b>连接 Moodle</b><small>查看听课本助手安装方法</small></span>${icon('arrow')}</button>
     </div>`;
   }
@@ -233,7 +242,7 @@ const DeskHome = (() => {
     $('#new-course').onclick = () => courseModal();
     $('#sync-moodle').onclick = () => syncModal();
     if (!has) {
-      $('#welcome-guide').onclick = () => setupGuide();
+      $('#welcome-guide').onclick = () => { if (aiReady()[2]) location.hash = 'settings~ai'; else setupGuide(); };
       $('#welcome-cloud').onclick = () => cloudLoginModal();
       $('#welcome-ext').onclick = extGuide;
       return;
@@ -315,6 +324,7 @@ const DeskHome = (() => {
         } catch (e) {}
         hint.remove();
       };
+      if (hint.dataset.hint === 'claude6') $('a', hint).onclick = $('[data-hint-x]', hint).onclick;   // 点「去看看」也算看过了，不再说第二遍
       const act = $('[data-hint-act]', hint);
       if (act) act.onclick = () => act.dataset.hintAct === 'guide' ? setupGuide() : cloudLoginModal();
     }

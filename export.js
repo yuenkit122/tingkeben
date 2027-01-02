@@ -365,7 +365,7 @@ const ExportPack = (() => {
           notes: m.notes.map(n => ({ title: n.title, text: noteBody(n) })),
         }), {
           system: SYSTEM(opts.lang), user: handoutPrompt(m, opts), signal: ctl.signal, purpose: 'notes', onSwitch: by,
-          onThinking: t => { if (!phase) { phase = 1; job.phase('正在对照课件、录音和笔记', .04, .3, { expectLen: 5000 }); } run.think = t; job.len(t.length).sub(`已思考 ${t.length} 字`); },
+          onThinking: t => { run.think = t; if (phase < 2) { phase = 1; job.think(t, '正在对照课件、录音和笔记', .04, .3, 5000); } },
           onText: t => { if (phase < 2) { phase = 2; job.phase('正在写讲义', .3, .98, { expectLen: Math.max(5000, Math.min(16000, src * .7)) }); } run.text = t; job.len(t.length).sub(`已写 ${t.length} 字`); run.repaint && run.repaint(); },
         });
       } catch (e) { err = e; text = run.text; }

@@ -231,6 +231,39 @@ const fails = p => p.then(() => assert.fail('应该报错'), e => e);
   }
   console.log('OK 草稿：请求和记账、两次之间至少 1.5 秒、忙了停 60 秒不重试不连累正式翻译、没额度换 DeepSeek；没填 Claude key 时和选 DeepSeek 一样');
 
+  // 7b. 歇多久、什么时候再试
+  {
+    // Haiku 限流：每次都按它说的时间歇（5 到 60 秒），不越歇越久；没说时间的才按 1 分钟、5 分钟
+    const p = load({ ...ON, deepseekKey: '' }, () => no(429, 'rate_limit_error', 'busy', { 'retry-after': '20' }));
+    for (let i = 1; i <= 4; i++) { const e = await fails(p.tr()); assert.ok(e.waitMs >= 1000 && e.waitMs <= 5000, '告诉录音页几秒后再看：' + e.waitMs); assert.equal(p.sent.length, i); await p.advance(19e3); assert.ok(p.row().cooling); await p.advance(2.5e3); assert.ok(!p.row().cooling, `第 ${i} 次也只歇 20 秒`); }
+    const long = load({ ...ON, deepseekKey: '' }, () => no(429, 'rate_limit_error', 'busy', { 'retry-after': '900' })); await fails(long.tr()); await long.advance(62e3); assert.ok(!long.row().cooling, '最多歇 1 分钟再看');
+    const q = load({ ...ON, deepseekKey: '' }, () => no(429, 'rate_limit_error')); await fails(q.tr()); await q.advance(59e3); assert.ok(q.row().cooling); await q.advance(2e3); assert.ok(!q.row().cooling); await fails(q.tr()); await q.advance(290e3); assert.ok(q.row().cooling); await q.advance(11e3); assert.ok(!q.row().cooling);
+    // 歇着的时候再来：不发请求，说最近一家还要多久
+    const w = load({ ...ON, deepseekKey: '' }, () => no(429, 'rate_limit_error', 'busy', { 'retry-after': '10' })); await fails(w.tr()); await w.advance(8e3); const e = await fails(w.tr()); assert.equal(w.sent.length, 1); assert.ok(e.waitMs > 1500 && e.waitMs <= 3000, String(e.waitMs));
+  }
+  {
+    // Haiku 明确回了「忙」、DeepSeek 又慢一次：网是通的，DeepSeek 只歇 3 秒。两家都没回音（多半断网）时不放宽
+    const DS = p => p.AI.poolStatus().find(x => x.id === 'deepseek'), S2 = { ...ON, blockClassDeepSeek: false, translateProvider: 'claude' };
+    const p = load(S2, (who, o) => (who === 'haiku' ? no(529, 'overloaded_error') : hang(who, o))); await fails(p.tr({ hedge: true })); assert.equal(p.who(), 'haiku deepseek'); assert.ok(DS(p).cooling); await p.advance(3.2e3); assert.ok(!DS(p).cooling && p.row().cooling, '只剩它一家：3 秒就再试');
+    const q = load(S2, hang); await fails(q.tr({ hedge: true })); assert.ok(q.who().includes('deepseek')); await q.advance(3.2e3); assert.ok(DS(q).cooling, '都没回音：照旧歇 20 秒，不把句子的三次机会很快用完');
+  }
+  {
+    // 今天免费的用完、付费的又接不上：说清楚填什么，留在队列里（gone），不说成「暂时受限」
+    const day = () => no(429, 'x', 'Rate limit reached: tokens per day (TPD)'), G = { ...ON, groqKey: 'k', deepseekKey: '', blockClassDeepSeek: false };
+    const p = load(G, who => (who === 'haiku' ? LOW() : day())); await fails(p.tr()); const e = await fails(p.tr()), n = p.sent.length; assert.ok(e.gone); assert.match(e.message, /今天免费的翻译额度用完了，Claude 说额度用完了.*填一个 DeepSeek key，就能接上/); await fails(p.tr()); assert.equal(p.sent.length, n, '不再白撞');
+    p.S.deepseekKey = 'd'; await fails(p.tr()).catch(() => {}); assert.ok(p.who().endsWith('deepseek'), '填了 DeepSeek key 马上就去找它');
+    const q = load({ ...G, claudeKey: '' }, day), x = await fails(q.tr()); assert.ok(x.gone); assert.match(x.message, /填一个 Claude key，或者填一个 DeepSeek key/); assert.match((await fails(load({ ...G, classClaude: false, deepseekKey: 'd', blockClassDeepSeek: true }, day).tr())).message, /打开「免费的忙不过来时用 Claude Haiku」，或者关掉「课堂翻译不用 DeepSeek」/);
+    const m = load({ ...G, claudeKey: '' }, () => no(429, 'x', 'slow down')), y = await fails(m.tr()); assert.ok(!y.gone && y.waitMs, '每分钟的限流：过一会儿就好，照旧'); assert.match(y.message, /暂时受限/);
+  }
+  {
+    // 正式翻译被 Haiku 限流了：草稿先让一分钟；之后 10 分钟里两样加起来快到 35 次就再让。没碰过限流的不管
+    let busy = true; const D = { ...ON, draftMode: 'claude', translateProvider: 'claude', blockClassDeepSeek: true }, draft = p => p.go(p.AI.translateDraft({ classroom: true, text: 'The midterm is on' }));
+    const p = load(D, () => (busy ? no(429, 'rate_limit_error', 'busy', { 'retry-after': '5' }) : haiku(GOOD))); await fails(p.tr()); assert.equal(p.AI.draftBy(), 'rest'); busy = false; await p.advance(61e3); assert.equal(p.AI.draftBy(), 'claude');
+    const count = async p => { let n = 0; while (n < 60 && p.AI.draftBy() === 'claude') { if (n % 2) await draft(p); else await p.tr(); n++; } return n; }, n = await count(p); assert.ok(n >= 33 && n <= 37, '快到 35 次停草稿：' + n); await p.advance(61e3); assert.equal(p.AI.draftBy(), 'claude');
+    assert.equal(await count(load(D, () => haiku(GOOD))), 60, '没碰过限流：不限草稿');
+  }
+  console.log('OK Haiku 每次限流按它说的时间歇；网是通的、只剩 DeepSeek 时只歇 3 秒；免费的今天用完又没人顶时说清楚填什么；草稿给正式翻译让路');
+
   // 8. 默认开（没填 Claude key 等于没有）、不跟着搬到别的设备、别的标签页改了要跟上；花费页和提示里的字
   {
     const db = read('db.js'), sync = read('sync.js'), app = read('app.js');
